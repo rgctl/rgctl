@@ -385,3 +385,13 @@ State stays lazy and query-local, with bounded work, constructors, evidence and
 transfers. Contexts and memory keys still merge. Empty or partial results cannot
 establish no impact. Native receiver/lowering changes use CFG semantics 12 and
 RBCP v15; existing per-file native parsing and streamed persistence are reused.
+
+## External environments
+
+[Declaration-qualified environment flow](environment-flow.md) now supplies native
+module/lexical/captured bindings and implicit Java member loads. Use
+`build_with_environment` with canonical `OriginInputs` and native environment
+facts. Source module linking and callable-definition values reuse the same
+transfer and callable machinery. This does not qualify arbitrary dynamic imports,
+closure-instance exclusions, generated/implicit invocations or scalar impact
+paths beyond the adapter's current callable-target consumer. Coverage stays partial.

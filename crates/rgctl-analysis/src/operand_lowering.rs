@@ -109,7 +109,9 @@ pub(crate) fn lower_function_operands(
     let mut stack = vec![body];
     while let Some(node) = stack.pop() {
         if lowerer.is_callable_boundary(node) {
-            lowerer.diagnostic(node, OperandDiagnosticKind::NestedCallable)?;
+            // Keep the creation/definition value in its enclosing procedure;
+            // the body is still lowered independently in its own CFG.
+            lowerer.expression(node, 0)?;
             continue;
         }
         if language == OperandLanguage::Go
@@ -928,6 +930,13 @@ impl<'a> Lowerer<'a> {
             ExpressionKind::Unknown
         } else if let Some(kind) = self.deferred_operand_kind(node, depth, &mut inputs)? {
             kind
+        } else if kind == "generic_type"
+            && self.facts.language != OperandLanguage::Go
+            && let Some(head) = node.named_child(0)
+        {
+            let head = self.expression(head, depth + 1)?;
+            inputs.push(head);
+            ExpressionKind::TypeApplication(head)
         } else if let Some(base) =
             native_element_base(node).or_else(|| go_indexed_type_base(node, self.facts.language))
         {
@@ -968,6 +977,7 @@ impl<'a> Lowerer<'a> {
                 | "type_identifier"
                 | "property_identifier"
                 | "field_identifier"
+                | "shorthand_property_identifier"
                 | "this_expression"
                 | "self_expression"
                 | "simple_identifier"
