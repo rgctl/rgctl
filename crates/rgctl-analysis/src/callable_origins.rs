@@ -168,7 +168,24 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
             };
             let function_object_call = matches!(
                 (cfg.operands.language, name),
-                (OperandLanguage::Java, Some("apply")) | (OperandLanguage::Ruby, Some("call"))
+                (
+                    OperandLanguage::Java,
+                    Some(
+                        "apply"
+                            | "applyAsInt"
+                            | "applyAsLong"
+                            | "applyAsDouble"
+                            | "accept"
+                            | "test"
+                            | "get"
+                            | "getAsInt"
+                            | "getAsLong"
+                            | "getAsDouble"
+                            | "getAsBoolean"
+                            | "run"
+                            | "call"
+                    )
+                ) | (OperandLanguage::Ruby, Some("call"))
             );
             if function_object_call && let Some(receiver) = call.receiver {
                 self.callables
