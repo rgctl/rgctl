@@ -319,3 +319,6 @@ mod tier1_environment_tests;
 mod tier1_lookup_tests;
 #[cfg(test)]
 mod tier1_operand_tests;
+
+/// Bounded dispatch refinement from completely known local receiver producers.
+pub mod receiver_closure;
