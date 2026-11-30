@@ -306,6 +306,57 @@ fn indexing_limits_are_explicit_partial_coverage() {
 }
 
 #[test]
+fn deep_environment_indexing_is_bounded_on_a_small_worker_stack() {
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let source = format!(
+                "const selected = {}value{};",
+                "(".repeat(3000),
+                ")".repeat(3000)
+            );
+            let parsed = ParsedSourceFile::parse("javascript", source.as_bytes()).unwrap();
+            let facts = parsed
+                .environment_facts(
+                    "javascript",
+                    source.as_bytes(),
+                    Uuid::from_u128(1),
+                    &[],
+                    EnvironmentLimits::default(),
+                )
+                .unwrap();
+            assert!(
+                facts
+                    .diagnostics
+                    .iter()
+                    .any(|d| matches!(d, EnvironmentDiagnostic::LimitReached))
+            );
+            assert!(facts.transfers.is_empty());
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[test]
+fn module_index_record_budget_is_explicit_partial_coverage() {
+    let facts = link_environment_modules(
+        vec![EnvironmentModule {
+            path: "source.js".into(),
+            language: "javascript".into(),
+            facts: EnvironmentFacts::default(),
+        }],
+        0,
+    );
+    assert!(
+        facts
+            .diagnostics
+            .iter()
+            .any(|d| matches!(d, EnvironmentDiagnostic::LimitReached))
+    );
+}
+
+#[test]
 fn escaped_closures_retain_their_enclosing_binding() {
     for (language, source) in [
         (
@@ -634,7 +685,7 @@ fn java_and_go_literals_have_their_own_native_body_and_capture_links() {
                 found = Some(n);
                 break;
             }
-            stack.extend(children(n));
+            stack.extend(environment_children(n));
         }
         let literal = found.unwrap();
         let cfg = parsed

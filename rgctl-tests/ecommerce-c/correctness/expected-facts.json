@@ -34,6 +34,17 @@
     ]
   },
   "symbols": {
+    "tier1_environment_shared": {
+      "match": {
+        "name": "operand_environment_read",
+        "file": "correctness/environment_flow.c"
+      },
+      "severity": "required",
+      "unique": true,
+      "cfg": {
+        "operand_formals": 0
+      }
+    },
     "tier1_lookup_operand_computed": {
       "match": {
         "name": "operand_computed",

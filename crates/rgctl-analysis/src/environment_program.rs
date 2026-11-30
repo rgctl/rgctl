@@ -60,9 +60,9 @@ pub(super) fn imports(
     root: Node<'_>,
     source: &[u8],
     language: &str,
-    ids: &HashMap<OperandSpan, Uuid>,
+    scopes: &EnvironmentScopes,
     limit: usize,
-) -> Result<Vec<Import>> {
+) -> Result<(HashMap<String, Vec<Import>>, bool)> {
     let root_span = span(root)?;
     let mut out = Vec::new();
     let mut stack = vec![root];
@@ -78,8 +78,12 @@ pub(super) fn imports(
                 .and_then(|s| s.utf8_text(source).ok())
                 .and_then(unquote)
             {
-                let mut work = children(n);
+                let mut work: Vec<_> = environment_children(n).collect();
                 while let Some(part) = work.pop() {
+                    count += 1;
+                    if count > limit {
+                        break;
+                    }
                     if part.kind() == "import_specifier" {
                         if let Some(name) = part.child_by_field_name("name") {
                             let alias = part.child_by_field_name("alias").unwrap_or(name);
@@ -100,7 +104,7 @@ pub(super) fn imports(
                             });
                         }
                     } else if part.kind() == "import_clause" {
-                        for child in children(part) {
+                        for child in environment_children(part) {
                             if child.kind() == "identifier" {
                                 out.push(Import {
                                     local: child.utf8_text(source)?.into(),
@@ -113,7 +117,7 @@ pub(super) fn imports(
                             }
                         }
                     } else {
-                        work.extend(children(part));
+                        work.extend(environment_children(part));
                     }
                 }
             }
@@ -128,7 +132,7 @@ pub(super) fn imports(
             for part in n.children_by_field_name("name", &mut cursor) {
                 let name = part.child_by_field_name("name").unwrap_or(part);
                 let alias = part.child_by_field_name("alias").unwrap_or(name);
-                let (scope, _) = lexical_scope(alias, language, true, ids, root_span);
+                let (scope, _) = scopes.scope(alias, true);
                 let text = name.utf8_text(source)?;
                 out.push(Import {
                     local: alias.utf8_text(source)?.into(),
@@ -159,14 +163,27 @@ pub(super) fn imports(
                 }
             }
         }
-        stack.extend(children(n));
+        stack.extend(environment_children(n));
     }
-    Ok(out)
+    let mut indexed = HashMap::<String, Vec<Import>>::new();
+    for import in out {
+        indexed
+            .entry(import.local.clone())
+            .or_default()
+            .push(import);
+    }
+    Ok((indexed, count > limit))
 }
-pub(super) fn imported<'a>(name: &str, at: OperandSpan, items: &'a [Import]) -> Option<&'a Import> {
+pub(super) fn imported<'a>(
+    name: &str,
+    at: OperandSpan,
+    items: &'a HashMap<String, Vec<Import>>,
+) -> Option<&'a Import> {
     items
-        .iter()
-        .filter(|i| i.local == name && contains(i.scope, at))
+        .get(name)
+        .into_iter()
+        .flatten()
+        .filter(|i| contains(i.scope, at))
         .min_by_key(|i| i.scope.end - i.scope.start)
 }
 fn normalized(path: &Path) -> String {
@@ -185,27 +202,60 @@ fn normalized(path: &Path) -> String {
     }
     result.to_string_lossy().replace('\\', "/")
 }
-fn candidates(from: &EnvironmentModule, module: &str, files: &[EnvironmentModule]) -> Vec<usize> {
+struct ModuleIndex {
+    paths: HashMap<String, Vec<usize>>,
+    directories: HashMap<String, Vec<usize>>,
+    packages: HashMap<(String, Option<String>), Vec<usize>>,
+    java: Vec<usize>,
+}
+impl ModuleIndex {
+    fn build(files: &[EnvironmentModule]) -> Self {
+        let mut result = Self {
+            paths: HashMap::new(),
+            directories: HashMap::new(),
+            packages: HashMap::new(),
+            java: Vec::new(),
+        };
+        for (i, file) in files.iter().enumerate() {
+            result.paths.entry(file.path.clone()).or_default().push(i);
+            let parent = Path::new(&file.path)
+                .parent()
+                .unwrap_or(Path::new(""))
+                .to_string_lossy()
+                .into_owned();
+            if file.language == "go" {
+                result
+                    .directories
+                    .entry(parent.clone())
+                    .or_default()
+                    .push(i);
+                result
+                    .packages
+                    .entry((parent, file.facts.package_name.clone()))
+                    .or_default()
+                    .push(i);
+            }
+            if file.language == "java" {
+                result.java.push(i);
+            }
+        }
+        result
+    }
+}
+fn candidates(from: &EnvironmentModule, module: &str, index: &ModuleIndex) -> Vec<usize> {
     let parent = Path::new(&from.path).parent().unwrap_or(Path::new(""));
     if module == "@java" {
-        return files
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| f.language == "java")
-            .map(|(i, _)| i)
-            .collect();
+        return index.java.clone();
     }
     if module == "@package" {
-        return files
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| {
-                f.language == "go"
-                    && f.facts.package_name == from.facts.package_name
-                    && Path::new(&f.path).parent() == Some(parent)
-            })
-            .map(|(i, _)| i)
-            .collect();
+        return index
+            .packages
+            .get(&(
+                parent.to_string_lossy().into_owned(),
+                from.facts.package_name.clone(),
+            ))
+            .cloned()
+            .unwrap_or_default();
     }
     let mut names = Vec::new();
     if matches!(&*from.language, "javascript" | "typescript") {
@@ -239,16 +289,18 @@ fn candidates(from: &EnvironmentModule, module: &str, files: &[EnvironmentModule
         // a resolver-supplied canonical package map rather than a basename guess.
         names.push(format!("{module}/"));
     }
-    files
-        .iter()
-        .enumerate()
-        .filter(|(_, f)| {
-            names
-                .iter()
-                .any(|n| f.path == *n || (from.language == "go" && f.path.starts_with(n)))
-        })
-        .map(|(i, _)| i)
-        .collect()
+    let mut result = Vec::new();
+    for name in names {
+        let matches = if from.language == "go" {
+            index.directories.get(name.trim_end_matches('/'))
+        } else {
+            index.paths.get(&name)
+        };
+        result.extend(matches.into_iter().flatten().copied());
+    }
+    result.sort_unstable();
+    result.dedup();
+    result
 }
 /// Join already indexed source modules without reparsing or filesystem access.
 /// Unknown external packages/exports remain diagnostics, never a successful negative.
@@ -258,6 +310,25 @@ pub fn link_environment_modules(
 ) -> EnvironmentFacts {
     let mut out = EnvironmentFacts::default();
     let mut checks = 0usize;
+    // The lookup tables are bounded by the caller's explicit record budget.
+    let records = files.iter().try_fold(0usize, |n, f| {
+        n.checked_add(1)?
+            .checked_add(f.facts.exports.len())?
+            .checked_add(f.facts.external_stores.len())?
+            .checked_add(f.facts.external_reads.len())
+    });
+    if records.is_none_or(|n| n > limit) {
+        out.diagnostics.push(EnvironmentDiagnostic::LimitReached);
+        return out;
+    }
+    let index = ModuleIndex::build(&files);
+    let mut exports = HashMap::<String, Vec<(usize, usize)>>::new();
+    for (i, f) in files.iter().enumerate() {
+        for (j, e) in f.facts.exports.iter().enumerate() {
+            exports.entry(e.name.clone()).or_default().push((i, j));
+        }
+    }
+
     let external: Vec<_> = files
         .iter()
         .flat_map(|f| f.facts.external_stores.iter().cloned())
@@ -265,20 +336,20 @@ pub fn link_environment_modules(
         .collect();
     let mut changed = HashMap::<EnvironmentBinding, Vec<ValueRef>>::new();
     'stores: for write in external {
-        for f in &mut files {
-            for export in &mut f.facts.exports {
-                checks = checks.saturating_add(1);
-                if checks > limit {
-                    break 'stores;
-                }
-                if write.module == "@java" && f.language == "java" && export.name == write.name {
-                    if let Some(value) = write.value {
-                        export.values.push(value);
-                        changed.entry(export.binding).or_default().push(value);
-                    } else {
-                        out.diagnostics
-                            .push(EnvironmentDiagnostic::IncompleteStorage(export.binding));
-                    }
+        for &(i, j) in exports.get(&write.name).into_iter().flatten() {
+            checks = checks.saturating_add(1);
+            if checks > limit {
+                break 'stores;
+            }
+            let f = &mut files[i];
+            if write.module == "@java" && f.language == "java" {
+                let export = &mut f.facts.exports[j];
+                if let Some(value) = write.value {
+                    export.values.push(value);
+                    changed.entry(export.binding).or_default().push(value);
+                } else {
+                    out.diagnostics
+                        .push(EnvironmentDiagnostic::IncompleteStorage(export.binding));
                 }
             }
         }
@@ -303,7 +374,7 @@ pub fn link_environment_modules(
         file.facts.transfers.extend(extra);
     }
     let mut satisfied = HashSet::new();
-    let mut resolved_modules: HashMap<(usize, String), Vec<usize>> = HashMap::new();
+    let mut resolved_modules: HashMap<(usize, String), HashSet<usize>> = HashMap::new();
     for (from_index, from) in files.iter().enumerate() {
         for read in &from.facts.external_reads {
             if checks >= limit {
@@ -313,27 +384,29 @@ pub fn link_environment_modules(
             let mut matched = false;
             let modules = resolved_modules
                 .entry((from_index, read.module.clone()))
-                .or_insert_with(|| candidates(from, &read.module, &files));
-            for &i in modules.iter() {
-                for export in files[i]
-                    .facts
-                    .exports
-                    .iter()
-                    .filter(|e| e.name == read.name)
-                {
-                    for &value in &export.values {
-                        if checks >= limit {
-                            break;
-                        }
-                        checks += 1;
-                        matched = true;
-                        if value != read.value {
-                            out.transfers.push(EnvironmentTransfer {
-                                binding: export.binding,
-                                from: value,
-                                to: read.value,
-                            });
-                        }
+                .or_insert_with(|| candidates(from, &read.module, &index).into_iter().collect());
+            // Name lookup first avoids scanning every export for every read.
+            for &(i, j) in exports.get(&read.name).into_iter().flatten() {
+                if checks >= limit {
+                    break;
+                }
+                checks += 1;
+                if !modules.contains(&i) {
+                    continue;
+                }
+                let export = &files[i].facts.exports[j];
+                for &value in &export.values {
+                    if checks >= limit {
+                        break;
+                    }
+                    checks += 1;
+                    matched = true;
+                    if value != read.value {
+                        out.transfers.push(EnvironmentTransfer {
+                            binding: export.binding,
+                            from: value,
+                            to: read.value,
+                        });
                     }
                 }
             }

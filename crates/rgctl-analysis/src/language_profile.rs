@@ -481,3 +481,28 @@ mod tests {
         assert!(taint_enabled_for("js"));
     }
 }
+
+/// Native literal boundaries used by byte-exact CFG and environment consumers.
+/// This does not invent an extracted graph identity for an unprepared body.
+pub(crate) fn native_callable_literal(language: &str, kind: &str) -> bool {
+    matches!(
+        (canonical_language_id(language).unwrap_or(language), kind),
+        (
+            "java" | "groovy" | "cpp" | "csharp" | "scala",
+            "lambda_expression"
+        ) | ("csharp", "anonymous_method_expression")
+            | (
+                "javascript" | "typescript",
+                "arrow_function" | "function_expression" | "generator_function"
+            )
+            | ("python" | "ruby" | "puppet", "lambda")
+            | ("puppet", "iterator_statement")
+            | ("rust", "closure_expression")
+            | ("kotlin" | "swift", "lambda_literal")
+            | ("php", "anonymous_function" | "arrow_function")
+            | ("dart", "function_expression")
+            | ("lua", "function_definition")
+            | ("elixir", "anonymous_function")
+            | ("go", "func_literal")
+    )
+}

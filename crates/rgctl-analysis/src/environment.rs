@@ -163,9 +163,33 @@ fn span(node: Node<'_>) -> Result<OperandSpan> {
 fn contains(outer: OperandSpan, inner: OperandSpan) -> bool {
     outer.start <= inner.start && inner.end <= outer.end
 }
-fn children(node: Node<'_>) -> Vec<Node<'_>> {
-    node.named_children(&mut node.walk()).collect()
+fn environment_children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
+    let mut cursor = node.walk();
+    let mut first = true;
+    let mut done = false;
+    std::iter::from_fn(move || {
+        while !done {
+            let exists = if first {
+                first = false;
+                cursor.goto_first_child()
+            } else {
+                cursor.goto_next_sibling()
+            };
+            if !exists {
+                done = true;
+                return None;
+            }
+            let child = cursor.node();
+            if child.is_named() {
+                return Some(child);
+            }
+        }
+        None
+    })
 }
+#[path = "environment_scopes.rs"]
+mod scopes;
+use scopes::EnvironmentScopes;
 fn is_class(kind: &str) -> bool {
     matches!(
         kind,
@@ -182,91 +206,47 @@ fn is_class(kind: &str) -> bool {
 fn is_block(kind: &str) -> bool {
     matches!(kind, "block" | "statement_block" | "compound_statement")
 }
-fn procedure_owner(node: Node<'_>, ids: &HashMap<OperandSpan, Uuid>, module: Uuid) -> Uuid {
-    let mut field = Some(node);
-    while let Some(n) = field {
-        if matches!(n.kind(), "field_declaration" | "constant_declaration") {
-            if rgctl_plugin_helpers::java::is_static(n) {
-                let mut class = n.parent();
-                while let Some(c) = class {
-                    if matches!(
-                        c.kind(),
-                        "class_declaration"
-                            | "interface_declaration"
-                            | "enum_declaration"
-                            | "record_declaration"
-                    ) {
-                        if let Ok(s) = span(c)
-                            && let Some(&id) = ids.get(&s)
-                        {
-                            return id;
-                        }
-                        break;
-                    }
-                    class = c.parent();
-                }
-            }
-            break;
-        }
-        if ids.contains_key(&span(n).unwrap_or(OperandSpan { start: 0, end: 0 })) {
-            break;
-        }
-        field = n.parent();
-    }
-    let mut at = Some(node);
-    while let Some(n) = at {
-        if n.parent().is_some()
-            && let Ok(s) = span(n)
-            && let Some(&id) = ids.get(&s)
-        {
-            return id;
-        }
-        at = n.parent();
-    }
-    module
-}
-fn nearest_class(node: Node<'_>) -> Option<OperandSpan> {
-    let mut at = node.parent();
-    while let Some(n) = at {
+fn environment_name<'a>(mut node: Node<'_>, source: &'a [u8], language: &str) -> Option<&'a str> {
+    for _ in 0..64 {
         if matches!(
-            n.kind(),
-            "class_declaration"
-                | "class_definition"
-                | "interface_declaration"
-                | "enum_declaration"
-                | "record_declaration"
+            node.kind(),
+            "identifier"
+                | "simple_identifier"
+                | "variable_name"
+                | "variable"
+                | "global_variable"
+                | "name"
+                | "word"
         ) {
-            return span(n).ok();
+            let text = node.utf8_text(source).ok()?;
+            return Some(if language == "ruby" && node.kind() == "global_variable" {
+                text
+            } else {
+                text.trim_start_matches('$')
+            });
         }
-        at = n.parent();
+        if matches!(
+            node.kind(),
+            "field_access"
+                | "member_expression"
+                | "field_expression"
+                | "attribute"
+                | "element_reference"
+                | "index_expression"
+                | "subscript_expression"
+        ) {
+            return None;
+        }
+        node = node
+            .child_by_field_name("declarator")
+            .or_else(|| node.child_by_field_name("name"))
+            .or_else(|| {
+                (node.named_child_count() == 1)
+                    .then(|| node.named_child(0))
+                    .flatten()
+            })?;
     }
     None
-}
-fn lexical_scope(
-    node: Node<'_>,
-    language: &str,
-    function_scoped: bool,
-    ids: &HashMap<OperandSpan, Uuid>,
-    root: OperandSpan,
-) -> (OperandSpan, bool) {
-    let mut at = node.parent();
-    while let Some(n) = at {
-        let s = span(n).unwrap_or(root);
-        if is_class(n.kind()) {
-            return (s, true);
-        }
-        if n.parent().is_none() {
-            return (root, false);
-        }
-        if ids.contains_key(&s) {
-            return (s, false);
-        }
-        if language != "python" && !function_scoped && is_block(n.kind()) {
-            return (s, false);
-        }
-        at = n.parent();
-    }
-    (root, false)
 }
 fn resolve<'a>(
     name: &str,
@@ -318,9 +298,78 @@ impl ParsedSourceFile {
             .filter_map(|p| p.operands.span.map(|s| (s, p.id)))
             .collect();
         let mut output = EnvironmentFacts::default();
-        let imported = program::imports(root, source, language, &ids, limits.max_nodes)?;
-        output.package_name = children(root)
-            .into_iter()
+        let scopes = EnvironmentScopes::build(root, source, language, &ids, module, limits)?;
+        if scopes.limited {
+            output.diagnostics.push(EnvironmentDiagnostic::LimitReached);
+            return Ok(output);
+        }
+        let (imported, imports_limited) =
+            program::imports(root, source, language, &scopes, limits.max_nodes)?;
+        if imports_limited {
+            output.diagnostics.push(EnvironmentDiagnostic::LimitReached);
+        }
+        // Capture permissions belong to the native body, not its read spelling.
+        // Build once per prepared procedure rather than walking ancestors per use.
+        let mut captures = HashMap::<Uuid, Option<HashSet<String>>>::new();
+        if matches!(language, "php" | "ruby" | "cpp") {
+            for (&at, &id) in &ids {
+                let Some(node) =
+                    root.named_descendant_for_byte_range(at.start as usize, at.end as usize)
+                else {
+                    continue;
+                };
+                let allowed = match (language, node.kind()) {
+                    ("ruby", "method" | "singleton_method")
+                    | ("php", "function_definition" | "method_declaration") => Some(HashSet::new()),
+                    ("php", "anonymous_function") => {
+                        let mut names = HashSet::new();
+                        for clause in environment_children(node)
+                            .filter(|n| n.kind() == "anonymous_function_use_clause")
+                        {
+                            for name in environment_children(clause) {
+                                let name = if name.kind() == "by_ref" {
+                                    name.named_child(0).unwrap_or(name)
+                                } else {
+                                    name
+                                };
+                                if let Some(name) = environment_name(name, source, language) {
+                                    names.insert(name.to_owned());
+                                }
+                            }
+                        }
+                        Some(names)
+                    }
+                    ("cpp", "lambda_expression") => {
+                        let capture = node.child_by_field_name("captures").or_else(|| {
+                            environment_children(node)
+                                .find(|n| n.kind() == "lambda_capture_specifier")
+                        });
+                        let text = capture
+                            .and_then(|n| n.utf8_text(source).ok())
+                            .unwrap_or("[]");
+                        let parts: Vec<_> = text
+                            .trim_matches(['[', ']'])
+                            .split(',')
+                            .map(str::trim)
+                            .collect();
+                        if parts.iter().any(|p| matches!(*p, "&" | "=")) {
+                            None
+                        } else {
+                            Some(
+                                parts
+                                    .into_iter()
+                                    .filter(|p| !p.contains('='))
+                                    .map(|p| p.trim_start_matches('&').to_owned())
+                                    .collect(),
+                            )
+                        }
+                    }
+                    _ => None,
+                };
+                captures.insert(id, allowed);
+            }
+        }
+        output.package_name = environment_children(root)
             .find(|n| n.kind() == "package_clause")
             .and_then(|n| n.named_child(0))
             .and_then(|n| n.utf8_text(source).ok())
@@ -339,19 +388,25 @@ impl ParsedSourceFile {
                 output.diagnostics.push(EnvironmentDiagnostic::LimitReached);
                 break;
             }
-            if matches!(node.kind(), "global_statement" | "nonlocal_statement") {
-                let owner = procedure_owner(node, &ids, module);
-                for name in children(node)
-                    .into_iter()
-                    .filter(|n| n.kind() == "identifier")
+            if matches!(node.kind(), "global_statement" | "nonlocal_statement")
+                || (language == "php" && node.kind() == "global_declaration")
+            {
+                let owner = scopes.owner(node);
+                for name in environment_children(node)
+                    .filter(|n| matches!(n.kind(), "identifier" | "variable_name" | "variable"))
                 {
                     directives.insert(
-                        (owner, name.utf8_text(source)?.to_owned()),
-                        node.kind() == "global_statement",
+                        (
+                            owner,
+                            environment_name(name, source, language)
+                                .unwrap_or("")
+                                .to_owned(),
+                        ),
+                        node.kind() != "nonlocal_statement",
                     );
                 }
             }
-            stack.extend(children(node));
+            stack.extend(environment_children(node));
         }
         for p in procedures {
             if p.id == module {
@@ -399,15 +454,17 @@ impl ParsedSourceFile {
                 break;
             }
             let node_span = span(node)?;
-            if matches!(
-                node.kind(),
-                "func_literal"
-                    | "function_literal"
-                    | "arrow_function"
-                    | "lambda"
-                    | "lambda_expression"
-                    | "closure_expression"
-            ) && !ids.contains_key(&node_span)
+            if (crate::language_profile::native_callable_literal(language, node.kind())
+                || matches!(
+                    node.kind(),
+                    "func_literal"
+                        | "function_literal"
+                        | "arrow_function"
+                        | "lambda"
+                        | "lambda_expression"
+                        | "closure_expression"
+                ))
+                && !ids.contains_key(&node_span)
             {
                 output
                     .diagnostics
@@ -419,8 +476,8 @@ impl ParsedSourceFile {
                 && let Some(name) = node.child_by_field_name("name")
                 && name.kind() == "identifier"
             {
-                let owner = procedure_owner(node.parent().unwrap_or(root), &ids, module);
-                let (scope, field) = lexical_scope(node, language, false, &ids, root_span);
+                let owner = scopes.owner(node.parent().unwrap_or(root));
+                let (scope, field) = scopes.scope(node, false);
                 let text = name.utf8_text(source)?.to_owned();
                 decls.push(Declaration {
                     name: text.clone(),
@@ -428,7 +485,7 @@ impl ParsedSourceFile {
                     owner,
                     at: span(name)?,
                     field,
-                    class: nearest_class(node),
+                    class: scopes.class(node),
                 });
                 writes.push(Write {
                     name: text,
@@ -438,19 +495,19 @@ impl ParsedSourceFile {
                     declare: true,
                     scope,
                     field,
-                    class: nearest_class(node),
+                    class: scopes.class(node),
                 });
             }
             for (target, value) in crate::operands::local_write_sources(node) {
-                if target.kind() != "identifier" {
+                let Some(name) = environment_name(target, source, language) else {
                     continue;
-                }
+                };
                 let at = span(target)?;
                 if !seen.insert(at) {
                     continue;
                 }
-                let name = target.utf8_text(source)?.to_owned();
-                let owner = procedure_owner(target, &ids, module);
+                let name = name.to_owned();
+                let owner = scopes.owner(target);
                 let variable_decl = matches!(
                     node.kind(),
                     "variable_declarator"
@@ -463,25 +520,46 @@ impl ParsedSourceFile {
                         | "var_declaration"
                         | "short_var_declaration"
                         | "let_declaration"
+                        | "let_statement"
+                        | "declaration"
+                        | "init_declarator"
+                        | "static_item"
+                        | "const_item"
+                        | "property_declaration"
+                        | "val_definition"
+                        | "var_definition"
+                        | "local_declaration_statement"
+                        | "top_level_variable_declaration"
+                        | "initialized_identifier"
+                );
+                let assignment_decl = matches!(
+                    language,
+                    "python" | "ruby" | "php" | "puppet" | "lua" | "bash" | "elixir"
                 );
                 let declare = variable_decl
-                    || (language == "python" && !directives.contains_key(&(owner, name.clone())));
-                let function_scoped = language == "python"
+                    || (assignment_decl && !directives.contains_key(&(owner, name.clone())));
+                let global_cell = (language == "ruby" && name.starts_with('$'))
+                    || (language == "lua" && node.kind() != "variable_declaration")
+                    || (language == "bash" && owner == module);
+                let function_scoped = matches!(language, "python" | "ruby" | "php" | "bash")
                     || (matches!(language, "javascript" | "typescript")
                         && (node.kind() == "variable_declaration"
                             || node
                                 .parent()
                                 .is_some_and(|n| n.kind() == "variable_declaration")));
-                let (scope, field) =
-                    lexical_scope(target, language, function_scoped, &ids, root_span);
+                let (scope, field) = if global_cell {
+                    (root_span, false)
+                } else {
+                    scopes.scope(target, function_scoped)
+                };
                 if declare {
                     decls.push(Declaration {
                         name: name.clone(),
                         scope,
-                        owner,
+                        owner: if global_cell { module } else { owner },
                         at,
                         field,
-                        class: nearest_class(target),
+                        class: scopes.class(target),
                     });
                 }
                 if let Some(rhs) = value {
@@ -493,11 +571,11 @@ impl ParsedSourceFile {
                         declare,
                         scope,
                         field,
-                        class: nearest_class(target),
+                        class: scopes.class(target),
                     });
                 }
             }
-            stack.extend(children(node));
+            stack.extend(environment_children(node));
         }
         // Same scope/name is one cell; assignments and var redeclarations retain alternatives.
         decls.sort_by(|a, b| {
@@ -597,7 +675,7 @@ impl ParsedSourceFile {
             if let Some(d) = d
                 && language == "java"
                 && d.field
-                && java_fields::is_static_declaration(root, d.at)
+                && scopes.is_static(d.at)
                 && !values.contains_key(&(w.owner, w.rhs))
             {
                 output
@@ -610,8 +688,7 @@ impl ParsedSourceFile {
                     ));
             }
             if let Some(d) = d
-                && (!d.field
-                    || (language == "java" && java_fields::is_static_declaration(root, d.at)))
+                && (!d.field || (language == "java" && scopes.is_static(d.at)))
                 && let Some(&value) = values.get(&(w.owner, w.rhs))
             {
                 stores
@@ -674,7 +751,14 @@ impl ParsedSourceFile {
                 let Some(name) = p.operands.operand_name(n) else {
                     continue;
                 };
-                if let Some(d) = resolve(
+                let force_global = directives.get(&(p.id, name.to_owned())).copied() == Some(true)
+                    || (language == "puppet" && name.starts_with("::"));
+                let name = if language == "puppet" {
+                    name.trim_start_matches("::")
+                } else {
+                    name
+                };
+                let resolved = resolve(
                     name,
                     at,
                     language,
@@ -682,14 +766,41 @@ impl ParsedSourceFile {
                     &by_name,
                     &mut checks,
                     limits.max_checks,
-                ) {
-                    if d.field
-                        && !(language == "java" && java_fields::is_static_declaration(root, d.at))
-                    {
+                );
+                let resolved = if force_global {
+                    by_name
+                        .get(name)
+                        .into_iter()
+                        .flatten()
+                        .map(|&i| &decls[i])
+                        .find(|d| d.owner == module && !d.field)
+                } else {
+                    resolved
+                };
+                let resolved = resolved.filter(|d| {
+                    !(d.owner != p.id
+                        && !force_global
+                        && captures
+                            .get(&p.id)
+                            .and_then(Option::as_ref)
+                            .is_some_and(|names| !names.contains(name))
+                        && !(language == "cpp" && d.owner == module)
+                        && !(language == "ruby" && name.starts_with('$')))
+                        && !(language == "php"
+                            && p.id != module
+                            && d.owner == module
+                            && !force_global)
+                        && !(language == "ruby"
+                            && p.id != module
+                            && d.owner == module
+                            && !name.starts_with('$'))
+                });
+                if let Some(d) = resolved {
+                    if d.field && !(language == "java" && scopes.is_static(d.at)) {
                         let node = root
                             .named_descendant_for_byte_range(at.start as usize, at.end as usize);
                         if language == "java"
-                            && node.and_then(nearest_class) == d.class
+                            && node.and_then(|node| scopes.class(node)) == d.class
                             && let Some(receiver) = p
                                 .operands
                                 .formals
@@ -769,8 +880,9 @@ impl ParsedSourceFile {
             java_fields::index(
                 root,
                 source,
-                &ids,
+                &scopes,
                 &decls,
+                &by_name,
                 &stores,
                 &values,
                 limits,
@@ -778,15 +890,18 @@ impl ParsedSourceFile {
             )?;
         }
         if language == "java" {
-            for read in &output.external_reads {
-                for export in output
-                    .exports
-                    .iter()
-                    .filter(|e| read.module == "@java" && read.name == e.name)
-                {
+            let mut by_export = HashMap::<&str, Vec<&EnvironmentExport>>::new();
+            for export in &output.exports {
+                by_export.entry(&export.name).or_default().push(export);
+            }
+            'java_reads: for read in &output.external_reads {
+                if read.module != "@java" {
+                    continue;
+                }
+                for export in by_export.get(read.name.as_str()).into_iter().flatten() {
                     for &from in &export.values {
                         if checks >= limits.max_checks {
-                            break;
+                            break 'java_reads;
                         }
                         checks += 1;
                         output.transfers.push(EnvironmentTransfer {
@@ -798,9 +913,10 @@ impl ParsedSourceFile {
                 }
             }
         }
+        let callable_values: HashSet<_> = output.callables.iter().map(|c| c.value).collect();
         let mut ordered: Vec<_> = reads.into_iter().collect();
         ordered.sort_by_key(|(b, _)| (b.owner, b.declaration.start, b.declaration.end));
-        for (binding, mut uses) in ordered {
+        'bindings: for (binding, mut uses) in ordered {
             let mut sources = stores.remove(&binding).unwrap_or_default();
             // Ordinary local RD stays authoritative unless this cell crosses a procedure boundary.
             if !uses
@@ -809,7 +925,7 @@ impl ParsedSourceFile {
                 .any(|v| v.function != binding.owner)
                 && !sources
                     .iter()
-                    .any(|source| output.callables.iter().any(|c| c.value == *source))
+                    .any(|source| callable_values.contains(source))
             {
                 continue;
             }
@@ -825,7 +941,7 @@ impl ParsedSourceFile {
             for &from in &sources {
                 for &to in &uses {
                     if checks >= limits.max_checks {
-                        break;
+                        break 'bindings;
                     }
                     checks += 1;
                     if from != to {

@@ -1,70 +1,15 @@
 //! Java static fields reuse declaration storage; no synthetic object receiver.
 use super::*;
 
-pub(super) fn is_static_declaration(root: Node<'_>, at: OperandSpan) -> bool {
-    let mut node = root.named_descendant_for_byte_range(at.start as usize, at.end as usize);
-    while let Some(n) = node {
-        if matches!(n.kind(), "field_declaration" | "constant_declaration") {
-            return rgctl_plugin_helpers::java::is_static(n);
-        }
-        if is_class(n.kind()) {
-            break;
-        }
-        node = n.parent();
-    }
-    false
-}
-fn class_name(mut node: Node<'_>, source: &[u8]) -> Option<String> {
-    let mut names = Vec::new();
-    loop {
-        if matches!(
-            node.kind(),
-            "class_declaration"
-                | "interface_declaration"
-                | "enum_declaration"
-                | "record_declaration"
-        ) {
-            names.push(
-                node.child_by_field_name("name")?
-                    .utf8_text(source)
-                    .ok()?
-                    .to_owned(),
-            );
-        }
-        if let Some(parent) = node.parent() {
-            node = parent
-        } else {
-            break;
-        }
-    }
-    names.reverse();
-    if names.is_empty() {
-        return None;
-    }
-    let package = children(node)
-        .into_iter()
-        .find(|n| n.kind() == "package_declaration")
-        .and_then(|n| {
-            children(n)
-                .into_iter()
-                .find(|n| matches!(n.kind(), "identifier" | "scoped_identifier"))
-        })
-        .and_then(|n| n.utf8_text(source).ok());
-    let owner = names.join(".");
-    Some(
-        package
-            .filter(|p| !p.is_empty())
-            .map_or(owner.clone(), |p| format!("{p}.{owner}")),
-    )
-}
 /// Index only source-declared static fields. A receiver spelling alone never
 /// proves a static access if a local/parameter declaration shadows that name.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn index(
     root: Node<'_>,
     source: &[u8],
-    ids: &HashMap<OperandSpan, Uuid>,
+    scopes: &EnvironmentScopes,
     decls: &[Declaration],
+    by_name: &HashMap<String, Vec<usize>>,
     stores: &HashMap<EnvironmentBinding, Vec<ValueRef>>,
     values: &HashMap<(Uuid, OperandSpan), ExpressionId>,
     limits: EnvironmentLimits,
@@ -72,7 +17,7 @@ pub(super) fn index(
 ) -> Result<()> {
     let static_decls: Vec<_> = decls
         .iter()
-        .filter(|d| d.field && is_static_declaration(root, d.at))
+        .filter(|d| d.field && scopes.is_static(d.at))
         .collect();
     for d in &static_decls {
         let Some(node) =
@@ -80,7 +25,7 @@ pub(super) fn index(
         else {
             continue;
         };
-        let Some(owner) = class_name(node, source) else {
+        let Some(owner) = scopes.class_name(node).map(str::to_owned) else {
             continue;
         };
         let binding = EnvironmentBinding {
@@ -93,8 +38,7 @@ pub(super) fn index(
             values: stores.get(&binding).cloned().unwrap_or_default(),
         });
     }
-    let imports: HashMap<_, _> = children(root)
-        .into_iter()
+    let imports: HashMap<_, _> = environment_children(root)
         .filter(|n| n.kind() == "import_declaration")
         .filter_map(|n| {
             let text = n
@@ -110,7 +54,7 @@ pub(super) fn index(
             Some((text.rsplit('.').next()?.to_owned(), text.to_owned()))
         })
         .collect();
-    let mut declared_types = Vec::new();
+    let mut declared_types = HashMap::<String, Option<String>>::new();
     let mut work = vec![root];
     let mut visited = 0;
     while let Some(n) = work.pop() {
@@ -125,11 +69,21 @@ pub(super) fn index(
                 | "interface_declaration"
                 | "enum_declaration"
                 | "record_declaration"
-        ) && let Some(name) = class_name(n, source)
+        ) && let Some(name) = scopes.class_name(n).map(str::to_owned)
         {
-            declared_types.push(name);
+            // Index each qualified suffix once; ambiguous short names remain unresolved.
+            for start in std::iter::once(0).chain(name.match_indices('.').map(|(at, _)| at + 1)) {
+                declared_types
+                    .entry(name[start..].to_owned())
+                    .and_modify(|old| {
+                        if old.as_deref() != Some(&name) {
+                            *old = None;
+                        }
+                    })
+                    .or_insert_with(|| Some(name.clone()));
+            }
         }
-        work.extend(children(n));
+        work.extend(environment_children(n));
     }
     let mut stack = vec![root];
     let mut count = 0;
@@ -152,10 +106,12 @@ pub(super) fn index(
             let at = span(base)?;
             // Explicit type names only; unresolved instance fields are handled
             // by receiver origins. Shadowed type names cannot be static proofs.
-            let shadow = decls
-                .iter()
-                .any(|d| d.name == base_text && contains(d.scope, at));
-            let own = class_name(node, source);
+            let shadow = by_name
+                .get(base_text)
+                .into_iter()
+                .flatten()
+                .any(|&i| contains(decls[i].scope, at));
+            let own = scopes.class_name(node).map(str::to_owned);
             let owner = if shadow {
                 None
             } else if base_text == "this" {
@@ -163,17 +119,8 @@ pub(super) fn index(
             } else if let Some(import) = imports.get(base_text) {
                 Some(import.clone())
             } else {
-                let mut types: Vec<_> = declared_types
-                    .iter()
-                    .filter(|name| {
-                        name.as_str() == base_text || name.ends_with(&format!(".{base_text}"))
-                    })
-                    .cloned()
-                    .collect();
-                types.sort();
-                types.dedup();
-                if types.len() == 1 {
-                    types.pop()
+                if let Some(Some(owner)) = declared_types.get(base_text) {
+                    Some(owner.clone())
                 } else if base_text.contains('.')
                     && base_text
                         .chars()
@@ -188,7 +135,7 @@ pub(super) fn index(
             };
             if let Some(owner) = owner {
                 let name = format!("{owner}.{field_text}");
-                let function = procedure_owner(node, ids, Uuid::nil());
+                let function = scopes.owner(node);
                 let assignment = node.parent().filter(|n| {
                     n.kind() == "assignment_expression"
                         && n.child_by_field_name("left") == Some(node)
@@ -219,7 +166,7 @@ pub(super) fn index(
                 }
             }
         }
-        stack.extend(children(node));
+        stack.extend(environment_children(node));
     }
     Ok(())
 }

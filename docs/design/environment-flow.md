@@ -67,8 +67,8 @@ join the same instance state through `EnvironmentMemberRead`. JS/TS object liter
 values use aggregate storage, and callable definitions/literals retain an outer
 expression identity while their bodies remain separate. `TypeApplication`
 preserves a generic constructor's nominal head without treating type arguments as
-that constructor value. These persisted semantics require CFG version 11 and
-RBCP v14; previous records invalidate through existing revision guards.
+that constructor value. These persisted semantics require CFG version 14 and
+RBCP v17; previous records invalidate through existing revision guards.
 
 ## Bounds, missing facts and consumers
 
@@ -80,20 +80,35 @@ repository-scale performance guarantee is inferred from these count bounds.
 
 A function literal lacking a prepared canonical graph callable produces
 `MissingCallableDefinition`; the adapter must not invent a target to hide that
-extraction gap. Go anonymous registry factories currently exercise this case.
+extraction gap. Native Java and Go literal bodies now receive canonical extracted identities.
+Other unprepared literals still exercise this diagnostic.
 Generated constructors, implicit descriptors/`__call__`, decorator replacement,
 partial argument prefixes and reflection remain separate models.
 
 These are value-transfer facts usable by shared native dependence consumers.
-The dependency-impact adapter currently uses them to improve possible receiver
-and callable targets. All scalar state dependences are not thereby converted
+Consumers can supply them to `OriginAnalysis::build_with_environment` to improve
+possible receiver and callable targets. Existing `OriginAnalysis::build` callers
+retain their current behavior until they explicitly prepare environment facts. All scalar state dependences are not thereby converted
 into caller/callee paths, and interprocedural taint consumption remains separate
 work. Empty paths with partial coverage cannot certify upgrade safety.
 
 ## Validation
 
-Native regressions cover four-language module state, captures without fallback,
+Canonical source fixtures cover all 20 procedural Tier 1 languages: module or
+static storage in 19 languages, and native captures in 18 languages. C has no
+lexical function literals; Bash uses shell state rather than lexical closures;
+Elixir uses lexical captures rather than mutable module globals.
+
+Native regressions also cover captures without fallback,
 late writes, nonlocal writes, escaped closures, shadowing, generic constructor
 identity, Java members, source-import/package linking, unrelated-module isolation,
-module body separation and explicit limits. Runtime qualification also exercises
-controlled before/after source variants and the full impact catalog.
+module body separation and explicit limits. PHP explicit `use` and Ruby named
+method boundaries have negative canonical fixtures. C++ capture defaults/lists
+are honored; Java functional-interface activation remains restricted to the
+modeled standard invocation names. Puppet capture tests establish callback-body
+identity and lexical flow, without claiming library dispatch for `map`.
+
+Scope contexts, Java declaration/call owners, static-field type aliases and module
+exports are indexed once. Native walks are iterative and explicitly bounded.
+Java synthetic initialization and Go literal extraction changes invalidate facts
+cache version 17.
