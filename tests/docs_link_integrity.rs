@@ -46,6 +46,9 @@ fn key_docs_relative_md_links_resolve() {
     let files = [
         root.join("README.md"),
         root.join("CONTRIBUTING.md"),
+        root.join("AGENTS.md"),
+        root.join("PRACTICES.md"),
+        root.join("REVIEW.md"),
         root.join("docs/README.md"),
         root.join("docs/guides/README.md"),
     ];

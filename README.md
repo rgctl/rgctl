@@ -180,7 +180,7 @@ Commands are organized into six groups (`rgctl --help`). Full flag tables: **[CL
 | Group | You need… | Command |
 |-------|-----------|---------|
 | **Lifecycle** | Index, incremental refresh, multi-repo merge, Universe UI | `discover` (`--full`, `--with-cfg`, `--with-universe`, `--with-git`, `--scip`), `status`, `update`, `watch`, `merge`, `serve`, `diff` |
-| **Query** | Find symbols, callers, callees, typed edges, GQL | `find`, `inventory`, `callers`, `callees`, `relations` (`-e overrides` / `cochangeswith` / `exposesroute` / `injects` / …), `gql` |
+| **Query** | Find symbols, callers, callees, typed edges | `find`, `inventory`, `callers`, `callees`, `relations` (`-e overrides` / `cochangeswith` / `exposesroute` / `injects` / …), `gql` (deprecated) |
 | **Analysis** | Upstream impact (“what breaks if I edit X?”) | `blast-radius` |
 | **Analysis** | CFG / PDG / dominance / slices (lazy single-function v3 archive) | `slice` (`--with-alias`, `--taint`), `inspect`, `cpg` (`flows` / `calls` / `status` lazy; `mutations` needs `--with-cfg`) |
 | **Analysis** | Exact / bloom / SESE+1-WL fragment clones | `clones` (`--mode exact \| bloom \| fragment`) |

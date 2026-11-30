@@ -170,6 +170,7 @@ Tier 1 depth (Layers A–F): [docs/tier-1-language-support.md](docs/tier-1-langu
 2. Keep commits focused; match existing Rust style and `cargo fmt` / `clippy` expectations.
 3. **Sign every commit** with **DCO sign-off** (`git commit -s`). See [Developer Certificate of Origin](https://developercertificate.org/) and [contributor checklist §6](docs/contributor-checklist.md#6-documentation--pr).
 4. Run `./scripts/preflight-pr.sh` (or `--quick` + targeted tests from the [standard test workflow](docs/contributor-checklist.md#5-standard-test-workflow)) and list the commands you ran in the PR template.
+5. Self-review before requesting review: the author checklist in [REVIEW.md](REVIEW.md) §8, against the blocking rules in [PRACTICES.md](PRACTICES.md).
 
 ### AI coding tools and authorship
 

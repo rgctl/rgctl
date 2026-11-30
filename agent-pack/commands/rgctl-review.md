@@ -15,6 +15,7 @@ Run the **rgctl-review** skill protocol for this repository.
 
 Follow `skills/rgctl-review/SKILL.md` (or the host’s installed copy under the agent skills root):
 
+0. Read the repo's **`PRACTICES.md`** (normative code rules) and **`REVIEW.md`** (normative review procedure, verdicts, report shape) when present at the repo root
 1. Resolve/create base artifact (`.rgctl-base` / `$RGCTL_BASE_ARTIFACT`)
 2. `rgctl -f json review paths …` → `.rgctl/review-paths.json`
 3. Optional blast-radius on top symbols; `review check` if policy exists
