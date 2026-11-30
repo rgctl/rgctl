@@ -50,6 +50,74 @@ pub struct LosslessSidecarBatch {
     pub cst_files: Vec<rgctl_graph::CstFileColumns>,
 }
 
+enum StreamItem {
+    Extracted(Box<FileExtraction>),
+    BinarySkipped { path: PathBuf, hash: String },
+    Failed(ExtractionFailure),
+}
+
+fn start_parallel_extraction_items(
+    thread_count: Option<usize>,
+    extractor: Arc<Extractor>,
+    files: Arc<Vec<PathBuf>>,
+    capacity: usize,
+    on_file_done: impl Fn() + Send + Sync + 'static,
+    read_ns: Arc<AtomicU64>,
+    parse_ns: Arc<AtomicU64>,
+) -> Receiver<StreamItem> {
+    let (tx, rx) = bounded(capacity);
+    std::thread::spawn(move || {
+        with_pool(thread_count, || {
+            files.par_iter().for_each(|path| {
+                let read_start = Instant::now();
+                let read_result = std::fs::read(path);
+                read_ns.fetch_add(
+                    duration_as_nanos_u64(read_start.elapsed()),
+                    Ordering::Relaxed,
+                );
+                match read_result {
+                    Ok(source) => {
+                        if rgctl_extraction::discovery::is_binary_bytes(&source) {
+                            let hash = rgctl_graph::content_store::hash_bytes(&source);
+                            let _ = tx.send(StreamItem::BinarySkipped {
+                                path: path.clone(),
+                                hash,
+                            });
+                            on_file_done();
+                            return;
+                        }
+                        let parse_start = Instant::now();
+                        let extracted = extractor.extract_file_with_source(path, source);
+                        parse_ns.fetch_add(
+                            duration_as_nanos_u64(parse_start.elapsed()),
+                            Ordering::Relaxed,
+                        );
+                        match extracted {
+                            Ok(extraction) => {
+                                let _ = tx.send(StreamItem::Extracted(Box::new(extraction)));
+                            }
+                            Err(err) => {
+                                let _ = tx.send(StreamItem::Failed(ExtractionFailure {
+                                    path: path.clone(),
+                                    error: err.to_string(),
+                                }));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let _ = tx.send(StreamItem::Failed(ExtractionFailure {
+                            path: path.clone(),
+                            error: err.to_string(),
+                        }));
+                    }
+                }
+                on_file_done();
+            });
+        });
+    });
+    rx
+}
+
 /// Run parallel extractors into a bounded channel while the caller consumes on the main thread.
 pub fn start_parallel_extraction(
     thread_count: Option<usize>,
@@ -72,6 +140,10 @@ pub fn start_parallel_extraction(
                 );
                 match read_result {
                     Ok(source) => {
+                        if rgctl_extraction::discovery::is_binary_bytes(&source) {
+                            on_file_done();
+                            return;
+                        }
                         let parse_start = Instant::now();
                         let extracted = extractor.extract_file_with_source(path, source);
                         parse_ns.fetch_add(
@@ -118,7 +190,7 @@ pub fn stream_into_graph(
     let file_count = files.len();
     let read_ns = Arc::new(AtomicU64::new(0));
     let parse_ns = Arc::new(AtomicU64::new(0));
-    let rx = start_parallel_extraction(
+    let rx = start_parallel_extraction_items(
         thread_count,
         Arc::new(extractor.clone()),
         files,
@@ -133,9 +205,9 @@ pub fn stream_into_graph(
     stats.file_hashes.reserve(file_count);
     let mut lossless = LosslessSidecarBatch::default();
     let mut pass1_wall = Duration::ZERO;
-    while let Ok(result) = rx.recv() {
-        match result {
-            Ok(mut extraction) => {
+    while let Ok(item) = rx.recv() {
+        match item {
+            StreamItem::Extracted(mut extraction) => {
                 if let Some(hash) = extraction.file_hash.take() {
                     stats
                         .file_hashes
@@ -152,7 +224,12 @@ pub fn stream_into_graph(
                 pass1_wall += pass1_start.elapsed();
                 stats.files_processed += 1;
             }
-            Err(failure) => {
+            StreamItem::BinarySkipped { path, hash } => {
+                stats
+                    .file_hashes
+                    .insert(path.to_string_lossy().into_owned(), hash);
+            }
+            StreamItem::Failed(failure) => {
                 stats.extraction_failures.push(failure);
             }
         }
@@ -225,5 +302,39 @@ mod tests {
         assert_eq!(tails.len(), 1);
         assert!(stats.extract_phases.parse_cpu > Duration::ZERO);
         assert!(stats.extract_phases.pass1_wall > Duration::ZERO);
+    }
+
+    #[test]
+    fn stream_skips_binary_files_without_failure() {
+        let temp = TempDir::new().unwrap();
+        let ok_path = temp.path().join("ok.rs");
+        let bin_path = temp.path().join("binary.rs");
+        std::fs::write(&ok_path, "fn hello() {}\n").unwrap();
+        std::fs::write(&bin_path, b"fn fake()\0\x00\x00").unwrap();
+
+        let registry = Arc::new(rgctl_languages::default_registry());
+        let extractor = Extractor::new(Arc::clone(&registry));
+        let mut builder = GraphBuilder::new();
+
+        let (stats, tails, _) = stream_into_graph(
+            Some(2),
+            &extractor,
+            registry,
+            &[ok_path, bin_path.clone()],
+            8,
+            &mut builder,
+            || {},
+        )
+        .unwrap();
+
+        assert_eq!(stats.files_processed, 1);
+        assert!(stats.extraction_failures.is_empty());
+        assert_eq!(tails.len(), 1);
+        assert!(
+            stats
+                .file_hashes
+                .contains_key(bin_path.to_string_lossy().as_ref()),
+            "skipped binary file hash should be recorded for warm FileTracker reuse"
+        );
     }
 }

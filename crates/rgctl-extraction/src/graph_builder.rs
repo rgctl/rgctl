@@ -143,7 +143,7 @@ pub struct GraphBuilder {
     // Fast resolution indexes (built on demand)
     /// Qualified name → candidate UUIDs (may be ambiguous when FQNs collide).
     symbols_by_qualified: FxHashMap<String, SmallVec<[Uuid; 1]>>,
-    symbols_by_suffix: FxHashMap<String, Vec<Uuid>>,
+    symbols_by_suffix: FxHashMap<String, SmallVec<[Uuid; 1]>>,
     indexes_built: bool,
     /// `OwnerType.field` → simple field type (for late Go selector resolution; spill-safe).
     field_type_index: FxHashMap<String, String>,
@@ -236,6 +236,29 @@ impl GraphBuilder {
         let mut builder = Self::new();
         builder.spill = Some(SegmentedSpill::create(spill_dir)?);
         Ok(builder)
+    }
+
+    /// Pre-size Pass-1 hash tables from discovered file count to reduce merge-thread rehashes.
+    ///
+    /// Bounded safely when `--with-limits` constrained memory mode is active.
+    pub fn reserve_for_files(&mut self, file_count: usize) {
+        if file_count < 128 {
+            return;
+        }
+        let constrained = rgctl_graph::segmented_spill::has_sort_run_bytes_override();
+        let cap_symbols = if constrained { 131_072 } else { 1_500_000 };
+        let est_symbols = file_count.saturating_mul(16).min(cap_symbols);
+        let est_files = file_count.min(if constrained { 16_384 } else { 131_072 });
+        self.symbol_index.reserve(est_symbols);
+        self.node_types.reserve(est_symbols);
+        self.symbol_files.reserve(est_symbols);
+        self.symbols_by_qualified.reserve(est_symbols / 2);
+        self.symbols_by_suffix.reserve(est_symbols / 2);
+        self.hot_functions.reserve(est_symbols / 2);
+        self.file_nodes.reserve(est_files);
+        self.file_intern_map.reserve(est_files);
+        self.tracker_mapping.reserve(est_files);
+        self.file_line_spans.reserve(est_files);
     }
 
     /// When true, materialize `Symbol.fields` as `Variable` graph nodes (CPG / `--with-cfg`).
@@ -360,11 +383,12 @@ impl GraphBuilder {
             return;
         };
         let end = node.end_line.unwrap_or(start);
-        let span = LineSpan {
-            start,
-            end,
-            id: node.id,
-        };
+        self.record_line_span_parts(file, start, end, node.id);
+    }
+
+    #[inline]
+    fn record_line_span_parts(&mut self, file: &str, start: usize, end: usize, id: Uuid) {
+        let span = LineSpan { start, end, id };
         if let Some((ref active_raw, _)) = self.active_file_raw
             && active_raw == file
         {
@@ -378,63 +402,88 @@ impl GraphBuilder {
         }
     }
 
+    #[inline]
+    fn push_qualified(&mut self, key: &str, id: Uuid) {
+        if let Some(bucket) = self.symbols_by_qualified.get_mut(key) {
+            bucket.push(id);
+        } else {
+            self.symbols_by_qualified
+                .insert(key.to_owned(), smallvec::smallvec![id]);
+        }
+    }
+
+    #[inline]
+    fn push_suffix(&mut self, key: &str, id: Uuid) {
+        if let Some(bucket) = self.symbols_by_suffix.get_mut(key) {
+            bucket.push(id);
+        } else {
+            self.symbols_by_suffix
+                .insert(key.to_owned(), smallvec::smallvec![id]);
+        }
+    }
+
     fn index_symbol_resolution(&mut self, name_part: &str, node: &Node, generated_qualified: bool) {
-        if rgctl_plugin_helpers::qualified_names::is_anonymous_callable(&node.name) {
+        self.index_symbol_resolution_parts(
+            name_part,
+            &node.name,
+            node.qualified_name.as_deref(),
+            node.id,
+            node.has_label("field"),
+            node.identity_discriminator().is_some(),
+            generated_qualified,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn index_symbol_resolution_parts(
+        &mut self,
+        name_part: &str,
+        node_name: &str,
+        qualified_name: Option<&str>,
+        node_id: Uuid,
+        is_field_member: bool,
+        has_identity_discriminator: bool,
+        generated_qualified: bool,
+    ) {
+        if rgctl_plugin_helpers::qualified_names::is_anonymous_callable(node_name) {
             return;
         }
-        if let Some(qualified) = &node.qualified_name {
-            self.symbols_by_qualified
-                .entry(qualified.to_string())
-                .or_default()
-                .push(node.id);
-            // Package-qualified suffixes (Java/Go): `com.foo.Bar.baz` → `Bar.baz`, `baz`.
-            // Skip for C struct field nodes (`Struct.field`, label `field`) — bare names
-            // like `data` would collide across the whole kernel.
-            let is_field_member = node.has_label("field");
+        if let Some(qualified) = qualified_name {
+            self.push_qualified(qualified, node_id);
             // File path components are not package or receiver aliases. Keep
             // the full qualified identity and bare lookup without expanding
             // every suffix of every path for generated file or lexical names.
-            let parts: Vec<&str> = if !is_field_member && !generated_qualified {
-                qualified.split('.').collect()
-            } else {
-                Vec::new()
-            };
-            if parts.len() >= 3 {
-                for i in 0..parts.len() {
-                    let suffix = parts[i..].join(".");
-                    self.symbols_by_suffix
-                        .entry(suffix)
-                        .or_default()
-                        .push(node.id);
+            if !is_field_member && !generated_qualified {
+                let mut dot_iter = qualified.match_indices('.');
+                if let (Some((first_dot, _)), Some((second_dot, _))) =
+                    (dot_iter.next(), dot_iter.next())
+                {
+                    self.push_suffix(qualified, node_id);
+                    self.push_suffix(&qualified[first_dot + 1..], node_id);
+                    self.push_suffix(&qualified[second_dot + 1..], node_id);
+                    for (dot_pos, _) in dot_iter {
+                        self.push_suffix(&qualified[dot_pos + 1..], node_id);
+                    }
                 }
             }
             // PHP namespace suffixes: `App\Service\AuthService` → `Service\AuthService`, `AuthService`.
             if !is_field_member && qualified.contains('\\') {
                 let trimmed = qualified.trim_start_matches('\\');
-                let ns_parts: Vec<&str> = trimmed.split('\\').collect();
-                if ns_parts.len() >= 2 {
-                    for i in 1..ns_parts.len() {
-                        let suffix = ns_parts[i..].join("\\");
-                        if !suffix.is_empty() {
-                            self.symbols_by_suffix
-                                .entry(suffix)
-                                .or_default()
-                                .push(node.id);
-                        }
+                for (pos, _) in trimmed.match_indices('\\') {
+                    let suffix = &trimmed[pos + 1..];
+                    if !suffix.is_empty() {
+                        self.push_suffix(suffix, node_id);
                     }
                 }
             }
             // Namespace-qualified callables also need bare suffixes without
             // the discriminator appended to symbol_index's logical key.
             // Without a discriminator, the key suffix loop below already adds them.
-            if !is_field_member && node.identity_discriminator().is_some() {
+            if !is_field_member && has_identity_discriminator {
                 for (offset, _) in qualified.match_indices("::") {
                     let suffix = &qualified[offset + 2..];
                     if !suffix.is_empty() {
-                        self.symbols_by_suffix
-                            .entry(suffix.to_owned())
-                            .or_default()
-                            .push(node.id);
+                        self.push_suffix(suffix, node_id);
                     }
                 }
             }
@@ -443,29 +492,17 @@ impl GraphBuilder {
                 if let Some((_, method)) = qualified.rsplit_once('#')
                     && !method.is_empty()
                 {
-                    self.symbols_by_suffix
-                        .entry(method.to_string())
-                        .or_default()
-                        .push(node.id);
+                    self.push_suffix(method, node_id);
                 } else if let Some((_, method)) = qualified.rsplit_once('.')
                     && !method.is_empty()
                 {
-                    self.symbols_by_suffix
-                        .entry(method.to_string())
-                        .or_default()
-                        .push(node.id);
-                } else if qualified.ends_with("::<entry>") && !node.name.is_empty() {
-                    self.symbols_by_suffix
-                        .entry(node.name.to_string())
-                        .or_default()
-                        .push(node.id);
+                    self.push_suffix(method, node_id);
+                } else if qualified.ends_with("::<entry>") && !node_name.is_empty() {
+                    self.push_suffix(node_name, node_id);
                 }
             }
         } else {
-            self.symbols_by_suffix
-                .entry(node.name.to_string())
-                .or_default()
-                .push(node.id);
+            self.push_suffix(node_name, node_id);
         }
         if generated_qualified {
             return;
@@ -473,23 +510,42 @@ impl GraphBuilder {
         // Strip internal `#field` partition tag before populating suffix lookup keys.
         let clean_name = name_part.strip_suffix("#field").unwrap_or(name_part);
         if clean_name.contains("::") {
-            let parts: Vec<&str> = clean_name.split("::").collect();
-            for i in 0..parts.len() {
-                let suffix = parts[i..].join("::");
-                self.symbols_by_suffix
-                    .entry(suffix)
-                    .or_default()
-                    .push(node.id);
+            self.push_suffix(clean_name, node_id);
+            for (pos, _) in clean_name.match_indices("::") {
+                self.push_suffix(&clean_name[pos + 2..], node_id);
             }
         } else {
             // For unqualified bare names the insert above already covers resolution —
             // skip to avoid a duplicate push + alloc per C-like symbol.
-            let duplicate_bare = node.qualified_name.is_none() && clean_name == node.name.as_str();
+            let duplicate_bare = qualified_name.is_none() && clean_name == node_name;
             if !duplicate_bare {
-                self.symbols_by_suffix
-                    .entry(clean_name.to_string())
-                    .or_default()
-                    .push(node.id);
+                self.push_suffix(clean_name, node_id);
+            }
+        }
+    }
+
+    fn commit_preencoded_node(
+        &mut self,
+        id: Uuid,
+        node_type: NodeType,
+        file_path: &str,
+        start_line: usize,
+        end_line: usize,
+        encoded_node: &[u8],
+    ) {
+        self.node_types.insert(id, node_type);
+        self.record_line_span_parts(file_path, start_line, end_line, id);
+        if self.active_tracker_key.is_some() {
+            self.active_tracker_ids.push(id);
+        } else {
+            let key = normalize_path_str(file_path).into_owned();
+            self.tracker_mapping.entry(key).or_default().push(id);
+        }
+        if let Some(spill) = self.spill.as_mut() {
+            if let Err(e) = spill.append_node_preencoded(id, encoded_node) {
+                self.spill_error = Some(e.to_string());
+            } else {
+                self.spilled_nodes += 1;
             }
         }
     }
@@ -643,6 +699,18 @@ impl GraphBuilder {
         body: Option<&str>,
         prep: Option<&SymbolPass1Prep>,
     ) -> Uuid {
+        self.add_symbol_with_prep_encoded(symbol, file_id, body, prep, None)
+    }
+
+    /// Add a symbol using worker-precomputed spill bytes when spilling and non-colliding.
+    pub(crate) fn add_symbol_with_prep_encoded(
+        &mut self,
+        symbol: &Symbol,
+        file_id: Uuid,
+        body: Option<&str>,
+        prep: Option<&SymbolPass1Prep>,
+        encoded_arena: Option<&[u8]>,
+    ) -> Uuid {
         let node_type = symbol_type_to_node_type(symbol.symbol_type);
         let discriminator_opt = symbol
             .identity_discriminator_str()
@@ -674,6 +742,7 @@ impl GraphBuilder {
         }
         let mut qn_override: Option<String> = None;
         let mut overloaded_base_qn: Option<String> = None;
+        let precomputed_disc = prep.and_then(|p| p.overload_disc);
         if has_identity_discriminator {
             if let Some(id) = self.get_symbol_id(key_file_intern, &key_name, node_type) {
                 return id;
@@ -682,6 +751,7 @@ impl GraphBuilder {
             symbol,
             key_file_intern,
             node_type,
+            precomputed_disc,
             &mut key_name,
             &mut qn_override,
             &mut overloaded_base_qn,
@@ -689,48 +759,108 @@ impl GraphBuilder {
             return id;
         }
 
-        let start_byte = prep.and_then(|p| p.start_byte).or(symbol.start_byte);
-        let end_byte = prep.and_then(|p| p.end_byte).or(symbol.end_byte);
-        let name_rel_offset = prep
-            .and_then(|p| p.name_rel_offset)
-            .or(symbol.name_rel_offset);
-        let name_token_len = prep
-            .and_then(|p| p.name_token_len)
-            .or(symbol.name_token_len);
-        let name_span_overflow = prep
-            .and_then(|p| p.name_span_overflow)
-            .or(symbol.name_span_overflow);
+        let role_str = symbol.callable_role_str();
+        let superseded = symbol.is_superseded_definition();
+        let param_id = symbol.parameter_identity_str();
+        let generated_qualified = matches!(
+            symbol.qualified_name_origin,
+            rgctl_plugin_api::QualifiedNameOrigin::File
+                | rgctl_plugin_api::QualifiedNameOrigin::Lexical
+        );
 
-        let mut node = Node::new(node_type, symbol.name.clone())
-            .with_file_path(symbol.location.file.clone())
-            .with_location(symbol.location.start_line, symbol.location.end_line)
-            .with_byte_spans(
-                start_byte,
-                end_byte,
-                name_rel_offset,
-                name_token_len,
-                name_span_overflow,
-            );
-        node.visibility = derive_symbol_visibility(symbol);
-
-        if let Some(qn) = qn_override.as_deref().or(symbol.qualified_name.as_deref()) {
-            node = node.with_qualified_name(qn);
-        }
-        if let Some(sig) = &symbol.signature {
-            node = node.with_signature(sig.clone());
-        }
-        if let Some(ret) = &symbol.return_type {
-            node = node.with_return_type(ret.clone());
-        }
-        if !symbol.parameters.is_empty() {
-            node = node.with_parameters(
-                symbol
-                    .parameters
-                    .iter()
-                    .cloned()
-                    .map(graph_parameter_from_plugin)
-                    .collect(),
-            );
+        // Fast path: when spilling without a code_index and with no overload QN rewrite,
+        // commit the worker's pre-serialized bincode Node bytes verbatim (zero merge-thread
+        // Node alloc, HashMap properties, UUID v5, or bincode::serialize).
+        if self.spill.is_some()
+            && self.code_index.is_none()
+            && qn_override.is_none()
+            && let (Some(p), Some(arena)) = (prep, encoded_arena)
+            && let (Some(id), Some((off, len))) = (p.node_id, p.encoded_node_range)
+        {
+            let start = off as usize;
+            let end = start + len as usize;
+            if let Some(encoded_bytes) = arena.get(start..end) {
+                if node_type == NodeType::Function && !self.node_types.contains_key(&id) {
+                    let (cyclomatic, cognitive, loc) = p.hot_metrics.unwrap_or((1, 1, 0));
+                    self.hot_functions.push(HotFunctionSummary {
+                        id,
+                        cyclomatic,
+                        cognitive,
+                        loc,
+                        token_bloom: p.token_bloom,
+                    });
+                }
+                if !has_identity_discriminator
+                    && matches!(
+                        symbol.symbol_type,
+                        SymbolType::Function | SymbolType::Method
+                    )
+                {
+                    let span = LineSpan {
+                        start: symbol.location.start_line,
+                        end: symbol.location.end_line.max(symbol.location.start_line),
+                        id,
+                    };
+                    let disc = precomputed_disc.unwrap_or_else(|| overload_disc(symbol));
+                    self.callable_disc.insert(id, (disc, span));
+                    if let Some(base_qn) = overloaded_base_qn {
+                        let entries = self
+                            .overloaded_callables
+                            .entry(symbol.location.file.clone())
+                            .or_default();
+                        if !entries.iter().any(|e| e.span.id == id) {
+                            entries.push(OverloadedCallableSpan {
+                                base_qn,
+                                bare_name: symbol.name.clone(),
+                                span,
+                            });
+                        }
+                    }
+                }
+                if role_str == Some("declaration") {
+                    self.declaration_ids.insert(id);
+                }
+                if role_str == Some("implementation")
+                    && !superseded
+                    && let Some(parameters) = param_id
+                {
+                    self.callable_parameters.insert(id, parameters.to_owned());
+                }
+                self.symbol_files.insert(id, file_intern);
+                self.index_symbol_resolution_parts(
+                    &key_name,
+                    &symbol.name,
+                    symbol.qualified_name.as_deref(),
+                    id,
+                    p.is_field_label,
+                    has_identity_discriminator,
+                    generated_qualified,
+                );
+                self.symbol_index.insert(
+                    (
+                        key_file_intern,
+                        key_name.into_owned().into_boxed_str(),
+                        node_type,
+                    ),
+                    id,
+                );
+                self.index_type_method(symbol, id);
+                self.index_import_binding(symbol);
+                self.commit_preencoded_node(
+                    id,
+                    node_type,
+                    &symbol.location.file,
+                    symbol.location.start_line,
+                    symbol.location.end_line,
+                    encoded_bytes,
+                );
+                self.add_edge(id, file_id, EdgeType::DefinedIn);
+                self.add_edge(file_id, id, EdgeType::Contains);
+                if self.materialize_fields {
+                    self.add_field_members(id, symbol, file_id);
+                }
+                return id;
+            }
         }
 
         let code_hash = prep.and_then(|p| p.code_hash.clone()).or_else(|| {
@@ -742,141 +872,15 @@ impl GraphBuilder {
                 }
             })
         });
-        if let Some(code_hash) = code_hash {
-            node = node.with_code_hash(code_hash);
-        }
-
-        let semantic_tags = if symbol.metadata.is_null() {
-            None
-        } else {
-            symbol
-                .metadata
-                .get("semantic_tags")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-        };
-        if let Some(bloom) = prep.and_then(|p| p.token_bloom) {
-            node = node.with_token_bloom(bloom);
-        } else if should_sketch_symbol(symbol.symbol_type, semantic_tags.is_some()) {
-            let bloom = build_token_bloom(
-                &symbol.name,
-                symbol.qualified_name.as_deref(),
-                symbol.signature.as_deref(),
-                body,
-                semantic_tags,
-            );
-            node = node.with_token_bloom(bloom);
-        }
-
         let metrics = rgctl_plugin_api::complexity_from_metadata(symbol);
-        let lang_str = symbol.language_str();
-        let role_str = symbol.callable_role_str();
-        let superseded = symbol.is_superseded_definition();
-        let override_id = symbol.override_identity_str();
-        let override_owner = symbol.override_owner_str();
-        let param_id = symbol.parameter_identity_str();
-        let generic_arity = symbol.generic_arity_val();
-
-        let prop_cap = usize::from(!symbol.modifiers.is_empty())
-            + usize::from(symbol.documentation.is_some())
-            + if metrics.is_some() { 5 } else { 0 }
-            + usize::from(lang_str.is_some())
-            + usize::from(role_str == Some("declaration"))
-            + usize::from(superseded)
-            + usize::from(override_id.is_some())
-            + usize::from(override_owner.is_some())
-            + usize::from(param_id.is_some())
-            + usize::from(generic_arity.is_some());
-        if prop_cap > 0 {
-            node.properties.reserve(prop_cap);
-        }
-
-        if let Some(lang) = lang_str {
-            node.properties
-                .insert("language".to_string(), lang.to_owned());
-        }
-        if !symbol.modifiers.is_empty() {
-            node.properties
-                .insert("modifiers".to_string(), symbol.modifiers.join(" "));
-        }
-        if let Some(doc) = &symbol.documentation {
-            node.properties
-                .insert("documentation".to_string(), doc.clone());
-        }
-        if let Some(ref m) = metrics {
-            node.properties
-                .insert("cyclomatic".to_string(), m.cyclomatic.to_string());
-            node.properties
-                .insert("cognitive".to_string(), m.cognitive.to_string());
-            node.properties.insert("loc".to_string(), m.loc.to_string());
-            node.properties
-                .insert("nesting_depth".to_string(), m.nesting_depth.to_string());
-            node.properties
-                .insert("returns".to_string(), m.returns.to_string());
-        }
-        if role_str == Some("declaration") {
-            node.properties
-                .insert("callable_role".to_string(), "declaration".to_string());
-        }
-        if superseded {
-            node.properties
-                .insert("superseded_definition".to_string(), "true".to_string());
-        }
-        if let Some(dispatch) = override_id
-            && (dispatch.is_empty() || discriminator_opt != Some(dispatch))
-        {
-            node.properties
-                .insert("override_identity".to_string(), dispatch.to_owned());
-        }
-        if let Some(owner) = override_owner {
-            node.properties
-                .insert("override_owner".to_string(), owner.to_owned());
-        }
-        if let Some(params) = param_id {
-            node.properties
-                .insert("parameter_identity".to_string(), params.to_owned());
-        }
-        if let Some(arity) = generic_arity {
-            node.properties
-                .insert("generic_arity".to_string(), arity.to_string());
-        }
-        if let Some(obj) = symbol.metadata.as_object() {
-            for (k, v) in obj {
-                if k == rgctl_plugin_api::COMPLEXITY_META_KEY
-                    || matches!(
-                        k.as_str(),
-                        "source_start_byte"
-                            | "source_end_byte"
-                            | "identity_discriminator"
-                            | "language"
-                            | "callable_role"
-                            | "override_identity"
-                            | "override_owner"
-                            | "parameter_identity"
-                            | "generic_arity"
-                            | "superseded_definition"
-                    )
-                {
-                    continue;
-                }
-                let prop_val = match v {
-                    serde_json::Value::String(s) => Some(s.clone()),
-                    serde_json::Value::Bool(b) => Some(b.to_string()),
-                    serde_json::Value::Number(n) => Some(n.to_string()),
-                    _ => None,
-                };
-                if let Some(s) = prop_val {
-                    if k == "kind" && s == "field" {
-                        node = node.with_label("field".to_string());
-                    }
-                    node.properties.insert(k.clone(), s);
-                }
-            }
-        }
-
-        if let Some(discriminator) = discriminator_opt {
-            node = node.with_identity_discriminator(discriminator);
-        }
+        let node = build_node_from_symbol(
+            symbol,
+            qn_override.as_deref(),
+            body,
+            code_hash,
+            prep,
+            metrics.as_ref(),
+        );
         let id = node.id;
         if node_type == NodeType::Function && !self.node_types.contains_key(&id) {
             let cyclomatic = metrics.as_ref().map_or(1, |m| m.cyclomatic) as u32;
@@ -903,7 +907,8 @@ impl GraphBuilder {
                 end: symbol.location.end_line.max(symbol.location.start_line),
                 id,
             };
-            self.callable_disc.insert(id, (overload_disc(symbol), span));
+            let disc = precomputed_disc.unwrap_or_else(|| overload_disc(symbol));
+            self.callable_disc.insert(id, (disc, span));
             if let Some(base_qn) = overloaded_base_qn {
                 let entries = self
                     .overloaded_callables
@@ -928,15 +933,7 @@ impl GraphBuilder {
             self.callable_parameters.insert(id, parameters.to_owned());
         }
         self.symbol_files.insert(id, file_intern);
-        self.index_symbol_resolution(
-            &key_name,
-            &node,
-            matches!(
-                symbol.qualified_name_origin,
-                rgctl_plugin_api::QualifiedNameOrigin::File
-                    | rgctl_plugin_api::QualifiedNameOrigin::Lexical
-            ),
-        );
+        self.index_symbol_resolution(&key_name, &node, generated_qualified);
         self.symbol_index.insert(
             (
                 key_file_intern,
@@ -1070,11 +1067,13 @@ impl GraphBuilder {
     ///
     /// Returns the existing node id when this symbol is a duplicate. Otherwise
     /// rewrites `key_name` / `qn_override` so the overload is stored beside the first.
+    #[allow(clippy::too_many_arguments)]
     fn resolve_overload_collision<'a>(
         &mut self,
         symbol: &'a Symbol,
         file_intern: u32,
         node_type: NodeType,
+        precomputed_disc: Option<u64>,
         key_name: &mut Cow<'a, str>,
         qn_override: &mut Option<String>,
         overloaded_base_qn: &mut Option<String>,
@@ -1086,7 +1085,7 @@ impl GraphBuilder {
         ) {
             return Some(existing);
         }
-        let disc = overload_disc(symbol);
+        let disc = precomputed_disc.unwrap_or_else(|| overload_disc(symbol));
         if let Some(&(first_disc, first_span)) = self.callable_disc.get(&existing)
             && first_disc != disc
         {
@@ -1288,7 +1287,7 @@ impl GraphBuilder {
                 .symbols_by_qualified
                 .get(owner)
                 .map(SmallVec::as_slice)
-                .or_else(|| self.symbols_by_suffix.get(owner).map(Vec::as_slice))
+                .or_else(|| self.symbols_by_suffix.get(owner).map(SmallVec::as_slice))
                 .is_some_and(|ids| {
                     ids.iter().any(|id| {
                         matches!(
@@ -1407,7 +1406,7 @@ impl GraphBuilder {
                         && (!free_only || !self.member_method_ids.contains(id))
                 })
             })
-            .or_else(|| self.symbols_by_suffix.get(name).map(Vec::as_slice))?;
+            .or_else(|| self.symbols_by_suffix.get(name).map(SmallVec::as_slice))?;
         let mut known = false;
         let mut global = None;
         let mut local = None;
@@ -1475,7 +1474,7 @@ impl GraphBuilder {
                             && (!free_only || !self.member_method_ids.contains(id))
                     })
                 })
-                .or_else(|| self.symbols_by_suffix.get(name).map(Vec::as_slice))?;
+                .or_else(|| self.symbols_by_suffix.get(name).map(SmallVec::as_slice))?;
             let eligible = |id: &Uuid| {
                 self.node_types.get(id) == Some(&NodeType::Function)
                     && (!free_only || !self.member_method_ids.contains(id))
@@ -1732,7 +1731,7 @@ impl GraphBuilder {
                 .symbols_by_qualified
                 .get(target)
                 .map(SmallVec::as_slice)
-                .or_else(|| self.symbols_by_suffix.get(target).map(Vec::as_slice))
+                .or_else(|| self.symbols_by_suffix.get(target).map(SmallVec::as_slice))
                 .is_some_and(|ids| self.unique_typed(ids, Some(NodeType::Function)).is_none());
         let mut to_id = if exact_id.is_some() {
             exact_id
@@ -1992,7 +1991,7 @@ impl GraphBuilder {
                 .symbols_by_qualified
                 .get(target)
                 .map(SmallVec::as_slice)
-                .or_else(|| self.symbols_by_suffix.get(target).map(Vec::as_slice))
+                .or_else(|| self.symbols_by_suffix.get(target).map(SmallVec::as_slice))
                 .is_some_and(|ids| self.unique_typed(ids, Some(NodeType::Function)).is_none());
         let mut to_id = if exact_id.is_some() {
             exact_id
@@ -3084,7 +3083,7 @@ impl GraphBuilder {
             .symbols_by_qualified
             .get(name)
             .map(SmallVec::as_slice)
-            .or_else(|| self.symbols_by_suffix.get(name).map(Vec::as_slice))?;
+            .or_else(|| self.symbols_by_suffix.get(name).map(SmallVec::as_slice))?;
         let mut result = None;
         for id in candidates {
             let nt = *self.node_types.get(id)?;
@@ -3560,6 +3559,206 @@ fn is_callable_kind(kind: NodeType) -> bool {
             | NodeType::AnsibleTask
             | NodeType::AnsibleHandler
     )
+}
+
+pub(crate) fn overload_disc_for_symbol(symbol: &Symbol) -> u64 {
+    overload_disc(symbol)
+}
+
+/// Construct the canonical [`Node`] for `symbol` (shared between parallel extract workers and
+/// the merge-thread fallback so pre-encoded bytes match bit-for-bit).
+pub(crate) fn build_node_from_symbol(
+    symbol: &Symbol,
+    qn_override: Option<&str>,
+    body: Option<&str>,
+    code_hash: Option<String>,
+    prep: Option<&SymbolPass1Prep>,
+    metrics: Option<&ComplexityMetrics>,
+) -> Node {
+    let node_type = symbol_type_to_node_type(symbol.symbol_type);
+    let discriminator_opt = symbol
+        .identity_discriminator_str()
+        .filter(|v| !v.is_empty());
+
+    let start_byte = prep.and_then(|p| p.start_byte).or(symbol.start_byte);
+    let end_byte = prep.and_then(|p| p.end_byte).or(symbol.end_byte);
+    let name_rel_offset = prep
+        .and_then(|p| p.name_rel_offset)
+        .or(symbol.name_rel_offset);
+    let name_token_len = prep
+        .and_then(|p| p.name_token_len)
+        .or(symbol.name_token_len);
+    let name_span_overflow = prep
+        .and_then(|p| p.name_span_overflow)
+        .or(symbol.name_span_overflow);
+
+    let mut node = Node::new(node_type, symbol.name.clone())
+        .with_file_path(symbol.location.file.clone())
+        .with_location(symbol.location.start_line, symbol.location.end_line)
+        .with_byte_spans(
+            start_byte,
+            end_byte,
+            name_rel_offset,
+            name_token_len,
+            name_span_overflow,
+        );
+    node.visibility = derive_symbol_visibility(symbol);
+
+    if let Some(qn) = qn_override.or(symbol.qualified_name.as_deref()) {
+        node = node.with_qualified_name(qn);
+    }
+    if let Some(sig) = &symbol.signature {
+        node = node.with_signature(sig.clone());
+    }
+    if let Some(ret) = &symbol.return_type {
+        node = node.with_return_type(ret.clone());
+    }
+    if !symbol.parameters.is_empty() {
+        node = node.with_parameters(
+            symbol
+                .parameters
+                .iter()
+                .cloned()
+                .map(graph_parameter_from_plugin)
+                .collect(),
+        );
+    }
+
+    if let Some(code_hash) = code_hash {
+        node = node.with_code_hash(code_hash);
+    }
+
+    let semantic_tags = if symbol.metadata.is_null() {
+        None
+    } else {
+        symbol
+            .metadata
+            .get("semantic_tags")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+    };
+    if let Some(bloom) = prep.and_then(|p| p.token_bloom) {
+        node = node.with_token_bloom(bloom);
+    } else if should_sketch_symbol(symbol.symbol_type, semantic_tags.is_some()) {
+        let bloom = build_token_bloom(
+            &symbol.name,
+            symbol.qualified_name.as_deref(),
+            symbol.signature.as_deref(),
+            body,
+            semantic_tags,
+        );
+        node = node.with_token_bloom(bloom);
+    }
+
+    let lang_str = symbol.language_str();
+    let role_str = symbol.callable_role_str();
+    let superseded = symbol.is_superseded_definition();
+    let override_id = symbol.override_identity_str();
+    let override_owner = symbol.override_owner_str();
+    let param_id = symbol.parameter_identity_str();
+    let generic_arity = symbol.generic_arity_val();
+
+    let prop_cap = usize::from(!symbol.modifiers.is_empty())
+        + usize::from(symbol.documentation.is_some())
+        + if metrics.is_some() { 5 } else { 0 }
+        + usize::from(lang_str.is_some())
+        + usize::from(role_str == Some("declaration"))
+        + usize::from(superseded)
+        + usize::from(override_id.is_some())
+        + usize::from(override_owner.is_some())
+        + usize::from(param_id.is_some())
+        + usize::from(generic_arity.is_some());
+    if prop_cap > 0 {
+        node.properties.reserve(prop_cap);
+    }
+
+    if let Some(lang) = lang_str {
+        node.properties
+            .insert("language".to_string(), lang.to_owned());
+    }
+    if !symbol.modifiers.is_empty() {
+        node.properties
+            .insert("modifiers".to_string(), symbol.modifiers.join(" "));
+    }
+    if let Some(doc) = &symbol.documentation {
+        node.properties
+            .insert("documentation".to_string(), doc.clone());
+    }
+    if let Some(m) = metrics {
+        node.properties
+            .insert("cyclomatic".to_string(), m.cyclomatic.to_string());
+        node.properties
+            .insert("cognitive".to_string(), m.cognitive.to_string());
+        node.properties.insert("loc".to_string(), m.loc.to_string());
+        node.properties
+            .insert("nesting_depth".to_string(), m.nesting_depth.to_string());
+        node.properties
+            .insert("returns".to_string(), m.returns.to_string());
+    }
+    if role_str == Some("declaration") {
+        node.properties
+            .insert("callable_role".to_string(), "declaration".to_string());
+    }
+    if superseded {
+        node.properties
+            .insert("superseded_definition".to_string(), "true".to_string());
+    }
+    if let Some(dispatch) = override_id
+        && (dispatch.is_empty() || discriminator_opt != Some(dispatch))
+    {
+        node.properties
+            .insert("override_identity".to_string(), dispatch.to_owned());
+    }
+    if let Some(owner) = override_owner {
+        node.properties
+            .insert("override_owner".to_string(), owner.to_owned());
+    }
+    if let Some(params) = param_id {
+        node.properties
+            .insert("parameter_identity".to_string(), params.to_owned());
+    }
+    if let Some(arity) = generic_arity {
+        node.properties
+            .insert("generic_arity".to_string(), arity.to_string());
+    }
+    if let Some(obj) = symbol.metadata.as_object() {
+        for (k, v) in obj {
+            if k == rgctl_plugin_api::COMPLEXITY_META_KEY
+                || matches!(
+                    k.as_str(),
+                    "source_start_byte"
+                        | "source_end_byte"
+                        | "identity_discriminator"
+                        | "language"
+                        | "callable_role"
+                        | "override_identity"
+                        | "override_owner"
+                        | "parameter_identity"
+                        | "generic_arity"
+                        | "superseded_definition"
+                )
+            {
+                continue;
+            }
+            let prop_val = match v {
+                serde_json::Value::String(s) => Some(s.clone()),
+                serde_json::Value::Bool(b) => Some(b.to_string()),
+                serde_json::Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            };
+            if let Some(s) = prop_val {
+                if k == "kind" && s == "field" {
+                    node = node.with_label("field".to_string());
+                }
+                node.properties.insert(k.clone(), s);
+            }
+        }
+    }
+
+    if let Some(discriminator) = discriminator_opt {
+        node = node.with_identity_discriminator(discriminator);
+    }
+    node
 }
 
 fn overload_disc(symbol: &Symbol) -> u64 {
