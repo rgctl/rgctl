@@ -16,6 +16,13 @@ use tree_sitter::{Node, Tree};
 #[path = "cfg_predicate_tests.rs"]
 mod predicate_tests;
 
+#[cfg(test)]
+#[path = "formal_entry_tests.rs"]
+mod formal_entry_tests;
+
+#[path = "local_operand_capture.rs"]
+mod local_operand_capture;
+
 /// Maximum AST recursion depth for CFG expression walks (matches C++ extraction cap).
 const AST_WALK_MAX_DEPTH: usize = 2048;
 
@@ -179,6 +186,7 @@ const CFG_HANDLED_KINDS: &[&str] = &[
     "local_declaration_statement",
     "local_function_statement",
     "local_variable_declaration",
+    "lexical_declaration",
     "lock_statement",
     "logical_and_expression",
     "logical_or_expression",
@@ -360,6 +368,22 @@ impl ParsedSourceFile {
         })
     }
 
+    /// Lower module/package initialization using this cached native tree.
+    /// Callable/class bodies remain separate procedures and are not executed here.
+    pub fn build_module_cfg(&self, language: &str, source: &[u8]) -> Result<ControlFlowGraph> {
+        let root = self.tree.root_node();
+        let mut cfg = ControlFlowGraph::new();
+        cfg.operands = crate::operands::lower_function_operands(language, root, root, source)?;
+        let mut builder = CfgBuilder::new(&mut cfg, language);
+        builder.module_mode = true;
+        builder.visit_block(root, source)?;
+        if builder.cfg.exits.is_empty() {
+            builder.cfg.exits.push(builder.current_block);
+        }
+        builder.cfg.prune_unreachable_blocks();
+        Ok(cfg)
+    }
+
     /// Borrow the cached tree-sitter [`Tree`].
     pub fn tree(&self) -> &Tree {
         &self.tree
@@ -469,13 +493,18 @@ pub fn seek_function_node<'a>(
     else {
         return Ok(None);
     };
-    if function_kinds.contains(&node.kind()) {
+    if function_kinds.contains(&node.kind())
+        || crate::language_profile::native_callable_literal(language, node.kind())
+        || (language == "java" && rgctl_plugin_helpers::java::initialization_name(node).is_some())
+    {
         return Ok(Some(node));
     }
     // Walk parents in case the named descendant is an inner name/body node.
     let mut cur = node;
     while let Some(parent) = cur.parent() {
-        if function_kinds.contains(&parent.kind()) {
+        if function_kinds.contains(&parent.kind())
+            || crate::language_profile::native_callable_literal(language, parent.kind())
+        {
             return Ok(Some(parent));
         }
         cur = parent;
@@ -584,10 +613,21 @@ fn collect_function_locations(
     language: &str,
     out: &mut FunctionLocationIndex,
 ) {
+    let literal_names = if language == "go" {
+        rgctl_plugin_helpers::go::literal_names(root)
+    } else {
+        HashMap::new()
+    };
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
-        if function_kinds.contains(&node.kind())
-            && let Some(func_name) = callable_name_for_cfg(node, source, language)
+        if !(language == "java" && node.kind() == "static_initializer")
+            && (function_kinds.contains(&node.kind())
+                || (language == "java"
+                    && rgctl_plugin_helpers::java::initialization_name(node).is_some()))
+            && let Some(func_name) = literal_names
+                .get(&node.id())
+                .cloned()
+                .or_else(|| callable_name_for_cfg(node, source, language))
         {
             let loc = FunctionLocation {
                 start_byte: node.start_byte(),
@@ -597,6 +637,15 @@ fn collect_function_locations(
             };
             out.by_name.entry(func_name.clone()).or_default().push(loc);
             out.by_name_first.entry(func_name.clone()).or_insert(loc);
+            if ecma_constructor_owner(node, source, language).is_some()
+                && func_name != "constructor"
+            {
+                out.by_name
+                    .entry("constructor".into())
+                    .or_default()
+                    .push(loc);
+                out.by_name_first.entry("constructor".into()).or_insert(loc);
+            }
         }
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
@@ -611,8 +660,20 @@ fn parse_language(language: &str, source: &[u8]) -> Result<Tree> {
 
 /// Resolve the Function name CFG should look up, matching language-plugin naming.
 fn callable_name_for_cfg(node: Node<'_>, source: &[u8], language: &str) -> Option<String> {
+    if language == "java"
+        && let Some(name) = rgctl_plugin_helpers::java::initialization_name(node)
+    {
+        return Some(name.into());
+    }
     match language {
-        "javascript" | "js" | "typescript" | "ts" => ecmascript_function_symbol_name(node, source),
+        "swift" if node.kind() == "init_declaration" => Some("init".to_owned()),
+        "javascript" | "js" | "typescript" | "ts" => ecma_constructor_owner(node, source, language)
+            .map(str::to_owned)
+            .or_else(|| ecmascript_function_symbol_name(node, source)),
+        "lua" if node.kind() == "function_declaration" => node
+            .child_by_field_name("name")
+            .and_then(|name| name.utf8_text(source).ok())
+            .map(str::to_owned),
         "puppet" => {
             // Prefer class_identifier / identifier / node_name over other children.
             let mut cursor = node.walk();
@@ -644,6 +705,30 @@ fn callable_name_for_cfg(node: Node<'_>, source: &[u8], language: &str) -> Optio
         }
         _ => extract_name_from_node(node, source).ok().flatten(),
     }
+}
+
+// Match the plugin's constructor Function name (the enclosing class), while
+// retaining the source spelling as a legacy name-only lookup alias. The native
+// method -> class_body -> class path has fixed depth; do not walk ancestors.
+fn ecma_constructor_owner<'source>(
+    node: Node<'_>,
+    source: &'source [u8],
+    language: &str,
+) -> Option<&'source str> {
+    if !matches!(language, "javascript" | "js" | "typescript" | "ts")
+        || node.kind() != "method_definition"
+        || node.child_by_field_name("name")?.utf8_text(source).ok()? != "constructor"
+    {
+        return None;
+    }
+    let body = node.parent()?;
+    if body.kind() != "class_body" {
+        return None;
+    }
+    body.parent()?
+        .child_by_field_name("name")?
+        .utf8_text(source)
+        .ok()
 }
 
 /// Elixir `def`/`defp`/… calls: name is the first argument call/identifier, not `def`.
@@ -788,9 +873,14 @@ fn find_function_by_name<'a>(
     let mut ambiguous_bodiless = false;
     let mut stack = vec![node];
     while let Some(node) = stack.pop() {
-        if function_kinds.contains(&node.kind())
+        if !(language == "java" && node.kind() == "static_initializer")
+            && (function_kinds.contains(&node.kind())
+                || (language == "java"
+                    && rgctl_plugin_helpers::java::initialization_name(node).is_some()))
             && let Some(func_name) = callable_name_for_cfg(node, source, language)
-            && func_name == name
+            && (func_name == name
+                || (name == "constructor"
+                    && ecma_constructor_owner(node, source, language).is_some()))
         {
             if function_body_node(node, language).is_some() {
                 if found_with_body.is_some() {
@@ -866,6 +956,26 @@ fn build_cfg_from_function_node(
     source: &[u8],
     function_name: &str,
 ) -> Result<ControlFlowGraph> {
+    if language == "java"
+        && let Some(name) = rgctl_plugin_helpers::java::initialization_name(func_node)
+        && name == function_name
+    {
+        let static_ = name == "<clinit>";
+        let roots = rgctl_plugin_helpers::java::initialization_roots(func_node, static_);
+        let mut cfg = ControlFlowGraph::new();
+        cfg.operands =
+            crate::operands::lower_operand_roots(language, func_node, func_node, &roots, source)?;
+        let mut builder = CfgBuilder::new(&mut cfg, language);
+        builder.seed_formal_definitions(func_node.start_position().row + 1)?;
+        for root in roots {
+            builder.visit_statement(root, source)?;
+        }
+        if builder.flow_active {
+            builder.cfg.exits.push(builder.current_block);
+        }
+        builder.cfg.prune_unreachable_blocks();
+        return Ok(cfg);
+    }
     let mut cfg = ControlFlowGraph::new();
     cfg.local_types = crate::field_write_locals::extract_param_types_in_function(
         language,
@@ -873,7 +983,11 @@ fn build_cfg_from_function_node(
         source,
         function_name,
     );
+    if let Some(body) = function_body_node(func_node, language) {
+        cfg.operands = crate::operands::lower_function_operands(language, func_node, body, source)?;
+    }
     let mut builder = CfgBuilder::new(&mut cfg, language);
+    builder.seed_formal_definitions(func_node.start_position().row + 1)?;
     builder.build_function(func_node, source)?;
     Ok(cfg)
 }
@@ -918,10 +1032,13 @@ struct CfgBuilder<'a> {
     stmt_walk_depth_warned: bool,
     /// Lexical block frames: bare local name → scoped id (`x` or `x#N`).
     scope_frames: Vec<HashMap<String, String>>,
+    module_mode: bool,
     /// Monotonic id for shadowed locals (`x#1`, `x#2`, …).
     next_shadow_id: u32,
     /// Set after the function-body block has been entered (nested blocks push frames).
     block_scope_entered: bool,
+    /// Query-free native source/CFG links reused throughout one function build.
+    operand_anchors: local_operand_capture::OperandAnchors,
 }
 
 struct BreakableContext {
@@ -942,6 +1059,7 @@ struct DeferredCall {
 impl<'a> CfgBuilder<'a> {
     fn new(cfg: &'a mut ControlFlowGraph, language: &'a str) -> Self {
         let entry = cfg.entry;
+        let operand_anchors = local_operand_capture::OperandAnchors::new(&cfg.operands);
         Self {
             cfg,
             current_block: entry,
@@ -964,8 +1082,10 @@ impl<'a> CfgBuilder<'a> {
             statement_depth: 0,
             stmt_walk_depth_warned: false,
             scope_frames: vec![HashMap::new()],
+            module_mode: false,
             next_shadow_id: 1,
             block_scope_entered: false,
+            operand_anchors,
         }
     }
 
@@ -1012,6 +1132,7 @@ impl<'a> CfgBuilder<'a> {
         defined: SmallVec<[DefVar; 2]>,
         used: SmallVec<[String; 3]>,
         is_declaration: bool,
+        reuse_current: bool,
     ) -> (SmallVec<[DefVar; 2]>, SmallVec<[String; 3]>) {
         // RHS uses must resolve against the *prior* binding (`let x = x + 1`).
         let used: SmallVec<[String; 3]> = used
@@ -1023,7 +1144,14 @@ impl<'a> CfgBuilder<'a> {
             .map(|dv| match dv {
                 DefVar::Local(name) => {
                     let scoped = if is_declaration {
-                        self.bind_local(&name)
+                        if reuse_current
+                            && let Some(existing) =
+                                self.scope_frames.last().and_then(|f| f.get(&name))
+                        {
+                            existing.clone()
+                        } else {
+                            self.bind_local(&name)
+                        }
                     } else {
                         self.resolve_local(&name)
                     };
@@ -1038,6 +1166,29 @@ impl<'a> CfgBuilder<'a> {
         (defined, used)
     }
 
+    /// Formal values exist on entry, before any body definition can shadow them.
+    /// The typed ID bridges the operand/binding API to ordinary CFG/PDG analysis.
+    fn seed_formal_definitions(&mut self, line: usize) -> Result<()> {
+        for index in 0..self.cfg.operands.formals.len() {
+            let formal = &self.cfg.operands.formals[index];
+            let Some(name) = self.cfg.operands.operand_name(formal.name) else {
+                continue;
+            };
+            let name = name.to_owned();
+            let value = formal.value;
+            let scoped = self.bind_local(&name);
+            self.capture_formal_write(&scoped, value)?;
+            self.add_statement_to_current(Statement {
+                kind: StatementKind::Parameter(crate::operands::FormalId(index as u32)),
+                line,
+                text: name,
+                defined_vars: smallvec::smallvec![DefVar::Local(scoped)],
+                used_vars: SmallVec::new(),
+            });
+        }
+        Ok(())
+    }
+
     fn build_function(&mut self, func_node: Node, source: &[u8]) -> Result<()> {
         let body =
             function_body_node(func_node, self.language).ok_or_else(|| Error::ParseError {
@@ -1045,7 +1196,13 @@ impl<'a> CfgBuilder<'a> {
                 line: func_node.start_position().row + 1,
                 message: "Function has no body".to_string(),
             })?;
-        self.visit_block(body, source)?;
+        if crate::language_profile::native_callable_literal(self.language, func_node.kind())
+            && !is_block_like(body.kind())
+        {
+            self.visit_statement(body, source)?;
+        } else {
+            self.visit_block(body, source)?;
+        }
         if self.flow_active {
             if !self.defer_stack.is_empty() {
                 self.unwind_defers_to_exit(CfgEdgeType::Return);
@@ -1058,6 +1215,20 @@ impl<'a> CfgBuilder<'a> {
         }
         self.cfg.prune_unreachable_blocks();
         self.cfg.contract_empty_blocks();
+        let blocks = &self.cfg.blocks;
+        let retained = |position: crate::operands::StatementRef| {
+            blocks
+                .get(&position.block)
+                .is_some_and(|b| (position.index as usize) < b.statements.len())
+        };
+        self.cfg
+            .operands
+            .local_uses
+            .retain(|u| retained(u.statement));
+        self.cfg
+            .operands
+            .local_writes
+            .retain(|w| retained(w.statement));
         Ok(())
     }
 
@@ -1090,9 +1261,18 @@ impl<'a> CfgBuilder<'a> {
     fn add_statement(&mut self, node: Node, source: &[u8], kind: StatementKind) -> Result<()> {
         let line = node.start_position().row + 1;
         let text = node.utf8_text(source)?.trim().to_string();
-        let (defined_vars, used_vars) = extract_def_use(node, source);
+        let (mut defined_vars, mut used_vars) = extract_def_use(node, source);
+        defined_vars.sort();
+        used_vars.sort();
+        self.capture_local_reads(node, &used_vars)?;
         let is_decl = matches!(kind, StatementKind::Declaration);
-        let (defined_vars, used_vars) = self.rewrite_scoped_vars(defined_vars, used_vars, is_decl);
+        let (defined_vars, used_vars) = self.rewrite_scoped_vars(
+            defined_vars,
+            used_vars,
+            is_decl,
+            self.language == "go" && node.kind() == "short_var_declaration",
+        );
+        self.capture_local_writes(node, source, &defined_vars)?;
         let stmt = Statement {
             kind,
             line,
@@ -1139,11 +1319,14 @@ impl<'a> CfgBuilder<'a> {
 
     fn visit_block(&mut self, node: Node, source: &[u8]) -> Result<BlockId> {
         // First block-like is the function body (reuse root frame); nested blocks push.
-        let should_push = is_block_like(node.kind()) && self.block_scope_entered;
+        // `statement_list` is a transparent grammar wrapper (not another
+        // lexical block inside a Go function's braces).
+        let owns_scope = is_block_like(node.kind()) && node.kind() != "statement_list";
+        let should_push = owns_scope && self.block_scope_entered;
         if should_push {
             self.push_scope_frame();
         }
-        if is_block_like(node.kind()) {
+        if owns_scope {
             self.block_scope_entered = true;
         }
         let mut using_decls = 0usize;
@@ -1174,6 +1357,19 @@ impl<'a> CfgBuilder<'a> {
     }
 
     fn visit_statement(&mut self, node: Node, source: &[u8]) -> Result<()> {
+        if self.module_mode
+            && (crate::language_profile::function_kinds_for(self.language)?.contains(&node.kind())
+                || matches!(
+                    node.kind(),
+                    "class_definition"
+                        | "class_declaration"
+                        | "interface_declaration"
+                        | "type_declaration"
+                        | "decorated_definition"
+                ))
+        {
+            return Ok(());
+        }
         if !self.flow_active {
             return Ok(());
         }
@@ -1318,7 +1514,11 @@ impl<'a> CfgBuilder<'a> {
                 }
                 Ok(())
             }
-            "property_declaration" => {
+            "property_declaration"
+            | "val_definition"
+            | "var_definition"
+            | "field_declaration"
+            | "constant_declaration" => {
                 self.visit_declaration_initializers(node, source)?;
                 if !self.flow_active {
                     return Ok(());
@@ -1406,6 +1606,7 @@ impl<'a> CfgBuilder<'a> {
             | "var_declaration"
             | "const_declaration"
             | "variable_declaration"
+            | "lexical_declaration"
             | "local_declaration_statement"
             | "local_variable_declaration"
             | "declaration"
@@ -1745,6 +1946,20 @@ impl<'a> CfgBuilder<'a> {
             if !self.flow_active {
                 return Ok(());
             }
+            if self.module_mode
+                && (function_kinds_for(self.language)?.contains(&node.kind())
+                    || matches!(
+                        node.kind(),
+                        "func_literal"
+                            | "function_literal"
+                            | "lambda"
+                            | "lambda_expression"
+                            | "arrow_function"
+                            | "closure_expression"
+                    ))
+            {
+                continue;
+            }
             match node.kind() {
                 "try_expression" => self.visit_try_expression(node, source)?,
                 "await_expression" => self.visit_await_expression(node, source)?,
@@ -1822,7 +2037,10 @@ impl<'a> CfgBuilder<'a> {
 
         self.flow_active = true;
         self.current_block = true_block;
-        if let Some(cons) = node.child_by_field_name("consequence") {
+        if let Some(cons) = node
+            .child_by_field_name("consequence")
+            .or_else(|| node.child_by_field_name("body"))
+        {
             self.visit_expr_for_control_flow(cons, source)?;
             if self.flow_active {
                 self.add_statement(cons, source, StatementKind::Expression)?;
@@ -4406,6 +4624,19 @@ impl<'a> CfgBuilder<'a> {
     }
 
     fn visit_switch(&mut self, node: Node, source: &[u8]) -> Result<()> {
+        let scoped_alias = self.language == "go"
+            && node.kind() == "type_switch_statement"
+            && node.child_by_field_name("alias").is_some();
+        if scoped_alias {
+            self.push_scope_frame();
+        }
+        let result = self.visit_switch_inner(node, source);
+        if scoped_alias {
+            self.pop_scope_frame();
+        }
+        result
+    }
+    fn visit_switch_inner(&mut self, node: Node, source: &[u8]) -> Result<()> {
         // Go: `switch init; value` — init runs before the branch.
         if let Some(init) = node.child_by_field_name("initializer") {
             self.visit_statement(init, source)?;
@@ -4418,6 +4649,36 @@ impl<'a> CfgBuilder<'a> {
                     break;
                 }
             }
+        }
+
+        // A Go type-switch alias is the successful selected value in each arm.
+        // Keep all possible origins; branch type filtering is a separate concern.
+        if self.language == "go"
+            && node.kind() == "type_switch_statement"
+            && let (Some(alias), Some(value)) = (
+                node.child_by_field_name("alias")
+                    .and_then(|n| n.named_child(0)),
+                node.child_by_field_name("value"),
+            )
+            && alias.kind() == "identifier"
+        {
+            let (_, mut used) = extract_def_use(value, source);
+            used.sort();
+            self.capture_local_reads(value, &used)?;
+            let defined = smallvec::smallvec![DefVar::local(alias.utf8_text(source)?)];
+            let (defined_vars, used_vars) = self.rewrite_scoped_vars(defined, used, true, false);
+            self.capture_local_writes(node, source, &defined_vars)?;
+            self.add_statement_to_current(Statement {
+                kind: StatementKind::Declaration,
+                line: node.start_position().row + 1,
+                text: format!(
+                    "{} := {}.(type)",
+                    alias.utf8_text(source)?,
+                    value.utf8_text(source)?
+                ),
+                defined_vars,
+                used_vars,
+            });
         }
 
         // C++17: `switch (init; cond)` — init inside condition_clause.
@@ -5381,6 +5642,7 @@ fn is_block_like(kind: &str) -> bool {
             | "else_block" // Elixir if/else arms
             | "body" // HCL / Terraform block body
             | "program"
+            | "module"
             | "async_block"
             | "unsafe_block"
             | "subshell" // Bash `( … )`
@@ -5389,6 +5651,24 @@ fn is_block_like(kind: &str) -> bool {
 
 fn function_body_node<'a>(func_node: Node<'a>, language: &str) -> Option<Node<'a>> {
     let lang = language.to_lowercase();
+    if matches!(lang.as_str(), "kotlin" | "swift") && func_node.kind() == "lambda_literal" {
+        return find_direct_child_kind(func_node, "statements")
+            .or_else(|| func_node.named_children(&mut func_node.walk()).last());
+    }
+    if lang == "scala" && func_node.kind() == "lambda_expression" {
+        return func_node.named_children(&mut func_node.walk()).last();
+    }
+    if lang == "elixir" && func_node.kind() == "anonymous_function" {
+        return func_node
+            .named_children(&mut func_node.walk())
+            .find(|n| n.kind() == "stab_clause")
+            .and_then(|clause| clause.child_by_field_name("right"));
+    }
+    if lang == "ruby" && func_node.kind() == "lambda" {
+        return func_node
+            .child_by_field_name("body")
+            .and_then(|block| block.child_by_field_name("body").or(Some(block)));
+    }
     // Elixir `def … do … end` — body is the `do_block` child of the `call`.
     if matches!(lang.as_str(), "elixir" | "ex") && func_node.kind() == "call" {
         return func_node
@@ -5794,8 +6074,8 @@ fn process(x: i32, y: i32, mut z: i32) -> i32 {
         let cfg = build_cfg_for_function("rust", code, "process").unwrap();
         assert_eq!(
             cfg.blocks.len(),
-            6,
-            "expected 6 blocks after empty contraction, got {}:\n{}",
+            7,
+            "expected formal entry plus 6 body blocks after empty contraction, got {}:\n{}",
             cfg.blocks.len(),
             cfg.to_dot()
         );
@@ -5963,7 +6243,11 @@ fn loop_example(n: i32) -> i32 {
     fn rust_block_ids(cfg: &ControlFlowGraph, needle: &str) -> Vec<BlockId> {
         cfg.blocks
             .values()
-            .filter(|b| b.statements.iter().any(|s| s.text.contains(needle)))
+            .filter(|b| {
+                b.statements.iter().any(|s| {
+                    !matches!(s.kind, StatementKind::Parameter(_)) && s.text.contains(needle)
+                })
+            })
             .map(|b| b.id)
             .collect()
     }

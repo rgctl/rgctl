@@ -1,0 +1,124 @@
+[
+  {
+    "language": "c",
+    "file": "rgctl-tests/ecommerce-c/correctness/environment_flow.c",
+    "shared_mode": "module",
+    "capture_kind": null
+  },
+  {
+    "language": "cpp",
+    "file": "rgctl-tests/ecommerce-cpp/correctness/environment_flow.cpp",
+    "shared_mode": "module",
+    "capture_kind": "lambda_expression"
+  },
+  {
+    "language": "csharp",
+    "file": "rgctl-tests/ecommerce-csharp/correctness/environment_flow.cs",
+    "shared_mode": "module",
+    "capture_kind": "lambda_expression"
+  },
+  {
+    "language": "java",
+    "file": "rgctl-tests/ecommerce-java/correctness/environment_flow.java",
+    "shared_mode": "static",
+    "capture_kind": "lambda_expression"
+  },
+  {
+    "language": "groovy",
+    "file": "rgctl-tests/ecommerce-groovy/correctness/environment_flow.groovy",
+    "shared_mode": "module",
+    "capture_kind": "lambda_expression"
+  },
+  {
+    "language": "go",
+    "file": "rgctl-tests/ecommerce-go/correctness/environment_flow.go",
+    "shared_mode": "module",
+    "capture_kind": "func_literal"
+  },
+  {
+    "language": "javascript",
+    "file": "rgctl-tests/ecommerce-javascript/correctness/environment_flow.js",
+    "shared_mode": "module",
+    "capture_kind": "arrow_function"
+  },
+  {
+    "language": "typescript",
+    "file": "rgctl-tests/ecommerce-typescript/correctness/environment_flow.ts",
+    "shared_mode": "module",
+    "capture_kind": "arrow_function"
+  },
+  {
+    "language": "kotlin",
+    "file": "rgctl-tests/ecommerce-kotlin/correctness/environment_flow.kt",
+    "shared_mode": "module",
+    "capture_kind": "lambda_literal"
+  },
+  {
+    "language": "php",
+    "file": "rgctl-tests/ecommerce-php/correctness/environment_flow.php",
+    "shared_mode": "module",
+    "capture_kind": "anonymous_function",
+    "blocked_capture_kind": "anonymous_function"
+  },
+  {
+    "language": "puppet",
+    "file": "rgctl-tests/ecommerce-puppet/correctness/environment_flow.pp",
+    "shared_mode": "module",
+    "capture_kind": "iterator_statement"
+  },
+  {
+    "language": "python",
+    "file": "rgctl-tests/ecommerce-python/correctness/environment_flow.py",
+    "shared_mode": "module",
+    "capture_kind": "lambda"
+  },
+  {
+    "language": "ruby",
+    "file": "rgctl-tests/ecommerce-ruby/correctness/environment_flow.rb",
+    "shared_mode": "module",
+    "capture_kind": "lambda",
+    "blocked_capture_kind": "method"
+  },
+  {
+    "language": "rust",
+    "file": "rgctl-tests/ecommerce-rust/correctness/environment_flow.rs",
+    "shared_mode": "module",
+    "capture_kind": "closure_expression"
+  },
+  {
+    "language": "swift",
+    "file": "tests/fixtures/correctness_matrix/swift/correctness/environment_flow.swift",
+    "shared_mode": "module",
+    "capture_kind": "lambda_literal"
+  },
+  {
+    "language": "scala",
+    "file": "tests/fixtures/correctness_matrix/scala/correctness/environment_flow.scala",
+    "shared_mode": "module",
+    "capture_kind": "lambda_expression"
+  },
+  {
+    "language": "dart",
+    "file": "tests/fixtures/correctness_matrix/dart/correctness/environment_flow.dart",
+    "shared_mode": "module",
+    "capture_kind": "function_expression"
+  },
+  {
+    "language": "elixir",
+    "file": "tests/fixtures/correctness_matrix/elixir/correctness/environment_flow.ex",
+    "shared_mode": "closure_only",
+    "capture_kind": "anonymous_function"
+  },
+  {
+    "language": "lua",
+    "file": "tests/fixtures/correctness_matrix/lua/correctness/environment_flow.lua",
+    "shared_mode": "module",
+    "capture_kind": "function_definition"
+  },
+  {
+    "language": "bash",
+    "file": "tests/fixtures/correctness_matrix/bash/correctness/environment_flow.sh",
+    "shared_mode": "module",
+    "capture_kind": null
+  }
+]
