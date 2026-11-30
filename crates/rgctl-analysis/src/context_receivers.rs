@@ -132,7 +132,7 @@ impl ContextReceiverProgram {
         let mut bindings = CallBindings::new(icfg);
         for &target in targets {
             out.targets.entry(target.call).or_default().push(target);
-            let Ok(binding) = bindings.bind(target) else {
+            let Ok(binding) = bindings.bind_invocation(target) else {
                 out.invalid.insert(target);
                 continue;
             };

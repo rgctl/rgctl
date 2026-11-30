@@ -243,7 +243,7 @@ pub fn closed_program_receivers<C: InterproceduralCfgAccess + ?Sized>(
     targets.sort_by_key(|t| (t.call.caller, t.call.site.0, t.callee));
     targets.dedup();
     for target in targets {
-        let result = bindings.bind(target);
+        let result = bindings.bind_invocation(target);
         let complete = functions.binary_search(&target.call.caller).is_ok()
             && functions.binary_search(&target.callee).is_ok()
             && result.as_ref().is_ok_and(|b| b.diagnostics.len == 0);
