@@ -2752,6 +2752,7 @@ dependencies = [
  "rayon",
  "rgctl-error",
  "rgctl-plugin-api",
+ "rustc-hash",
  "serde",
  "serde_json",
  "tempfile",

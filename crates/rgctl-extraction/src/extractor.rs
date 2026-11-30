@@ -2,7 +2,9 @@
 
 use crate::discovery::{DiscoveryConfig, FileDiscoverer};
 use crate::facts_cache::{FactsCache, facts_key_for_hash};
-use crate::graph_builder::{GraphBuilder, is_inheritance_relation};
+use crate::graph_builder::{
+    GraphBuilder, build_node_from_symbol, is_inheritance_relation, overload_disc_for_symbol,
+};
 use crate::usage_detector::{ConfigUsage, ConfigUsageDetector};
 use rgctl_error::{Error, Result};
 use rgctl_graph::code_index::hash_code;
@@ -13,6 +15,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use uuid::Uuid;
 
 /// Extracts symbols and relationships from a single file.
 #[derive(Clone)]
@@ -43,6 +46,16 @@ pub struct SymbolPass1Prep {
     pub name_token_len: Option<u16>,
     /// Overflow `(rel_start, len)` when `name_rel_offset` cannot fit in `u16`.
     pub name_span_overflow: Option<(u32, u32)>,
+    /// Worker-precomputed deterministic node UUID (used on non-colliding spill fast path).
+    pub node_id: Option<Uuid>,
+    /// Worker-precomputed overload discriminator (for non-discriminated callables).
+    pub overload_disc: Option<u64>,
+    /// Worker-extracted `(cyclomatic, cognitive, loc)` for `HotFunctionSummary`.
+    pub hot_metrics: Option<(u32, u32, u32)>,
+    /// Whether the built node carries the `"field"` label.
+    pub is_field_label: bool,
+    /// Byte range `(offset, len)` inside [`FileExtraction::encoded_nodes_arena`].
+    pub encoded_node_range: Option<(u32, u32)>,
 }
 
 /// Result of extracting a single file.
@@ -54,8 +67,10 @@ pub struct FileExtraction {
     pub file_hash: Option<String>,
     /// Extracted code symbols
     pub symbols: Vec<Symbol>,
-    /// Parallel to [`Self::symbols`]: hash/bloom precomputed on the worker.
+    /// Parallel to [`Self::symbols`]: hash/bloom/spill-bytes precomputed on the worker.
     pub symbol_preps: Vec<SymbolPass1Prep>,
+    /// Contiguous arena of worker-pre-serialized bincode `Node` blobs (indexed by `symbol_preps`).
+    pub encoded_nodes_arena: Vec<u8>,
     /// Extracted symbol relations
     pub relations: Vec<Relation>,
     /// Extracted configuration keys
@@ -228,7 +243,8 @@ impl Extractor {
                 &mut extracted,
             );
             let config_usages = ConfigUsageDetector::detect(plugin.language_id(), &source, path);
-            let symbol_preps = prepare_symbol_pass1(&source, &extracted.symbols);
+            let (symbol_preps, encoded_nodes_arena) =
+                prepare_symbol_pass1(&source, &extracted.symbols);
             let (lossless_frame, green_cst) =
                 self.maybe_lossless_sidecars(path, &source, *digest.as_bytes(), plugin.as_ref())?;
             return Ok(FileExtraction {
@@ -236,6 +252,7 @@ impl Extractor {
                 file_hash,
                 symbols: extracted.symbols,
                 symbol_preps,
+                encoded_nodes_arena,
                 relations: extracted.relations,
                 config_keys: Vec::new(),
                 config_usages,
@@ -249,12 +266,13 @@ impl Extractor {
         // Manifests: Dependency extractors (section 3).
         if self.registry.is_manifest_file(path) {
             let (symbols, relations) = crate::manifests::extract_manifest(path, &source);
-            let symbol_preps = prepare_symbol_pass1(&source, &symbols);
+            let (symbol_preps, encoded_nodes_arena) = prepare_symbol_pass1(&source, &symbols);
             return Ok(FileExtraction {
                 path: path.to_path_buf(),
                 file_hash,
                 symbols,
                 symbol_preps,
+                encoded_nodes_arena,
                 relations,
                 config_keys: Vec::new(),
                 config_usages: Vec::new(),
@@ -272,6 +290,7 @@ impl Extractor {
                 file_hash,
                 symbols: Vec::new(),
                 symbol_preps: Vec::new(),
+                encoded_nodes_arena: Vec::new(),
                 relations: Vec::new(),
                 config_keys,
                 config_usages: Vec::new(),
@@ -366,12 +385,20 @@ impl Extractor {
             let symbol_start = Instant::now();
             let use_preps = extraction.symbol_preps.len() == extraction.symbols.len();
             if use_preps {
+                let encoded_arena = (!extraction.encoded_nodes_arena.is_empty())
+                    .then_some(extraction.encoded_nodes_arena.as_slice());
                 for (symbol, prep) in extraction
                     .symbols
                     .iter()
                     .zip(extraction.symbol_preps.iter())
                 {
-                    builder.add_symbol_with_prep(symbol, file_id, None, Some(prep));
+                    builder.add_symbol_with_prep_encoded(
+                        symbol,
+                        file_id,
+                        None,
+                        Some(prep),
+                        encoded_arena,
+                    );
                 }
             } else {
                 let source =
@@ -382,7 +409,7 @@ impl Extractor {
                         let offsets = line_offsets.as_ref()?;
                         symbol_body_from_source(bytes, offsets, symbol)
                     });
-                    builder.add_symbol_with_prep(symbol, file_id, body, None);
+                    builder.add_symbol_with_prep_encoded(symbol, file_id, body, None, None);
                 }
             }
             profile.symbol_processing += symbol_start.elapsed();
@@ -400,6 +427,7 @@ impl Extractor {
         extraction.source.clear();
         extraction.symbols.clear();
         extraction.symbol_preps.clear();
+        extraction.encoded_nodes_arena.clear();
         extraction.config_keys.clear();
         builder.end_file_batch();
 
@@ -689,12 +717,13 @@ fn repo_relative_path(repo_root: Option<&Path>, path: &Path) -> String {
     rgctl_graph::normalize_path_str(&rel.to_string_lossy()).into_owned()
 }
 
-fn prepare_symbol_pass1(source: &[u8], symbols: &[Symbol]) -> Vec<SymbolPass1Prep> {
+fn prepare_symbol_pass1(source: &[u8], symbols: &[Symbol]) -> (Vec<SymbolPass1Prep>, Vec<u8>) {
     if symbols.is_empty() {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     let offsets = line_start_offsets(source);
     let mut preps = Vec::with_capacity(symbols.len());
+    let mut arena = Vec::with_capacity(symbols.len().saturating_mul(192));
     for symbol in symbols {
         let semantic_tags = symbol
             .metadata
@@ -729,17 +758,53 @@ fn prepare_symbol_pass1(source: &[u8], symbols: &[Symbol]) -> Vec<SymbolPass1Pre
         } else {
             (None, None)
         };
-        preps.push(SymbolPass1Prep {
-            code_hash,
+
+        let metrics = rgctl_plugin_api::complexity_from_metadata(symbol);
+        let hot_metrics = is_callable.then(|| {
+            let cyclomatic = metrics.as_ref().map_or(1, |m| m.cyclomatic) as u32;
+            let cognitive = metrics
+                .as_ref()
+                .map_or(cyclomatic as usize, |m| m.cognitive) as u32;
+            let loc = metrics.as_ref().map_or(0, |m| m.loc) as u32;
+            (cyclomatic, cognitive, loc)
+        });
+        let has_disc = symbol
+            .identity_discriminator_str()
+            .is_some_and(|v| !v.is_empty());
+        let overload_disc = (is_callable && !has_disc).then(|| overload_disc_for_symbol(symbol));
+
+        let mut prep = SymbolPass1Prep {
+            code_hash: code_hash.clone(),
             token_bloom,
             start_byte: symbol.start_byte,
             end_byte: symbol.end_byte,
             name_rel_offset: symbol.name_rel_offset,
             name_token_len: symbol.name_token_len,
             name_span_overflow: symbol.name_span_overflow,
-        });
+            node_id: None,
+            overload_disc,
+            hot_metrics,
+            is_field_label: false,
+            encoded_node_range: None,
+        };
+        let node =
+            build_node_from_symbol(symbol, None, None, code_hash, Some(&prep), metrics.as_ref());
+        prep.node_id = Some(node.id);
+        prep.is_field_label = node.has_label("field");
+        let start = arena.len();
+        if bincode::serialize_into(&mut arena, &node).is_ok() {
+            let len = arena.len() - start;
+            if let (Ok(off), Ok(l)) = (u32::try_from(start), u32::try_from(len)) {
+                prep.encoded_node_range = Some((off, l));
+            } else {
+                arena.truncate(start);
+            }
+        } else {
+            arena.truncate(start);
+        }
+        preps.push(prep);
     }
-    preps
+    (preps, arena)
 }
 
 #[cfg(test)]

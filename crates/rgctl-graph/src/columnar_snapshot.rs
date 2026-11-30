@@ -2083,18 +2083,25 @@ pub(crate) fn append_node_columnar(
     )
 }
 
+pub(crate) fn encode_node_extension(node: &Node) -> Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(128);
+    let extension = NodeExtensionRef::from_node(node);
+    bincode::serialize_into(&mut buf, &extension).map_err(bincode_err)?;
+    Ok(buf)
+}
+
 /// Hash pre-serialized node bytes (must match `bincode::serialize(node)`) then encode columns.
 ///
 /// When `extension_bytes` is `Some`, the cold extension blob is copied verbatim instead of
 /// re-serializing from `node` fields (compaction pass-through).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn append_node_columnar_prehashed(
+pub(crate) fn append_node_columnar_prehashed<S: std::hash::BuildHasher>(
     node: &Node,
     node_bytes: &[u8],
     hasher: &mut blake3::Hasher,
     strings: &mut StringPool,
     extensions_blob: &mut Vec<u8>,
-    name_index: &mut HashMap<String, Vec<Uuid>>,
+    name_index: &mut HashMap<String, Vec<Uuid>, S>,
     type_index: &mut HashMap<NodeType, Vec<Uuid>>,
     node_rows: &mut Vec<NodeRow>,
     extension_bytes: Option<&[u8]>,
@@ -2127,10 +2134,11 @@ pub(crate) fn append_node_columnar_prehashed(
         extension_len,
     ));
 
-    name_index
-        .entry(node.name.to_string())
-        .or_default()
-        .push(node.id);
+    if let Some(bucket) = name_index.get_mut(node.name.as_str()) {
+        bucket.push(node.id);
+    } else {
+        name_index.insert(node.name.to_string(), vec![node.id]);
+    }
     type_index.entry(node.node_type).or_default().push(node.id);
     Ok(())
 }
@@ -2184,14 +2192,14 @@ fn extend_u32_le_slice(buf: &mut Vec<u8>, slice: &[u32]) {
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn write_columnar_assembled_csr(
+pub(crate) fn write_columnar_assembled_csr<S: std::hash::BuildHasher>(
     path: &Path,
     node_rows: &[NodeRow],
     csr: &CodeGraphCsr,
     sparse_pads: &[(u32, [u8; 7])],
     strings: &StringPool,
     extensions_blob: &[u8],
-    name_index: &HashMap<String, Vec<Uuid>>,
+    name_index: &HashMap<String, Vec<Uuid>, S>,
     type_index: &HashMap<NodeType, Vec<Uuid>>,
     content_digest: &str,
 ) -> Result<()> {
@@ -2210,7 +2218,7 @@ pub(crate) fn write_columnar_assembled_csr(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn write_columnar_assembled_csr_with_schema(
+pub(crate) fn write_columnar_assembled_csr_with_schema<S: std::hash::BuildHasher>(
     path: &Path,
     schema_version: u32,
     node_rows: &[NodeRow],
@@ -2218,7 +2226,7 @@ pub(crate) fn write_columnar_assembled_csr_with_schema(
     sparse_pads: &[(u32, [u8; 7])],
     strings: &StringPool,
     extensions_blob: &[u8],
-    name_index: &HashMap<String, Vec<Uuid>>,
+    name_index: &HashMap<String, Vec<Uuid>, S>,
     type_index: &HashMap<NodeType, Vec<Uuid>>,
     content_digest: &str,
 ) -> Result<()> {

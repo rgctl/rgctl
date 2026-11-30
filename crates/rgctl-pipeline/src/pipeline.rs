@@ -146,8 +146,10 @@ impl ProcessingPipeline {
         artifact_root: Option<&Path>,
     ) -> Result<(PipelineStats, String)> {
         let start = Instant::now();
-        let discoverer =
-            FileDiscoverer::with_config(Arc::clone(&self.registry), self.config.discovery.clone());
+        let mut discovery = self.config.discovery.clone();
+        discovery.thread_count = discovery.thread_count.or(self.config.thread_count);
+        discovery.defer_binary_check = true;
+        let discoverer = FileDiscoverer::with_config(Arc::clone(&self.registry), discovery);
         let files = discoverer.discover(source_root)?;
         let (mut stats, digest) =
             self.process_files_to_snapshot(source_root, &files, snapshot_path, artifact_root)?;
@@ -195,6 +197,7 @@ impl ProcessingPipeline {
         }
         std::fs::create_dir_all(&spill_dir)?;
         let mut builder = GraphBuilder::with_spill(&spill_dir)?;
+        builder.reserve_for_files(files_discovered);
         builder.set_materialize_fields(self.config.materialize_fields);
         // Default discover: do not load/store CodeIndex bodies (multi-GB on linux).
         // Nodes still get `code_hash` via worker-precomputed prep / `hash_code`.

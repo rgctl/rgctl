@@ -372,7 +372,10 @@ fn sources_unchanged(
     let files = match shared_files {
         Some(existing) => Arc::clone(existing),
         None => {
-            let mut discovery = DiscoveryConfig::default();
+            let mut discovery = DiscoveryConfig {
+                defer_binary_check: true,
+                ..DiscoveryConfig::default()
+            };
             if let Some(langs) = languages {
                 discovery.languages = Some(
                     langs

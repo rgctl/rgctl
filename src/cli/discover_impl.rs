@@ -192,6 +192,8 @@ pub(crate) fn run_full_analysis(
     let mut mem_monitor = MemoryMonitor::new();
     mem_monitor.start_periodic_sampling(std::time::Duration::from_millis(250));
 
+    discovery.thread_count = limits.as_ref().and_then(|l| l.threads);
+    discovery.defer_binary_check = true;
     let discovery_config = discovery.clone();
     let registry = LanguageRegistry::new().into();
     let pipeline = ProcessingPipeline::with_config(
