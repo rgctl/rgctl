@@ -32,7 +32,7 @@ Prefer the **Canonical** column in examples and agent workflows. Aliases/façade
 | PR call-path review | `review paths` | — |
 | PR policy gate | `review check` | `pr-check` (alias) |
 | Composed review artifact | `review export` | — |
-| Experimental GQL | `gql` | prefer Query verbs above |
+| Deprecated GQL (do not use) | `gql` | use the Query verbs above; removal pending |
 
 `rgctl --help` lists commands under visual groups: Lifecycle · Query · Analysis · Security · Policy · Meta (flat verbs unchanged: `rgctl discover`, not nested).
 

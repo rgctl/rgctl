@@ -275,7 +275,7 @@ Alphabetical list of workspace crates **excluding** individual `rgctl-lang-*` pl
 | **rgctl-analysis** | `crates/rgctl-analysis` | Graph algorithms: blast radius, FastPageRank / SampledBetweenness / HyperBall, Fast-Leiden, CFG/PDG, slicing, taint, clones, MRO, SCIP, git churn, policies, caches, `PetGraphView`. |
 | **rgctl-ast-coverage** | `crates/rgctl-ast-coverage` | Grammar ↔ coverage-manifest drift (`RGCTL_AST_COVERAGE_STRICT` / `_TRACK`). |
 | **rgctl-dashboard** | `crates/rgctl-dashboard` | Static dashboard bundle generation. |
-| **rgctl-gql** | `crates/rgctl-gql` | Internal graph query parser/evaluator crate (not exposed as a CLI command; CLI uses `find`/`callers`/`callees`/`relations`/`inventory`). |
+| **rgctl-gql** | `crates/rgctl-gql` | Graph query language parser/evaluator behind the **deprecated** `rgctl gql` command (removal pending). New code and tests use `find`/`callers`/`callees`/`relations`/`inventory` or typed snapshot APIs. |
 | **rgctl-languages** | `crates/rgctl-languages` | Registers language plugins from the workspace catalog (`languages.toml`). |
 | **rgctl-config-formats** | `crates/rgctl-config-formats` | Config file plugins (YAML, JSON, TOML, properties). |
 | **rgctl-lang-markdown** | `crates/rgctl-lang-markdown` | Markdown context graph (headings, links, frontmatter). |

@@ -27,6 +27,7 @@ Two prep paths: **0a** uncommitted worktree vs indexed `HEAD` (`--synthetic-head
 - Work in the repo root (`REPO_PATH`, default `.`). `cd` there before git/rgctl.
 - For **0a**: `.rgctl/graph.snapshot.bin` already present for `HEAD`.
 - For **0b**: `base_ref` / `head_ref` fetchable (default base `origin/main`) and a **base graph artifact**.
+- **Repository policy (optional):** if `REPO_PATH/REVIEW.md` exists, read it first — it is normative for procedure, verdicts, and report shape. If `REPO_PATH/PRACTICES.md` exists, audit the diff against its `B` rules and cite rule IDs (`P1`–`P15`) in findings. When neither file exists (consumer repos), the defaults in this skill apply.
 
 Base artifact resolution (0b; root must contain `.rgctl/graph.snapshot.bin`):
 
@@ -193,6 +194,8 @@ Ladder (first match):
 2. **YELLOW** — hot-path behavior change without tests; medium+ blast with weak coverage; evidence-linked arch-doc Concerns.
 3. **GREEN** — nits / small blast / no policy new/regression.
 
+If `REPO/REVIEW.md` exists, its verdict ladder and output contract take precedence over this section; `REPO/PRACTICES.md` (when present) is the rule catalog the audit cites.
+
 Emit:
 
 ```markdown
@@ -220,3 +223,4 @@ Section 4 bullets MUST start with `` `path:line` `` or `` `path:start-end` `` (n
 - `review paths` schema_version **1** (int); `review check` schema_version **"2"** (string).
 - Always constrain discover: `--with-limits`.
 - Prefer scratch JSON under `{repo}/.rgctl/`; bound with `--max-symbols` / `--fanout` / `--depth`.
+- `REVIEW.md` / `PRACTICES.md` are repo-local. Never require them for consumer repos — fall back to this skill's defaults when absent.
