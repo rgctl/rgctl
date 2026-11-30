@@ -24,7 +24,9 @@ closures without lowering their bodies into their enclosing CFG.
 `OriginAnalysis::build_with_environment` combines `OriginInputs` with these
 facts and emits `OriginTransferCause::Environment` provenance. Explicit member
 loads reuse the existing object-origin/member store. Canonical callable literals
-feed the existing callable-value worklist and invocation binder.
+feed the existing callable-value worklist and invocation binder directly through
+`build_with_environment`; callers do not need to duplicate them in `OriginInputs`.
+The shared candidate budget counts explicit and environment callable inputs.
 
 ## Module initialization and imports
 
@@ -105,8 +107,10 @@ identity, Java members, source-import/package linking, unrelated-module isolatio
 module body separation and explicit limits. PHP explicit `use` and Ruby named
 method boundaries have negative canonical fixtures. C++ capture defaults/lists
 are honored; Java functional-interface activation remains restricted to the
-modeled standard invocation names. Puppet capture tests establish callback-body
-identity and lexical flow, without claiming library dispatch for `map`.
+modeled standard invocation names. Direct closure fixtures check the full path from an enclosing formal, through
+capture and native invocation, to the enclosing return. Puppet capture tests
+establish callback-body identity and lexical flow, without claiming library
+dispatch for `map`.
 
 Scope contexts, Java declaration/call owners, static-field type aliases and module
 exports are indexed once. Native walks are iterative and explicitly bounded.

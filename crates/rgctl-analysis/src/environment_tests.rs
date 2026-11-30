@@ -132,17 +132,6 @@ impl Fixture {
         seeds.sort_by_key(|s| (s.value.function, s.value.expression.0, s.type_id));
         targets.sort_by_key(|t| (t.call.caller, t.call.site.0, t.callee));
         members.sort_by_key(|m| (m.target.call.caller, m.target.call.site.0));
-        let callables: Vec<_> = self
-            .facts
-            .callables
-            .iter()
-            .map(|c| CallableCandidate {
-                value: c.value,
-                callee: c.callee,
-                receiver: ReceiverSupply::None,
-                requirement: None,
-            })
-            .collect();
         let icfg = InterproceduralCFG::from_cfg_archive(&backend, self.cfgs.clone()).unwrap();
         OriginAnalysis::build_with_environment(
             &icfg,
@@ -150,7 +139,6 @@ impl Fixture {
                 seeds: &seeds,
                 targets: &targets,
                 members: &members,
-                callables: &callables,
                 ..Default::default()
             },
             &self.facts,
@@ -354,6 +342,38 @@ fn module_index_record_budget_is_explicit_partial_coverage() {
             .iter()
             .any(|d| matches!(d, EnvironmentDiagnostic::LimitReached))
     );
+}
+
+#[test]
+fn environment_callable_inputs_obey_the_shared_candidate_budget() {
+    let backend = MemoryBackend::new();
+    let icfg = InterproceduralCFG::from_cfg_archive(&backend, HashMap::new()).unwrap();
+    let facts = EnvironmentFacts {
+        callables: vec![EnvironmentCallable {
+            value: ValueRef {
+                function: Uuid::from_u128(1),
+                expression: ExpressionId(0),
+            },
+            callee: Uuid::from_u128(2),
+        }],
+        ..Default::default()
+    };
+    let result = OriginAnalysis::build_with_environment(
+        &icfg,
+        OriginInputs::default(),
+        &facts,
+        OriginLimits {
+            max_member_candidates: 0,
+            ..Default::default()
+        },
+    );
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| matches!(d, OriginDiagnostic::LimitReached))
+    );
+    assert!(result.callable_values.is_empty());
 }
 
 #[test]
