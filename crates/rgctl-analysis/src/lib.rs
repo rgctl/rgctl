@@ -314,6 +314,8 @@ pub mod environment;
 #[cfg(test)]
 mod tier1_deferred_tests;
 #[cfg(test)]
+mod tier1_environment_tests;
+#[cfg(test)]
 mod tier1_lookup_tests;
 #[cfg(test)]
 mod tier1_operand_tests;

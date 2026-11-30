@@ -494,6 +494,7 @@ pub fn seek_function_node<'a>(
         return Ok(None);
     };
     if function_kinds.contains(&node.kind())
+        || crate::language_profile::native_callable_literal(language, node.kind())
         || (language == "java" && rgctl_plugin_helpers::java::initialization_name(node).is_some())
     {
         return Ok(Some(node));
@@ -501,7 +502,9 @@ pub fn seek_function_node<'a>(
     // Walk parents in case the named descendant is an inner name/body node.
     let mut cur = node;
     while let Some(parent) = cur.parent() {
-        if function_kinds.contains(&parent.kind()) {
+        if function_kinds.contains(&parent.kind())
+            || crate::language_profile::native_callable_literal(language, parent.kind())
+        {
             return Ok(Some(parent));
         }
         cur = parent;
@@ -1193,8 +1196,7 @@ impl<'a> CfgBuilder<'a> {
                 line: func_node.start_position().row + 1,
                 message: "Function has no body".to_string(),
             })?;
-        if self.language == "java"
-            && func_node.kind() == "lambda_expression"
+        if crate::language_profile::native_callable_literal(self.language, func_node.kind())
             && !is_block_like(body.kind())
         {
             self.visit_statement(body, source)?;
@@ -5649,6 +5651,24 @@ fn is_block_like(kind: &str) -> bool {
 
 fn function_body_node<'a>(func_node: Node<'a>, language: &str) -> Option<Node<'a>> {
     let lang = language.to_lowercase();
+    if matches!(lang.as_str(), "kotlin" | "swift") && func_node.kind() == "lambda_literal" {
+        return find_direct_child_kind(func_node, "statements")
+            .or_else(|| func_node.named_children(&mut func_node.walk()).last());
+    }
+    if lang == "scala" && func_node.kind() == "lambda_expression" {
+        return func_node.named_children(&mut func_node.walk()).last();
+    }
+    if lang == "elixir" && func_node.kind() == "anonymous_function" {
+        return func_node
+            .named_children(&mut func_node.walk())
+            .find(|n| n.kind() == "stab_clause")
+            .and_then(|clause| clause.child_by_field_name("right"));
+    }
+    if lang == "ruby" && func_node.kind() == "lambda" {
+        return func_node
+            .child_by_field_name("body")
+            .and_then(|block| block.child_by_field_name("body").or(Some(block)));
+    }
     // Elixir `def … do … end` — body is the `do_block` child of the `call`.
     if matches!(lang.as_str(), "elixir" | "ex") && func_node.kind() == "call" {
         return func_node

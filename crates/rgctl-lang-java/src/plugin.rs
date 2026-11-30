@@ -945,7 +945,8 @@ impl JavaPlugin {
                 qualified_name: Some(format!("{qn}.{name}")),
                 location: source_location(node, file),
                 return_type: Some("void".into()),
-                metadata: serde_json::json!({"language":"java", "is_static_initializer":static_, "is_instance_initializer":!static_, "is_aggregate_initializer":true, "has_initializer_body":!rgctl_plugin_helpers::java::initialization_roots(owner,static_).is_empty()}),
+                language: Some("java".into()),
+                callable_role: Some(CallableRole::Implementation),
                 ..Default::default()
             };
             record_symbol_spans(&mut symbol, node, None);
@@ -2130,7 +2131,6 @@ impl JavaPlugin {
         let same_file_types = Self::same_file_types(symbols);
         self.extract_inheritance(root, source, file_path, ctx, &same_file_types, relations)?;
         self.extract_annotated_with(root, source, file_path, ctx, &same_file_types, relations)?;
-        self.extract_object_creation(root, source, file_path, ctx, &same_file_types, relations)?;
         self.extract_method_references(root, source, file_path, ctx, &same_file_types, relations)?;
         self.extract_ctor_chaining(root, source, file_path, ctx, relations)?;
         self.extract_import_uses(root, source, file_path, ctx, relations)?;
@@ -2157,17 +2157,34 @@ impl JavaPlugin {
         relations: &mut Vec<Relation>,
     ) -> Result<()> {
         let same_file_types = Self::same_file_types(symbols);
+        let init_indices: HashMap<&str, usize> = symbols
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| matches!(s.name.as_str(), "<clinit>" | "<instanceinit>"))
+            .filter_map(|(index, s)| s.qualified_name.as_deref().map(|name| (name, index)))
+            .collect();
+        let existing_calls: HashSet<_> = relations
+            .iter()
+            .filter(|r| r.relation_type == RelationType::Calls)
+            .filter_map(|r| {
+                init_indices
+                    .get(r.from.as_str())
+                    .map(|&index| (index, r.location.start_line, r.location.start_column))
+            })
+            .collect();
+        let mut pending_initializers = Vec::new();
         let mut initializers: HashMap<&str, Vec<&Symbol>> = HashMap::new();
         for s in symbols
             .iter()
-            .filter(|s| s.metadata["is_aggregate_initializer"] == true)
+            .filter(|s| matches!(s.name.as_str(), "<clinit>" | "<instanceinit>"))
         {
             if let Some((owner, _)) = s.qualified_name.as_deref().and_then(|q| q.rsplit_once('.')) {
                 initializers.entry(owner).or_default().push(s);
             }
         }
         for s in symbols.iter().filter(|s| {
-            s.symbol_type == SymbolType::Function && s.metadata["is_aggregate_initializer"] != true
+            s.symbol_type == SymbolType::Function
+                && !matches!(s.name.as_str(), "<clinit>" | "<instanceinit>")
         }) {
             let Some(from) = s.qualified_name.as_deref() else {
                 continue;
@@ -2176,76 +2193,193 @@ impl JavaPlugin {
                 continue;
             };
             for init in initializers.get(owner).into_iter().flatten() {
-                if init.metadata["is_static_initializer"] == true
-                    || s.metadata["is_constructor"] == true
-                {
+                if init.name == "<clinit>" || from.ends_with(".<init>") {
                     let to = init.qualified_name.clone().unwrap_or_default();
-                    relations.push(Relation { from:from.into(), to:to.clone(), relation_type:RelationType::Calls,
-                        location:s.location.clone(), to_qualified_hint:Some(to),
-                        metadata:serde_json::json!({"language":"java", "implicit_initialization":true, "activation":"possible"}), ..Default::default() });
+                    relations.push(Relation {
+                        from: from.into(),
+                        to: to.clone(),
+                        relation_type: RelationType::Calls,
+                        location: s.location.clone(),
+                        to_qualified_hint: Some(to),
+                        language: Some(std::borrow::Cow::Borrowed("java")),
+                        ..Default::default()
+                    });
                 }
             }
         }
-        // Calls occurring outside an explicit callable scope (field/static
-        // initializers) need the same import/receiver resolution as method calls.
-        let mut stack = vec![root];
-        while let Some(node) = stack.pop() {
+        // Carry canonical owners through the walk; field/static initializer
+        // calls must not scan symbols or climb ancestors at each invocation.
+        let function_owners: HashMap<_, _> = symbols
+            .iter()
+            .filter(|s| {
+                s.symbol_type == SymbolType::Function
+                    && !matches!(s.name.as_str(), "<clinit>" | "<instanceinit>")
+            })
+            .filter_map(|s| Some(((s.start_byte?, s.end_byte?), s.qualified_name.as_deref()?)))
+            .collect();
+        let type_owners: HashMap<_, _> = symbols
+            .iter()
+            .filter(|s| {
+                matches!(
+                    s.symbol_type,
+                    SymbolType::Class
+                        | SymbolType::Interface
+                        | SymbolType::Enum
+                        | SymbolType::Struct
+                )
+            })
+            .filter_map(|s| Some(((s.start_byte?, s.end_byte?), s.qualified_name.as_deref()?)))
+            .collect();
+        let initialization_owners: HashMap<_, _> = initializers
+            .iter()
+            .map(|(&owner, values)| {
+                let static_owner = values
+                    .iter()
+                    .find(|s| s.name == "<clinit>")
+                    .and_then(|s| s.qualified_name.as_deref());
+                let instance_owner = values
+                    .iter()
+                    .find(|s| s.name == "<instanceinit>")
+                    .and_then(|s| s.qualified_name.as_deref());
+                (owner, (static_owner, instance_owner))
+            })
+            .collect();
+        let file_text = file.to_string_lossy();
+        let mut stack = vec![(root, None, None, 0usize)];
+        let mut depth_warned = false;
+        while let Some((node, mut callable, mut owner, depth)) = stack.pop() {
+            if depth > 2048 {
+                if !depth_warned {
+                    tracing::warn!(file=%file.display(), "Java initialization walk exceeded native depth budget");
+                    depth_warned = true;
+                }
+                continue;
+            }
+            let key = (node.start_byte() as u32, node.end_byte() as u32);
+            if TYPE_DECL_KINDS.contains(&node.kind()) {
+                owner = type_owners.get(&key).copied();
+                callable = None;
+            }
+            if matches!(node.kind(), "class_body" | "interface_body" | "enum_body") {
+                callable = owner
+                    .and_then(|name| initialization_owners.get(name))
+                    .and_then(|owners| owners.1);
+            }
+            if matches!(
+                node.kind(),
+                "field_declaration" | "constant_declaration" | "static_initializer"
+            ) {
+                callable = owner
+                    .and_then(|name| initialization_owners.get(name))
+                    .and_then(|owners| {
+                        if rgctl_plugin_helpers::java::is_static(node) {
+                            owners.0
+                        } else {
+                            owners.1
+                        }
+                    });
+            }
+            if matches!(
+                node.kind(),
+                "method_declaration"
+                    | "constructor_declaration"
+                    | "compact_constructor_declaration"
+                    | "lambda_expression"
+            ) {
+                callable = function_owners.get(&key).copied();
+            }
             if node.kind() == "method_invocation"
-                && let Some(qn) = self.find_containing_callable_qn(node, source, ctx)
-                && let Some(index) = symbols.iter().position(|s| {
-                    s.qualified_name.as_deref() == Some(&qn)
-                        && s.metadata["is_aggregate_initializer"] == true
-                })
+                && let Some(&index) = callable.and_then(|name| init_indices.get(name))
+                && !existing_calls.contains(&(
+                    index,
+                    node.start_position().row + 1,
+                    node.start_position().column,
+                ))
             {
-                let location = source_location(node, &file.to_string_lossy());
-                if !relations.iter().any(|r| {
-                    r.relation_type == RelationType::Calls && r.from == qn && r.location == location
-                }) {
-                    self.flush_pending_calls(
-                        &[(node, index)],
-                        source,
-                        file,
-                        ctx,
-                        symbols,
-                        relations,
-                    );
+                pending_initializers.push((node, index));
+            }
+            if let Some(superclass) = node.child_by_field_name("superclass")
+                && let Some(owner) = owner
+                && let Some(ty) = superclass.named_children(&mut superclass.walk()).next()
+                && let Ok(raw) = ty.utf8_text(source)
+            {
+                let parent = raw.split('<').next().unwrap_or(raw).trim();
+                let parent = ctx
+                    .resolve_type_fqn(parent, &same_file_types)
+                    .unwrap_or_else(|| parent.into());
+                for name in ["<clinit>", "<instanceinit>"] {
+                    let to = format!("{parent}.{name}");
+                    relations.push(Relation {
+                        from: format!("{owner}.{name}"),
+                        to: to.clone(),
+                        to_qualified_hint: Some(to),
+                        relation_type: RelationType::Calls,
+                        location: source_location(superclass, &file_text),
+                        language: Some(std::borrow::Cow::Borrowed("java")),
+                        ..Default::default()
+                    });
                 }
             }
-            if let Some(superclass) = node.child_by_field_name("superclass") {
-                let mut cursor = superclass.walk();
-                if let Some(ty) = superclass.named_children(&mut cursor).next()
-                    && let Ok(raw) = ty.utf8_text(source)
-                {
-                    let parent = raw.split('<').next().unwrap_or(raw).trim();
-                    let parent = ctx
-                        .resolve_type_fqn(parent, &same_file_types)
-                        .unwrap_or_else(|| parent.into());
-                    let owner = self.type_node_qualified_name(node, source, ctx);
-                    for name in ["<clinit>", "<instanceinit>"] {
-                        let to = format!("{parent}.{name}");
-                        relations.push(Relation{from:format!("{owner}.{name}"),to:to.clone(),to_qualified_hint:Some(to),relation_type:RelationType::Calls,
-                            location:source_location(superclass,&file.to_string_lossy()),metadata:serde_json::json!({"language":"java","implicit_initialization":true,"activation":"possible"}),..Default::default()});
+            if node.kind() == "object_creation_expression"
+                && let Some(from) = callable
+                && let Some(type_node) = node.child_by_field_name("type")
+                && let Ok(raw) = type_node.utf8_text(source)
+            {
+                let simple = raw.split('<').next().unwrap_or(raw).trim();
+                let last_segment = simple.rsplit('.').next().unwrap_or(simple);
+                if !last_segment.is_empty() {
+                    let fqn = ctx.resolve_type_fqn(simple, &same_file_types);
+                    relations.push(Relation {
+                        from: from.into(),
+                        to: last_segment.into(),
+                        relation_type: RelationType::Instantiates,
+                        location: source_location(node, &file_text),
+                        language: Some(std::borrow::Cow::Borrowed("java")),
+                        to_qualified_hint: fqn.clone(),
+                        to_type_hint: Some(last_segment.into()),
+                        ..Default::default()
+                    });
+                    if let Some(target) = fqn {
+                        for name in ["<clinit>", "<instanceinit>"] {
+                            let to = format!("{target}.{name}");
+                            relations.push(Relation {
+                                from: from.into(),
+                                to: to.clone(),
+                                relation_type: RelationType::Calls,
+                                to_qualified_hint: Some(to),
+                                location: source_location(node, &file_text),
+                                language: Some(std::borrow::Cow::Borrowed("java")),
+                                ..Default::default()
+                            });
+                        }
                     }
                 }
             }
-            // A qualified static field access can initialize another class even
-            // when no method on that class is called. Unknown targets remain
-            // unresolved; class literals deliberately do not use this path.
             if node.kind() == "field_access"
                 && let Some(object) = node.child_by_field_name("object")
                 && let Ok(raw) = object.utf8_text(source)
-                && object.kind() != "this"
-                && object.kind() != "super"
-                && let Some(from) = self.find_containing_callable_qn(node, source, ctx)
-                && let Some(owner) = ctx.resolve_type_fqn(raw, &same_file_types)
+                && !matches!(object.kind(), "this" | "super")
+                && let Some(from) = callable
+                && let Some(target) = ctx.resolve_type_fqn(raw, &same_file_types)
             {
-                let to = format!("{owner}.<clinit>");
-                relations.push(Relation{from,to:to.clone(),to_qualified_hint:Some(to),relation_type:RelationType::Calls,
-                    location:source_location(node,&file.to_string_lossy()),metadata:serde_json::json!({"language":"java","implicit_initialization":true,"activation":"possible"}),..Default::default()});
+                let to = format!("{target}.<clinit>");
+                relations.push(Relation {
+                    from: from.into(),
+                    to: to.clone(),
+                    to_qualified_hint: Some(to),
+                    relation_type: RelationType::Calls,
+                    location: source_location(node, &file_text),
+                    language: Some(std::borrow::Cow::Borrowed("java")),
+                    ..Default::default()
+                });
             }
-            let mut c = node.walk();
-            stack.extend(node.named_children(&mut c));
+            let mut cursor = node.walk();
+            stack.extend(
+                node.named_children(&mut cursor)
+                    .map(|child| (child, callable, owner, depth + 1)),
+            );
         }
+        self.flush_pending_calls(&pending_initializers, source, file, ctx, symbols, relations);
         Ok(())
     }
 
@@ -3019,61 +3153,6 @@ impl JavaPlugin {
         let mut cursor = node.walk();
         for child in node.children(&mut cursor) {
             self.extract_annotated_with(child, source, file_path, ctx, same_file_types, relations)?;
-        }
-        Ok(())
-    }
-
-    /// `new Type(...)` → `Instantiates` from the enclosing callable to the
-    /// created type.
-    fn extract_object_creation(
-        &self,
-        node: Node,
-        source: &[u8],
-        file_path: &Path,
-        ctx: &ExtractCtx,
-        same_file_types: &HashSet<String>,
-        relations: &mut Vec<Relation>,
-    ) -> Result<()> {
-        if node.kind() == "object_creation_expression"
-            && let Some(from) = self.find_containing_callable_qn(node, source, ctx)
-            && let Some(type_node) = node.child_by_field_name("type")
-            && let Ok(raw) = type_node.utf8_text(source)
-        {
-            let simple = raw.split('<').next().unwrap_or(raw).trim();
-            let last_segment = simple.rsplit('.').next().unwrap_or(simple);
-            if !last_segment.is_empty() {
-                let fqn = ctx.resolve_type_fqn(simple, same_file_types);
-                relations.push(Relation {
-                    from: from.clone(),
-                    to: last_segment.to_string(),
-                    relation_type: RelationType::Instantiates,
-                    location: source_location(node, &file_path.to_string_lossy()),
-                    metadata: serde_json::json!({ "language": "java" }),
-                    to_qualified_hint: fqn.clone(),
-                    to_type_hint: Some(last_segment.to_string()),
-                    ..Default::default()
-                });
-                if let Some(owner) = fqn {
-                    for name in ["<clinit>", "<instanceinit>"] {
-                        let to = format!("{owner}.{name}");
-                        relations.push(Relation{from:from.clone(),to:to.clone(),relation_type:RelationType::Calls,
-                            to_qualified_hint:Some(to),location:source_location(node,&file_path.to_string_lossy()),
-                            metadata:serde_json::json!({"language":"java","implicit_initialization":true,"activation":"possible"}),..Default::default()});
-                    }
-                }
-            }
-        }
-
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            self.extract_object_creation(
-                child,
-                source,
-                file_path,
-                ctx,
-                same_file_types,
-                relations,
-            )?;
         }
         Ok(())
     }
@@ -5585,7 +5664,7 @@ class Service {
         let functions: Vec<_> = result
             .symbols
             .iter()
-            .filter(|s| s.metadata["is_aggregate_initializer"] == true)
+            .filter(|s| matches!(s.name.as_str(), "<clinit>" | "<instanceinit>"))
             .collect();
         assert_eq!(functions.len(), 2);
         for target in ["make", "first", "second"] {

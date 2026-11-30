@@ -33,6 +33,34 @@
     ]
   },
   "symbols": {
+    "tier1_environment_no_capture": {
+      "match": {"name": "operand_environment_no_capture", "file": "correctness/environment_flow.rb"},
+      "severity": "required",
+      "unique": true,
+      "cfg": {"operand_formals": 1}
+    },
+    "tier1_environment_capture": {
+      "match": {
+        "name": "operand_environment_capture",
+        "file": "correctness/environment_flow.rb"
+      },
+      "severity": "required",
+      "unique": true,
+      "cfg": {
+        "operand_formals": 1
+      }
+    },
+    "tier1_environment_shared": {
+      "match": {
+        "name": "operand_environment_read",
+        "file": "correctness/environment_flow.rb"
+      },
+      "severity": "required",
+      "unique": true,
+      "cfg": {
+        "operand_formals": 0
+      }
+    },
     "tier1_lookup_constructor_body": {
       "match": {
         "name": "initialize",

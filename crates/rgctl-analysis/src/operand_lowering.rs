@@ -299,9 +299,13 @@ pub(crate) fn lower_operand_roots(
         );
         stack[start..].reverse();
     }
-    if matches!(
+    if function.kind() == "lambda_literal" && language == OperandLanguage::Swift {
+        if let Some(tail) = body.named_children(&mut body.walk()).last() {
+            lowerer.return_site(tail, true)?;
+        }
+    } else if matches!(
         function.kind(),
-        "arrow_function" | "lambda" | "lambda_expression" | "closure_expression"
+        "arrow_function" | "lambda" | "lambda_expression" | "closure_expression" | "lambda_literal"
     ) && !matches!(body.kind(), "block" | "statement_block")
     {
         lowerer.return_site(body, true)?;
@@ -344,7 +348,16 @@ struct Lowerer<'a> {
 
 impl<'a> Lowerer<'a> {
     fn is_callable_boundary(&self, node: Node<'_>) -> bool {
-        (self.nested_kinds.contains(&node.kind())
+        crate::language_profile::native_callable_literal(
+            match self.facts.language {
+                OperandLanguage::Kotlin => "kotlin",
+                OperandLanguage::Swift => "swift",
+                OperandLanguage::Elixir => "elixir",
+                OperandLanguage::Puppet => "puppet",
+                _ => "",
+            },
+            node.kind(),
+        ) || (self.nested_kinds.contains(&node.kind())
             && !(self.facts.language == OperandLanguage::Elixir
                 && node.kind() == "call"
                 && node.child_by_field_name("do_block").is_none()
@@ -374,11 +387,14 @@ impl<'a> Lowerer<'a> {
     }
 
     fn node_name(&mut self, node: Node<'_>) -> Result<OperandNameId> {
-        self.intern_operand_name(
-            node.utf8_text(self.source)
-                .unwrap_or("")
-                .trim_start_matches('$'),
-        )
+        let text = node.utf8_text(self.source).unwrap_or("");
+        let text =
+            if self.facts.language == OperandLanguage::Ruby && node.kind() == "global_variable" {
+                text
+            } else {
+                text.trim_start_matches('$')
+            };
+        self.intern_operand_name(text)
     }
 
     fn diagnostic(&mut self, node: Node<'_>, kind: OperandDiagnosticKind) -> Result<()> {
@@ -1018,7 +1034,9 @@ impl<'a> Lowerer<'a> {
                 | "word"
         ) || matches!(
             (self.facts.language, kind),
-            (OperandLanguage::Ruby, "constant") | (OperandLanguage::Elixir, "alias")
+            (OperandLanguage::Puppet, "class_identifier")
+                | (OperandLanguage::Ruby, "constant" | "global_variable")
+                | (OperandLanguage::Elixir, "alias")
         ) {
             ExpressionKind::Name(self.node_name(node)?)
         } else if kind == "object"
@@ -1500,6 +1518,16 @@ pub(crate) fn local_write_sources(node: Node<'_>) -> Vec<(Node<'_>, Option<Node<
         }
     }
     match root.kind() {
+        "variable_assignment" => root
+            .child_by_field_name("name")
+            .map(|target| vec![(target, root.child_by_field_name("value"))])
+            .unwrap_or_default(),
+
+        "static_item" | "const_item" => root
+            .child_by_field_name("name")
+            .map(|target| vec![(target, root.child_by_field_name("value"))])
+            .unwrap_or_default(),
+
         "declaration" | "declaration_command" => native_operand_children(root)
             .into_iter()
             .filter(|n| matches!(n.kind(), "init_declarator" | "variable_assignment"))
@@ -1555,11 +1583,16 @@ pub(crate) fn local_write_sources(node: Node<'_>) -> Vec<(Node<'_>, Option<Node<
         | "local_variable_declaration"
         | "local_declaration_statement"
         | "field_declaration"
-        | "constant_declaration" => native_operand_children(root)
+        | "constant_declaration"
+        | "top_level_variable_declaration"
+        | "initialized_identifier_list" => native_operand_children(root)
             .into_iter()
             .flat_map(local_write_sources)
             .collect(),
-        "variable_declarator" | "initialized_variable_definition" | "var_spec" => root
+        "variable_declarator"
+        | "initialized_variable_definition"
+        | "initialized_identifier"
+        | "var_spec" => root
             .child_by_field_name("name")
             .map(|target| {
                 vec![(
