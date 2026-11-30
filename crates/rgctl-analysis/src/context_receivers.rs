@@ -510,7 +510,7 @@ mod tests {
     };
     fn label(o: &FunctionOperands, e: ExpressionId) -> Option<&str> {
         match o.expressions[e.0 as usize].kind {
-            ExpressionKind::Name(n) | ExpressionKind::Member(n) => o.name(n),
+            ExpressionKind::Name(n) | ExpressionKind::Member(n) => o.operand_name(n),
             _ => None,
         }
     }

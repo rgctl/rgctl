@@ -193,7 +193,7 @@ mod tests {
             .filter(|c| c.kind == InvocationKind::Construction)
             .map(|c| {
                 let is_x = matches!(cfg.operands.expressions[c.callee.0 as usize].kind,
-                    ExpressionKind::Name(n) if cfg.operands.name(n) == Some("X"));
+                    ExpressionKind::Name(n) if cfg.operands.operand_name(n) == Some("X"));
                 ResolvedConstruction {
                     value: ValueRef {
                         function,
@@ -277,7 +277,7 @@ mod tests {
             .enumerate()
             .filter(|(_, c)| {
                 matches!(cfg.operands.expressions[c.callee.0 as usize].kind,
-                ExpressionKind::Name(n) if cfg.operands.name(n) == Some("execute"))
+                ExpressionKind::Name(n) if cfg.operands.operand_name(n) == Some("execute"))
             })
             .map(|(i, _)| i)
             .collect();

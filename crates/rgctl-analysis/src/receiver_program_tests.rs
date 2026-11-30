@@ -9,7 +9,9 @@ use rgctl_graph::{
 fn name(cfg: &crate::cfg::ControlFlowGraph, mut id: ExpressionId) -> Option<&str> {
     for _ in 0..32 {
         match cfg.operands.expressions.get(id.0 as usize)?.kind {
-            ExpressionKind::Name(n) | ExpressionKind::Member(n) => return cfg.operands.name(n),
+            ExpressionKind::Name(n) | ExpressionKind::Member(n) => {
+                return cfg.operands.operand_name(n);
+            }
             ExpressionKind::TypeApplication(head) => id = head,
             _ => return None,
         }
