@@ -28,6 +28,41 @@
     ]
   },
   "symbols": {
+    "tier1_environment_static_body": {
+      "match": {
+        "name": "<clinit>",
+        "class": "EnvironmentFlow",
+        "file": "correctness/environment_flow.java"
+      },
+      "severity": "required",
+      "unique": true,
+      "cfg": {
+        "operand_formals": 0
+      }
+    },
+    "tier1_environment_instance_body": {
+      "match": {
+        "name": "<instanceinit>",
+        "class": "EnvironmentFlow",
+        "file": "correctness/environment_flow.java"
+      },
+      "severity": "required",
+      "unique": true,
+      "cfg": {
+        "operand_formals": 1
+      }
+    },
+    "tier1_environment_native_literal": {
+      "match": {
+        "name": "$lambda$0",
+        "file": "correctness/environment_flow.java"
+      },
+      "severity": "required",
+      "unique": true,
+      "cfg": {
+        "operand_formals": 0
+      }
+    },
     "tier1_environment_capture": {
       "match": {
         "name": "operand_environment_capture",
