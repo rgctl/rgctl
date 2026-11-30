@@ -310,6 +310,17 @@
     ]
   },
   "symbols": {
+    "tier1_environment_native_literal": {
+      "match": {
+        "name": "$lambda$0",
+        "file": "correctness/environment_flow.go"
+      },
+      "severity": "required",
+      "unique": true,
+      "cfg": {
+        "operand_formals": 0
+      }
+    },
     "tier1_environment_capture": {
       "match": {
         "name": "operand_environment_capture",

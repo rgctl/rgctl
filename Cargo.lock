@@ -3162,6 +3162,7 @@ dependencies = [
  "rgctl-plugin-helpers",
  "rgctl-registry",
  "serde_json",
+ "tracing",
  "tree-sitter",
  "tree-sitter-java",
 ]
