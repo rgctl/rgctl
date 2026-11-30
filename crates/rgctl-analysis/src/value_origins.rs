@@ -335,6 +335,8 @@ impl OriginAnalysis {
             || targets.len() > limits.max_targets
             || members.len() > limits.max_member_candidates
             || callables.len() > limits.max_member_candidates
+            || environment.callables.len().saturating_add(callables.len())
+                > limits.max_member_candidates
             || constructors.len() > limits.max_member_candidates
             || environment.transfers.len() > limits.max_transfers
             || environment.member_reads.len() > limits.max_transfers
@@ -396,6 +398,12 @@ impl OriginAnalysis {
             }
         }
         let mut ordered_callables = callables.to_vec();
+        ordered_callables.extend(environment.callables.iter().map(|c| CallableCandidate {
+            value: c.value,
+            callee: c.callee,
+            receiver: ReceiverSupply::None,
+            requirement: None,
+        }));
         ordered_callables.sort_by_key(|c| {
             (
                 c.value.function,

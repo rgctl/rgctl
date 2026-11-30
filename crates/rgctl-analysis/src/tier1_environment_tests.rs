@@ -300,8 +300,38 @@ fn native_captures_link_owning_formals_to_separate_bodies_across_tier1() {
                 .iter()
                 .any(|id| result.seeds[id.0 as usize].type_id == seed.type_id)
         });
+        let callable_produced = result.callable_values.iter().any(|v| {
+            result.seeds[v.origin.0 as usize].value.function == outer_id && v.callee == body_id
+        });
+        let invoked = result
+            .callable_targets
+            .iter()
+            .any(|t| t.target.call.caller == outer_id && t.target.callee == body_id);
+        let returned = icfg
+            .get_cfg(outer_id)
+            .unwrap()
+            .operands
+            .returns
+            .iter()
+            .flat_map(|ret| {
+                ret.values
+                    .slice(&icfg.get_cfg(outer_id).unwrap().operands.inputs)
+                    .unwrap()
+            })
+            .copied()
+            .any(|expression| {
+                result
+                    .origins(ValueRef {
+                        function: outer_id,
+                        expression,
+                    })
+                    .iter()
+                    .any(|id| result.seeds[id.0 as usize].type_id == seed.type_id)
+            });
         if refs.is_empty()
             || reached == (case["blocked"] == true)
+            || (case["blocked"] != true && !callable_produced)
+            || (case["blocked"] != true && language != "puppet" && (!invoked || !returned))
             || (case["blocked"] != true
                 && !facts
                     .callables
