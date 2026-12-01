@@ -88,28 +88,33 @@ fi
 
 tmpdir="$(mktemp -d)"
 trap 'rm -rf "${tmpdir}"' EXIT INT HUP
-archive="${tmpdir}/rgctl.tgz"
-echo "Downloading ${pick}"
-curl -fsSL -o "${archive}" "${pick}"
-tar -xzf "${archive}" -C "${tmpdir}"
 
-bin=""
-for candidate in \
-  "${tmpdir}/rgctl" \
-  "${tmpdir}/rgctl/rgctl" \
-  "$(find "${tmpdir}" -type f -name rgctl 2>/dev/null | head -n 1)"; do
-  if [ -n "${candidate}" ] && [ -f "${candidate}" ]; then
-    bin="${candidate}"
-    break
+download_archive() {
+  local archive="${tmpdir}/rgctl.tgz"
+  echo "Downloading ${pick}"
+  curl -fsSL -o "${archive}" "${pick}"
+  tar -xzf "${archive}" -C "${tmpdir}"
+
+  if [ ! -f "${tmpdir}/rgctl" ]; then
+    echo "error: archive did not contain an rgctl binary" >&2
+    exit 1
   fi
-done
-if [ -z "${bin}" ]; then
-  echo "error: archive did not contain an rgctl binary" >&2
-  exit 1
+}
+
+download_archive
+
+# Fall back to musl when the GNU binary cannot run on this glibc host.
+if [ "${os_tag}" = "Linux" ] && [ "${libc_tag}" = "gnu" ] && \
+  ! "${tmpdir}/rgctl" --version 2>/dev/null; then
+  target="${target%-gnu}-musl"
+  pick="${pick%-gnu.tar.gz}-musl.tar.gz"
+
+  echo "Falling back to ${target}"
+  download_archive
 fi
 
 mkdir -p "${INSTALL_DIR}"
-install -m 755 "${bin}" "${INSTALL_DIR}/rgctl"
+install -m 755 "${tmpdir}/rgctl" "${INSTALL_DIR}/rgctl"
 echo "Installed ${INSTALL_DIR}/rgctl"
 if ! command -v rgctl >/dev/null 2>&1; then
   echo "Add to PATH: export PATH=\"${INSTALL_DIR}:\$PATH\""
