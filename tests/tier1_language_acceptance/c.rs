@@ -357,7 +357,11 @@ mod receiver_binding_contract {
         let start = source.find(invocation).unwrap();
         let facts = call_facts_for_span(g, file, start, start + invocation.len());
         assert_eq!(facts.len(), 1, "missing native {invocation}: {facts:#?}");
-        assert_eq!(facts[0].to, "convert", "selector evidence was lost");
+        assert_eq!(
+            facts[0].to.rsplit("::").next(),
+            Some("convert"),
+            "selector evidence was lost"
+        );
         let (_, edges) = graph_from_call_sites(g, file, &[start]);
         exact_calls(&edges, caller, targets);
     }

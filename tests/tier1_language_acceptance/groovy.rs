@@ -1220,7 +1220,7 @@ class ExternalCaller {
             "ForeignCaller.invoke",
             &[],
         );
-        inventory(&built, &["ForeignCaller.invoke", "deliver"]);
+        inventory(&built, &["ForeignCaller.invoke", "decoy::deliver"]);
         exact_calls(&built.nodes, &built.edges, "ForeignCaller.invoke", &[]);
     }
 

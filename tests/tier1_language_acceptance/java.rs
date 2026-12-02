@@ -1106,7 +1106,7 @@ class Runner {
                 ),
                 ("other.c", "int length(void) { return 7; }"),
             ],
-            "length",
+            "other::length",
         );
     }
 
