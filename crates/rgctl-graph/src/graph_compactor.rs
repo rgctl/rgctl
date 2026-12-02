@@ -6,7 +6,7 @@
 //! Output is written to a temp path then atomically renamed.
 
 use crate::columnar_snapshot::{
-    ColumnarGraphMmap, StringPool, encode_edge_pad, find_node_row_index,
+    ColumnarGraphMmap, StringPool, encode_edge_pad, find_node_row_index, merge_duplicate_edge_pad,
     write_columnar_assembled_csr,
 };
 use crate::csr::{CodeGraphCsr, edge_type_from_u8, edge_type_to_u8};
@@ -114,7 +114,13 @@ fn dedupe_entries_prefer_delta(entries: &mut Vec<CompactNodeEntry>) {
 
 fn dedupe_sorted_edges(edge_meta: &mut Vec<(Uuid, Uuid, u8, [u8; 7])>) {
     edge_meta.sort_by_key(|e| (e.0, e.1, e.2, e.3));
-    edge_meta.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1 && a.2 == b.2);
+    edge_meta.dedup_by(|dup, kept| {
+        let same = dup.0 == kept.0 && dup.1 == kept.1 && dup.2 == kept.2;
+        if same {
+            merge_duplicate_edge_pad(&mut kept.3, dup.3);
+        }
+        same
+    });
 }
 
 impl<'a> GraphCompactor<'a> {
@@ -629,5 +635,31 @@ mod tests {
             base_digest, compacted_digest,
             "Compacted node must preserve exact extension_digest"
         );
+    }
+
+    /// Compaction merges base + delta edges; a pad-less duplicate (e.g. a base edge
+    /// written before `call_site_line` was spilled) must not shadow a delta edge's line,
+    /// and the survivor must not depend on input order.
+    #[test]
+    fn dedupe_sorted_edges_keeps_earliest_line_in_any_order() {
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let pad = |line: u16| {
+            let mut p = [0u8; 7];
+            p[5..7].copy_from_slice(&line.to_le_bytes());
+            p
+        };
+        let input = vec![
+            (a, b, 1u8, [0u8; 7]),
+            (a, b, 1u8, pad(256)),
+            (a, b, 1u8, pad(42)),
+            (a, b, 2u8, [0u8; 7]),
+        ];
+        let mut fwd = input.clone();
+        let mut rev: Vec<_> = input.into_iter().rev().collect();
+        dedupe_sorted_edges(&mut fwd);
+        dedupe_sorted_edges(&mut rev);
+        assert_eq!(fwd, rev);
+        // 42 < 256 numerically even though 256's LE pad sorts first byte-wise.
+        assert_eq!(fwd, vec![(a, b, 1u8, pad(42)), (a, b, 2u8, [0u8; 7])]);
     }
 }

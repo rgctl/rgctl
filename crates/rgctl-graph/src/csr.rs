@@ -763,7 +763,8 @@ impl CodeGraphCsr {
             );
         }
 
-        let mut sparse_pads = Vec::new();
+        let non_zero = out_pads.iter().filter(|p| **p != [0u8; 7]).count();
+        let mut sparse_pads = Vec::with_capacity(non_zero);
         for (idx, &pad) in out_pads.iter().enumerate() {
             if pad != [0u8; 7] {
                 sparse_pads.push((idx as u32, pad));

@@ -1595,7 +1595,13 @@ impl PreparedGraphSnapshot {
             ));
         }
         edge_meta.sort_by_key(|e| (e.0, e.1, e.2, e.3));
-        edge_meta.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1 && a.2 == b.2);
+        edge_meta.dedup_by(|dup, kept| {
+            let same = dup.0 == kept.0 && dup.1 == kept.1 && dup.2 == kept.2;
+            if same {
+                merge_duplicate_edge_pad(&mut kept.3, dup.3);
+            }
+            same
+        });
 
         let mut indexed_edges = Vec::with_capacity(edge_meta.len());
         let mut cached_from: Option<([u8; 16], u32)> = None;
@@ -1910,7 +1916,34 @@ pub(crate) fn encode_edge_pad(edge: &Edge) -> [u8; 7] {
     pad
 }
 
-fn edge_from_parts(from: Uuid, to: Uuid, edge_type: EdgeType, pad: [u8; 7]) -> Edge {
+/// Fold a duplicate `(from, to, edge_type)` edge's pad into the one being kept.
+///
+/// The columnar snapshot stores one row per `(from, to, edge_type)`, so duplicate
+/// edges (e.g. two calls from the same caller to the same callee) must be merged.
+/// The merge is field by field and commutative/associative, so the result does not
+/// depend on input order, thread scheduling or sort-run splits (P11), and an empty
+/// field never shadows a real one:
+///
+/// - `call_site_line` (`pad[5..7]`): smallest non-zero line, i.e. the first call site.
+/// - `cross_repo` (`pad[4]`): set if set on any duplicate.
+/// - co-change (`pad[0..4]`): the larger `(cochange_count, jaccard)` pair.
+///
+/// Shared by every columnar writer (backend, prepared, nodes/edges, compactor,
+/// spill) so they all agree on the surviving metadata.
+#[inline]
+pub(crate) fn merge_duplicate_edge_pad(kept: &mut [u8; 7], duplicate: [u8; 7]) {
+    let u16_at = |p: &[u8; 7], i: usize| u16::from_le_bytes([p[i], p[i + 1]]);
+    if (u16_at(&duplicate, 0), u16_at(&duplicate, 2)) > (u16_at(kept, 0), u16_at(kept, 2)) {
+        kept[0..4].copy_from_slice(&duplicate[0..4]);
+    }
+    kept[4] |= duplicate[4];
+    let (kept_line, dup_line) = (u16_at(kept, 5), u16_at(&duplicate, 5));
+    if dup_line != 0 && (kept_line == 0 || dup_line < kept_line) {
+        kept[5..7].copy_from_slice(&duplicate[5..7]);
+    }
+}
+
+pub(crate) fn edge_from_parts(from: Uuid, to: Uuid, edge_type: EdgeType, pad: [u8; 7]) -> Edge {
     let mut edge = Edge::new(from, to, edge_type);
     if pad != [0u8; 7] {
         if edge_type == EdgeType::CoChangesWith {
@@ -2377,14 +2410,9 @@ pub fn write_columnar_from_nodes_edges(
 ) -> Result<String> {
     nodes.sort_by_key(|n| n.id);
     nodes.dedup_by_key(|n| n.id);
-    edges.sort_by(|a, b| {
-        (a.from, a.to, edge_type_to_u8(a.edge_type)).cmp(&(
-            b.from,
-            b.to,
-            edge_type_to_u8(b.edge_type),
-        ))
-    });
-    edges.dedup_by(|a, b| a.from == b.from && a.to == b.to && a.edge_type == b.edge_type);
+    // Duplicates are merged below (pads folded with `merge_duplicate_edge_pad`), so
+    // the result is independent of the order duplicates arrive in.
+    edges.sort_unstable_by_key(|e| (e.from, e.to, edge_type_to_u8(e.edge_type)));
 
     let mut hasher = blake3::Hasher::new();
     let mut strings = StringPool::new();
@@ -2410,7 +2438,20 @@ pub fn write_columnar_from_nodes_edges(
 
     let mut indexed_edges: Vec<(u32, u32, u8, [u8; 7])> = Vec::with_capacity(edges.len());
     let mut cached_from: Option<([u8; 16], u32)> = None;
+    // Current `(from, to, edge_type)` group and whether its row was emitted (it is
+    // not when an endpoint is missing; duplicates must then not touch `last`).
+    let mut group: Option<(Uuid, Uuid, EdgeType)> = None;
+    let mut group_emitted = false;
     for edge in &edges {
+        let identity = (edge.from, edge.to, edge.edge_type);
+        if group == Some(identity) {
+            if group_emitted && let Some(last) = indexed_edges.last_mut() {
+                merge_duplicate_edge_pad(&mut last.3, encode_edge_pad(edge));
+            }
+            continue;
+        }
+        group = Some(identity);
+        group_emitted = false;
         let from_bytes = *edge.from.as_bytes();
         let src = match cached_from {
             Some((prev, idx)) if prev == from_bytes => idx,
@@ -2433,6 +2474,7 @@ pub fn write_columnar_from_nodes_edges(
             edge_type_to_u8(edge.edge_type),
             encode_edge_pad(edge),
         ));
+        group_emitted = true;
     }
     drop(edges);
 
@@ -2492,7 +2534,13 @@ pub fn write_columnar_from_backend(backend: &MemoryBackend, path: &Path) -> Resu
         edge_meta.push((edge.from, edge.to, edge.edge_type, encode_edge_pad(edge)));
     })?;
     edge_meta.sort_by_key(|a| (a.0, a.1, edge_type_to_u8(a.2), a.3));
-    edge_meta.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1 && a.2 == b.2);
+    edge_meta.dedup_by(|dup, kept| {
+        let same = dup.0 == kept.0 && dup.1 == kept.1 && dup.2 == kept.2;
+        if same {
+            merge_duplicate_edge_pad(&mut kept.3, dup.3);
+        }
+        same
+    });
 
     let mut indexed_edges: Vec<(u32, u32, u8, [u8; 7])> = Vec::with_capacity(edge_meta.len());
     let mut cached_from: Option<([u8; 16], u32)> = None;
