@@ -2352,7 +2352,7 @@ impl GraphBuilder {
         {
             None
         } else {
-            self.resolve_symbol_tracked_typed(
+            self.resolve_symbol_tracked_with_mro(
                 &relation.to,
                 &relation.location.file,
                 to_qualified_hint
@@ -2360,6 +2360,7 @@ impl GraphBuilder {
                     .or(relation.to_qualified_hint.as_deref()),
                 to_type_hint.as_deref().or(relation.to_type_hint.as_deref()),
                 expected_callable,
+                !is_inheritance_relation(relation.relation_type),
             )
         };
         if to_id.is_none() && is_mainframe_relation(relation) {
@@ -3449,6 +3450,18 @@ impl GraphBuilder {
         type_hint: Option<&str>,
         expected: Option<NodeType>,
     ) -> Option<Uuid> {
+        self.resolve_symbol_tracked_with_mro(name, file, qualified_hint, type_hint, expected, true)
+    }
+
+    fn resolve_symbol_tracked_with_mro(
+        &mut self,
+        name: &str,
+        file: &str,
+        qualified_hint: Option<&str>,
+        type_hint: Option<&str>,
+        expected: Option<NodeType>,
+        allow_inherited_methods: bool,
+    ) -> Option<Uuid> {
         self.resolution_stats.total_calls += 1;
 
         // 1. Try exact match in current file (probe qualified_hint first when present).
@@ -3490,6 +3503,9 @@ impl GraphBuilder {
 
         // 3. Try type hint + simple name (O(1)); walk MRO when the subtype
         //    did not declare the method (inherited Calls would otherwise drop).
+        // Inheritance endpoints retain direct type-qualified lookup, but must
+        // not enter inherited-method lookup while bases are being collected.
+        // Pass 2 prepares the complete hierarchy after recording all bases.
         if let Some(type_name) = type_hint {
             self.resolution_stats.type_hint_scans += 1;
             let simple_name = method_simple_name(name, qualified_hint);
@@ -3517,11 +3533,14 @@ impl GraphBuilder {
                 }
             }
 
-            if let Some(id) = self.resolve_via_mro(type_name, simple_name, skip_self) {
+            if allow_inherited_methods
+                && let Some(id) = self.resolve_via_mro(type_name, simple_name, skip_self)
+            {
                 self.resolution_stats.type_hint_hits += 1;
                 return Some(id);
             }
-        } else if let Some(hint) = qualified_hint
+        } else if allow_inherited_methods
+            && let Some(hint) = qualified_hint
             && let Some((owner, method)) = split_owner_method(hint)
         {
             // Qualified hint alone (e.g. `Child.run`) — walk MRO when Child has no `run`.
