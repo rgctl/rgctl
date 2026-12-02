@@ -4,7 +4,7 @@ use crate::plugin::Plugin;
 use rgctl_plugin_api::*;
 use rgctl_plugin_api::{Error, Result};
 use rgctl_plugin_helpers::{
-    extract_name_from_node, node_to_location, record_call_site_spans,
+    extract_name_from_node, node_to_location, record_call_site_spans, record_symbol_spans,
     record_symbol_spans_from_source,
 };
 use std::path::Path;
@@ -119,18 +119,24 @@ enum Visit<'a> {
 }
 
 fn object_name(node: Node, source: &[u8]) -> Option<String> {
+    if let Some(name) = crate::semantics::object_name(node, source) {
+        return Some(name);
+    }
     if let Some(name) = node.child_by_field_name("name") {
         if let Ok(t) = name.utf8_text(source) {
             let t = t.trim();
             if !t.is_empty() {
-                return Some(t.to_string());
+                return Some(crate::semantics::identifier_name(t));
             }
         }
         if let Some(n) = extract_name_from_node(name, source).ok().flatten() {
-            return Some(n);
+            return Some(crate::semantics::identifier_name(&n));
         }
     }
-    extract_name_from_node(node, source).ok().flatten()
+    extract_name_from_node(node, source)
+        .ok()
+        .flatten()
+        .map(|name| crate::semantics::identifier_name(&name))
 }
 
 fn push_named_symbol(
@@ -142,10 +148,18 @@ fn push_named_symbol(
     file_path: &str,
     kind_label: &str,
 ) {
+    let qualified = if kind_label == "column_definition" {
+        ctx.scopes.current_type().map_or_else(
+            || name.clone(),
+            |owner| crate::semantics::column_name(&owner.qualified_prefix, &name),
+        )
+    } else {
+        name.clone()
+    };
     let mut sym = Symbol {
         name: name.clone(),
         symbol_type,
-        qualified_name: Some(name),
+        qualified_name: Some(qualified),
         location: node_to_location(node, file_path),
         signature: None,
         return_type: None,
@@ -159,14 +173,21 @@ fn push_named_symbol(
         }),
         ..Default::default()
     };
-    record_symbol_spans_from_source(&mut sym, node, source);
-    ctx.symbols
-        .push(rgctl_plugin_helpers::callable_identity::symbol(
-            sym,
-            node,
-            source,
-            rgctl_plugin_helpers::callable_identity::Policy::Sql,
-        ));
+    if let Some(name) = crate::semantics::source_name_node(node) {
+        record_symbol_spans(&mut sym, node, Some(name));
+    } else {
+        record_symbol_spans_from_source(&mut sym, node, source);
+    }
+    let mut sym = rgctl_plugin_helpers::callable_identity::symbol(
+        sym,
+        node,
+        source,
+        rgctl_plugin_helpers::callable_identity::Policy::Sql,
+    );
+    if matches!(kind_label, "create_function" | "function_declaration") {
+        sym.callable_signature = Some(Box::new(crate::semantics::source_signature(node, source)));
+    }
+    ctx.symbols.push(sym);
 }
 
 fn symbol_type_for_ddl(kind: &str) -> SymbolType {
@@ -177,73 +198,6 @@ fn symbol_type_for_ddl(kind: &str) -> SymbolType {
         "column_definition" => SymbolType::Variable,
         "create_schema" | "alter_schema" | "drop_schema" | "create_database" => SymbolType::Module,
         _ => SymbolType::Table,
-    }
-}
-
-/// Soft Calls from `from` / `join` relation targets (table references).
-fn push_table_ref_call(
-    node: Node,
-    source: &[u8],
-    file_path: &Path,
-    from_fn: &Symbol,
-    relations: &mut Vec<Relation>,
-) {
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if child.kind() == "relation" || child.kind() == "object_reference" {
-            if let Some(name) = object_name(child, source)
-                .or_else(|| extract_name_from_node(child, source).ok().flatten())
-            {
-                let from = from_fn
-                    .qualified_name
-                    .clone()
-                    .unwrap_or_else(|| from_fn.name.clone());
-                let mut rel = Relation {
-                    from,
-                    to: name,
-                    relation_type: RelationType::Calls,
-                    location: node_to_location(child, &file_path.to_string_lossy()),
-                    metadata: serde_json::json!({
-                        "language": "sql",
-                        "soft": true,
-                        "kind": node.kind(),
-                    }),
-                    to_qualified_hint: None,
-                    to_type_hint: None,
-                    ..Default::default()
-                };
-                record_call_site_spans(&mut rel, child);
-                relations.push(rel);
-            }
-        }
-        // Nested object_reference under relation
-        let mut inner = child.walk();
-        for gc in child.children(&mut inner) {
-            if gc.kind() == "object_reference" {
-                if let Some(name) = object_name(gc, source) {
-                    let from = from_fn
-                        .qualified_name
-                        .clone()
-                        .unwrap_or_else(|| from_fn.name.clone());
-                    let mut rel = Relation {
-                        from,
-                        to: name,
-                        relation_type: RelationType::Calls,
-                        location: node_to_location(gc, &file_path.to_string_lossy()),
-                        metadata: serde_json::json!({
-                            "language": "sql",
-                            "soft": true,
-                            "kind": node.kind(),
-                        }),
-                        to_qualified_hint: None,
-                        to_type_hint: None,
-                        ..Default::default()
-                    };
-                    record_call_site_spans(&mut rel, gc);
-                    relations.push(rel);
-                }
-            }
-        }
     }
 }
 
@@ -278,10 +232,13 @@ fn push_invocation_call(
         ..Default::default()
     };
     record_call_site_spans(&mut rel, node);
+    rel.call_signature = Some(Box::new(crate::semantics::source_call_signature(
+        node, source,
+    )));
     relations.push(rel);
 }
 
-/// Single iterative DFS: table/function/view symbols + soft from/join + case complexity.
+/// Single iterative DFS: declarations, actual invocations, and case complexity.
 pub fn extract_all_single_pass(
     _plugin: &Plugin,
     file_path: &Path,
@@ -373,6 +330,39 @@ pub fn extract_all_single_pass(
                                 &file_path_str,
                                 kind,
                             );
+                            if kind == "create_table" {
+                                if let Some(table) = ctx.symbols.last() {
+                                    let qn = table
+                                        .qualified_name
+                                        .clone()
+                                        .unwrap_or_else(|| table.name.clone());
+                                    ctx.enter_scope(
+                                        ScopeKind::Class,
+                                        Some(table.name.clone()),
+                                        qn,
+                                        node.start_byte(),
+                                        node.end_byte(),
+                                        true,
+                                    );
+                                    pushed_scope = true;
+                                }
+                            } else if kind == "column_definition"
+                                && let Some(owner) = ctx.scopes.current_type()
+                                && let Some(column) = ctx.symbols.last()
+                            {
+                                relations.push(Relation {
+                                    from: owner.qualified_prefix.clone(),
+                                    to: column
+                                        .qualified_name
+                                        .clone()
+                                        .unwrap_or_else(|| column.name.clone()),
+                                    to_qualified_hint: column.qualified_name.clone(),
+                                    relation_type: RelationType::Defines,
+                                    location: column.location.clone(),
+                                    language: Some(std::borrow::Cow::Borrowed("sql")),
+                                    ..Default::default()
+                                });
+                            }
                         }
                     }
                     "create_function" => {
@@ -404,22 +394,9 @@ pub fn extract_all_single_pass(
                             pushed_scope = true;
                         }
                     }
-                    "from" | "join" | "cross_join" | "lateral_join" | "lateral_cross_join" => {
-                        if let Some(frame) = ctx.scopes.current_function() {
-                            if let Some(idx) = frame.symbol_idx {
-                                if let Some(from_fn) = ctx.symbols.get(idx) {
-                                    let from_sym = from_fn.clone();
-                                    push_table_ref_call(
-                                        node,
-                                        source,
-                                        file_path,
-                                        &from_sym,
-                                        &mut relations,
-                                    );
-                                }
-                            }
-                        }
-                    }
+                    // FROM/JOIN relation names inhabit the table/CTE namespace.
+                    // Only an invocation child can execute a function; walking
+                    // the children below still retains table-valued calls.
                     "invocation" => {
                         if let Some(frame) = ctx.scopes.current_function() {
                             if let Some(idx) = frame.symbol_idx {
@@ -481,7 +458,6 @@ pub fn extract_all_single_pass(
 
     Ok(ExtractAllResult::from_parts(ctx.symbols, relations))
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

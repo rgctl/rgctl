@@ -1,6 +1,6 @@
 //! Shared ECMAScript module and class-heritage extraction for JS/TS plugins.
 
-use rgctl_plugin_api::{Relation, RelationType, SourceLocation, Symbol, SymbolType};
+use rgctl_plugin_api::{ImportBinding, Relation, RelationType, SourceLocation, Symbol, SymbolType};
 use std::path::Path;
 use tree_sitter::Node;
 
@@ -51,6 +51,7 @@ pub fn extract_import_symbols(
         is_type_only,
         module.as_deref(),
         None,
+        None,
     ));
 
     let mut cursor = node.walk();
@@ -92,9 +93,14 @@ fn collect_import_clause_children(
                         spec,
                         file_path,
                         language,
-                        is_type_only,
+                        is_type_only
+                            || spec
+                                .utf8_text(source)
+                                .is_ok_and(|text| text.trim_start().starts_with("type ")),
                         module,
                         Some(&local),
+                        spec.child_by_field_name("name")
+                            .and_then(|name| name.utf8_text(source).ok()),
                     ));
                 }
             }
@@ -113,6 +119,7 @@ fn collect_import_clause_children(
                     is_type_only,
                     module,
                     Some(local),
+                    None,
                 ));
             }
         }
@@ -133,6 +140,67 @@ fn collect_import_clause_children(
         }
         _ => {}
     }
+}
+
+/// Source-written named reexports retain both original and exported spellings.
+/// Resolution follows these file-local facts through the shared export index.
+pub fn extract_reexport_symbols(
+    node: Node,
+    source: &[u8],
+    file_path: &str,
+    language: &str,
+) -> Vec<Symbol> {
+    if node.kind() != "export_statement" {
+        return Vec::new();
+    }
+    let module = node
+        .child_by_field_name("source")
+        .and_then(|n| n.utf8_text(source).ok())
+        .map(|text| text.trim_matches(['\'', '"']));
+    let mut symbols = Vec::new();
+    let mut cursor = node.walk();
+    for clause in node.named_children(&mut cursor) {
+        if clause.kind() != "export_clause" {
+            continue;
+        }
+        let mut specs = clause.walk();
+        for spec in clause.named_children(&mut specs) {
+            if spec.kind() != "export_specifier" {
+                continue;
+            }
+            let Some(original) = spec
+                .child_by_field_name("name")
+                .and_then(|n| n.utf8_text(source).ok())
+            else {
+                continue;
+            };
+            let local = spec
+                .child_by_field_name("alias")
+                .and_then(|n| n.utf8_text(source).ok())
+                .unwrap_or(original);
+            let type_only = spec
+                .utf8_text(source)
+                .is_ok_and(|text| text.trim_start().starts_with("type "))
+                || node
+                    .utf8_text(source)
+                    .is_ok_and(|text| text.trim_start().starts_with("export type "));
+            let mut symbol = import_symbol(
+                &format!("export-binding:{local}"),
+                spec,
+                file_path,
+                language,
+                type_only,
+                module,
+                Some(local),
+                Some(original),
+            );
+            if let Some(binding) = symbol.import_binding.as_mut() {
+                binding.exported = true;
+            }
+            symbols.push(symbol);
+        }
+    }
+    symbols
 }
 
 /// `Extends` edges from `class_heritage` / `extends_clause` on a class declaration.
@@ -289,6 +357,7 @@ pub fn extract_class_extends_relations(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn import_symbol(
     name: &str,
     node: Node,
@@ -297,6 +366,7 @@ fn import_symbol(
     is_type_only: bool,
     module: Option<&str>,
     local: Option<&str>,
+    imported: Option<&str>,
 ) -> Symbol {
     let mut meta = serde_json::json!({ "language": language });
     if is_type_only {
@@ -311,6 +381,22 @@ fn import_symbol(
     let mut symbol = Symbol {
         name: name.to_string(),
         symbol_type: SymbolType::Import,
+        import_binding: local.map(|local| {
+            Box::new(ImportBinding {
+                local: local.into(),
+                target: match (module, imported) {
+                    (Some(module), Some(name)) => format!("{module}.{name}"),
+                    (Some(module), None) => module.to_owned(),
+                    (None, Some(name)) => name.to_owned(),
+                    (None, None) => local.to_owned(),
+                }
+                .into_boxed_str(),
+                module: module.map(Into::into),
+                imported: imported.map(Into::into),
+                type_only: is_type_only,
+                ..Default::default()
+            })
+        }),
         qualified_name: None,
         location: source_location(node, file_path),
         signature: None,

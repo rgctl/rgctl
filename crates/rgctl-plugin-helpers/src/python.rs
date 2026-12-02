@@ -1,6 +1,6 @@
 //! Shared Python module, heritage, and decorator extraction helpers.
 
-use rgctl_plugin_api::{Relation, RelationType, SourceLocation, Symbol, SymbolType};
+use rgctl_plugin_api::{ImportBinding, Relation, RelationType, SourceLocation, Symbol, SymbolType};
 use tree_sitter::Node;
 
 /// Extract `Import` symbols from `import_statement` and `import_from_statement`.
@@ -32,11 +32,17 @@ fn extract_import_statement(
                     symbols.push(import_symbol(
                         &module,
                         child,
+                        source,
                         file_path,
                         language,
                         false,
                         Some(&module),
-                        binding.as_deref(),
+                        if child.kind() == "dotted_name" {
+                            module.split('.').next()
+                        } else {
+                            binding.as_deref()
+                        },
+                        None,
                     ));
                 }
             }
@@ -44,11 +50,13 @@ fn extract_import_statement(
                 symbols.push(import_symbol(
                     "*",
                     child,
+                    source,
                     file_path,
                     language,
                     false,
                     None,
                     Some("*"),
+                    None,
                 ));
             }
             _ => {}
@@ -72,6 +80,9 @@ fn extract_import_from_statement(
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
+        if Some(child) == node.child_by_field_name("module_name") {
+            continue;
+        }
         match child.kind() {
             "dotted_name" | "aliased_import" => {
                 if let Some((binding_module, binding)) = import_binding(child, source) {
@@ -88,11 +99,16 @@ fn extract_import_from_statement(
                     symbols.push(import_symbol(
                         &name,
                         child,
+                        source,
                         file_path,
                         language,
                         is_relative,
                         Some(&effective_module),
                         binding.as_deref(),
+                        child
+                            .child_by_field_name("name")
+                            .or_else(|| (child.kind() == "dotted_name").then_some(child))
+                            .and_then(|n| n.utf8_text(source).ok()),
                     ));
                 }
             }
@@ -105,10 +121,12 @@ fn extract_import_from_statement(
                 symbols.push(import_symbol(
                     &name,
                     child,
+                    source,
                     file_path,
                     language,
                     is_relative,
                     Some(&module),
+                    Some("*"),
                     Some("*"),
                 ));
             }
@@ -152,14 +170,17 @@ fn module_text(node: Node, source: &[u8]) -> Option<String> {
     if text.is_empty() { None } else { Some(text) }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn import_symbol(
     name: &str,
     node: Node,
+    source: &[u8],
     file_path: &str,
     language: &str,
     is_relative: bool,
     module: Option<&str>,
     binding: Option<&str>,
+    imported: Option<&str>,
 ) -> Symbol {
     let mut meta = serde_json::json!({ "language": language });
     if is_relative {
@@ -174,6 +195,19 @@ fn import_symbol(
     let mut sym = Symbol {
         name: name.to_string(),
         symbol_type: SymbolType::Import,
+        import_binding: binding.zip(module).map(|(local, module)| {
+            Box::new(ImportBinding {
+                local: local.into(),
+                target: imported
+                    .map_or_else(|| module.to_owned(), |name| format!("{module}.{name}"))
+                    .into_boxed_str(),
+                module: Some(module.into()),
+                imported: imported.map(Into::into),
+                scope: import_scope(node),
+                scope_owner: import_scope_owner(node, source),
+                ..Default::default()
+            })
+        }),
         qualified_name: None,
         location: source_location(node, file_path),
         signature: None,
@@ -187,6 +221,53 @@ fn import_symbol(
     };
     crate::spans::record_symbol_spans(&mut sym, node, None);
     sym
+}
+
+// Imports bind in the containing Python execution scope. This is evaluated once
+// per declaration, never while resolving reads/calls or scanning other symbols.
+fn import_scope(node: Node<'_>) -> Option<(u32, u32)> {
+    let mut parent = node.parent();
+    for _ in 0..2048 {
+        let scope = parent?;
+        if matches!(
+            scope.kind(),
+            "function_definition" | "class_definition" | "lambda"
+        ) {
+            return Some((node.end_byte() as u32, scope.end_byte() as u32));
+        }
+        if scope.kind() == "module" {
+            return None;
+        }
+        parent = scope.parent();
+    }
+    None
+}
+
+fn import_scope_owner(node: Node<'_>, source: &[u8]) -> Option<Box<str>> {
+    let mut parent = node.parent();
+    let mut names = Vec::new();
+    for _ in 0..2048 {
+        let Some(scope) = parent else {
+            break;
+        };
+        if matches!(scope.kind(), "function_definition" | "class_definition") {
+            if let Some(name) = scope
+                .child_by_field_name("name")
+                .and_then(|n| n.utf8_text(source).ok())
+            {
+                names.push(name);
+            }
+        }
+        if scope.kind() == "module" {
+            break;
+        }
+        parent = scope.parent();
+    }
+    if names.is_empty() {
+        return None;
+    }
+    names.reverse();
+    Some(names.join(".").into_boxed_str())
 }
 
 /// `Extends` edges from `class_definition` superclasses.

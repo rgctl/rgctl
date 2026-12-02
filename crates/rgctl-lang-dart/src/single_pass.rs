@@ -162,12 +162,38 @@ fn dispatch() -> &'static KindDispatchTable {
 struct PendingCall<'a> {
     node: Node<'a>,
     from_symbol_idx: usize,
+    receiver_symbol_idx: Option<usize>,
+    cascade_receiver: Option<Node<'a>>,
 }
 
 enum Visit<'a> {
-    Pre(Node<'a>, usize),
+    Pre(Node<'a>, usize, Option<Node<'a>>),
     LeaveScope,
     LeaveGuard,
+}
+
+/// Carry the original expression across sibling cascade sections. Children of
+/// a section retain that expression; a nested cascade establishes its own.
+fn push_children<'a>(
+    stack: &mut Vec<Visit<'a>>,
+    node: Node<'a>,
+    depth: usize,
+    cascade_receiver: Option<Node<'a>>,
+) {
+    let start = stack.len();
+    let mut preceding = None;
+    for child in node.children(&mut node.walk()) {
+        let receiver = if child.kind() == "cascade_section" {
+            preceding
+        } else {
+            cascade_receiver
+        };
+        if child.is_named() && !child.is_extra() && child.kind() != "cascade_section" {
+            preceding = Some(child);
+        }
+        stack.push(Visit::Pre(child, depth + 1, receiver));
+    }
+    stack[start..].reverse();
 }
 
 fn push_type_symbol(
@@ -207,6 +233,9 @@ fn push_type_symbol(
         }),
         ..Default::default()
     };
+    if kind_meta == "mixin" {
+        sym.dispatch_kind = Some(DispatchTypeKind::Mixin);
+    }
     record_symbol_spans_from_source(&mut sym, node, source);
     ctx.symbols
         .push(rgctl_plugin_helpers::callable_identity::symbol(
@@ -264,6 +293,10 @@ fn push_function(
         }),
         ..Default::default()
     };
+    if ctx.scopes.current_function().is_none() {
+        sym.dispatch_owner = owner.as_deref().map(Into::into);
+    }
+    crate::semantics::method_capability(&mut sym, node, kind_meta == "constructor");
     record_symbol_spans_from_source(&mut sym, node, source);
     ctx.symbols
         .push(rgctl_plugin_helpers::callable_identity::symbol(
@@ -285,37 +318,6 @@ fn push_function(
         f.complexity.loc = loc;
     }
     true
-}
-
-fn collect_dart_type_targets(node: Node, source: &[u8], skip_mixins: bool) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut stack = Vec::new();
-    let mut cursor = node.walk();
-    let children: Vec<_> = node.children(&mut cursor).collect();
-    for ch in children.into_iter().rev() {
-        stack.push(ch);
-    }
-    while let Some(cur) = stack.pop() {
-        let kind = cur.kind();
-        if kind == "type_arguments" || (skip_mixins && kind == "mixins") {
-            continue;
-        }
-        if kind == "type_identifier" {
-            if let Ok(text) = cur.utf8_text(source) {
-                let t = text.trim();
-                if !t.is_empty() && !out.iter().any(|existing| existing == t) {
-                    out.push(t.to_string());
-                }
-            }
-            continue;
-        }
-        let mut c = cur.walk();
-        let nested: Vec<_> = cur.children(&mut c).collect();
-        for ch in nested.into_iter().rev() {
-            stack.push(ch);
-        }
-    }
-    out
 }
 
 fn dart_class_has_interface_keyword(node: Node) -> bool {
@@ -358,13 +360,16 @@ pub fn extract_all_single_pass(
     let dispatch = dispatch();
 
     let mut ctx = SinglePassCtx::new(dispatch);
-    let mut lexical_targets = rgctl_plugin_api::LexicalCallTargets::new("dart");
+    let mut lexical_targets =
+        rgctl_plugin_api::LexicalCallTargets::with_semantics(&crate::semantics::SEMANTICS);
     let mut relations = Vec::new();
     let mut pending_calls: Vec<PendingCall<'_>> = Vec::new();
+    let mut pending_heritage: Vec<(usize, usize)> = Vec::new();
+    let mut cascade_types = crate::semantics::CascadeTypes::default();
     let mut depth_warned = false;
     let mut lambda_idx: u32 = 0;
 
-    let mut stack = vec![Visit::Pre(root, 0)];
+    let mut stack = vec![Visit::Pre(root, 0, None)];
 
     while let Some(visit) = stack.pop() {
         match visit {
@@ -377,7 +382,7 @@ pub fn extract_all_single_pass(
                 ctx.scopes.leave_branch();
                 let _ = ctx.leave_scope();
             }
-            Visit::Pre(node, depth) => {
+            Visit::Pre(node, depth, cascade_receiver) => {
                 if depth > AST_MAX_DEPTH {
                     if !depth_warned {
                         tracing::warn!(
@@ -391,13 +396,10 @@ pub fn extract_all_single_pass(
                 }
 
                 lexical_targets.observe(node, source);
+                cascade_types.observe(node, source);
                 let mask = rgctl_plugin_api::dispatch_lookup_tracked(dispatch, node.kind_id());
                 if mask.is_passive() {
-                    for i in (0..node.child_count()).rev() {
-                        if let Some(child) = node.child(i) {
-                            stack.push(Visit::Pre(child, depth + 1));
-                        }
-                    }
+                    push_children(&mut stack, node, depth, cascade_receiver);
                     continue;
                 }
                 let kind = node.kind();
@@ -627,53 +629,27 @@ pub fn extract_all_single_pass(
                     }
                     "import_or_export" | "library_import" | "library_export" | "part_directive"
                     | "part_of_directive" => {
-                        // Prefer handling once at `import_or_export` to avoid duplicates.
-                        if kind == "library_import" {
-                            if let Some(parent) = node.parent() {
-                                if parent.kind() == "import_or_export" {
-                                    // handled by parent
-                                } else if let Some(uri) = import_uri(node, source) {
-                                    let mut sym = Symbol {
-                                        name: uri.clone(),
-                                        symbol_type: SymbolType::Import,
-                                        qualified_name: Some(uri),
-                                        location: node_to_location(node, &file_path_str),
-                                        signature: None,
-                                        return_type: None,
-                                        parameters: vec![],
-                                        fields: vec![],
-                                        modifiers: vec![],
-                                        documentation: None,
-                                        metadata: serde_json::json!({
-                                            "language": "dart",
-                                            "kind": "import",
-                                        }),
-                                        ..Default::default()
-                                    };
-                                    record_symbol_spans_from_source(&mut sym, node, source);
-                                    ctx.symbols.push(sym);
-                                }
-                            }
+                        if kind == "library_import"
+                            && node
+                                .parent()
+                                .is_some_and(|parent| parent.kind() == "import_or_export")
+                        {
+                            // The encompassing directive already owns this binding.
+                        } else if let Some(symbol) =
+                            crate::semantics::import_symbol(node, source, &file_path_str)
+                        {
+                            ctx.symbols.push(symbol);
                         } else if let Some(uri) = import_uri(node, source) {
-                            let mut sym = Symbol {
+                            let mut symbol = Symbol {
                                 name: uri.clone(),
                                 symbol_type: SymbolType::Import,
                                 qualified_name: Some(uri),
                                 location: node_to_location(node, &file_path_str),
-                                signature: None,
-                                return_type: None,
-                                parameters: vec![],
-                                fields: vec![],
-                                modifiers: vec![],
-                                documentation: None,
-                                metadata: serde_json::json!({
-                                    "language": "dart",
-                                    "kind": "import",
-                                }),
+                                language: Some("dart".into()),
                                 ..Default::default()
                             };
-                            record_symbol_spans_from_source(&mut sym, node, source);
-                            ctx.symbols.push(sym);
+                            record_symbol_spans_from_source(&mut symbol, node, source);
+                            ctx.symbols.push(symbol);
                         }
                     }
                     "superclass" => {
@@ -682,7 +658,8 @@ pub fn extract_all_single_pass(
                             .current_type()
                             .map(|t| t.qualified_prefix.clone())
                         {
-                            for target in collect_dart_type_targets(node, source, true) {
+                            for (target, at) in crate::semantics::heritage_targets(node, source) {
+                                pending_heritage.push((relations.len(), at));
                                 relations.push(Relation {
                                     from: owner.clone(),
                                     to: target.clone(),
@@ -710,11 +687,17 @@ pub fn extract_all_single_pass(
                             } else {
                                 "implements"
                             };
-                            for target in collect_dart_type_targets(node, source, false) {
+                            for (target, at) in crate::semantics::heritage_targets(node, source) {
+                                pending_heritage.push((relations.len(), at));
                                 relations.push(Relation {
                                     from: owner.clone(),
                                     to: target.clone(),
                                     relation_type: RelationType::Implements,
+                                    heritage_kind: Some(if kind == "mixins" {
+                                        HeritageKind::Mixin
+                                    } else {
+                                        HeritageKind::Interface
+                                    }),
                                     location: node_to_location(node, &file_path_str),
                                     metadata: serde_json::json!({
                                         "language": "dart",
@@ -736,6 +719,11 @@ pub fn extract_all_single_pass(
                             pending_calls.push(PendingCall {
                                 node,
                                 from_symbol_idx: idx,
+                                cascade_receiver,
+                                receiver_symbol_idx: ctx
+                                    .scopes
+                                    .current_type()
+                                    .and_then(|frame| frame.symbol_idx),
                             });
                         }
                     }
@@ -784,34 +772,105 @@ pub fn extract_all_single_pass(
                 if pushed_scope {
                     stack.push(Visit::LeaveScope);
                 }
-                for i in (0..node.child_count()).rev() {
-                    if let Some(child) = node.child(i) {
-                        stack.push(Visit::Pre(child, depth + 1));
-                    }
-                }
+                push_children(&mut stack, node, depth, cascade_receiver);
             }
         }
     }
 
+    let imports = crate::semantics::Imports::new(&ctx.symbols);
+    for (index, at) in pending_heritage {
+        relations[index].import_call = imports.heritage(&relations[index].to, at);
+    }
+    let visibility = lexical_targets.value_visibility();
+    let requests: Vec<_> = pending_calls
+        .iter()
+        .filter_map(|pending| {
+            let owner = ctx.symbols.get(pending.receiver_symbol_idx?)?;
+            let function = pending.node.child_by_field_name("function")?;
+            if function.kind() != "identifier" {
+                return None;
+            }
+            let name = function.utf8_text(source).ok()?;
+            if visibility.binding_at(name, function.start_byte()).is_some() {
+                return None;
+            }
+            Some((owner.qualified_name.as_deref().unwrap_or(&owner.name), name))
+        })
+        .collect();
+    let member_families =
+        crate::semantics::MemberFamilies::new(&ctx.symbols, &relations, &requests);
+    let call_file_index = CallFileIndex::new(file_path, &ctx.symbols);
     for pending in pending_calls {
         let identity_relation_start = relations.len();
         let Some(from_fn) = ctx.symbols.get(pending.from_symbol_idx) else {
             continue;
         };
-        push_call_relation_from(
+        if pending.node.kind() == "cascade_call_expression" {
+            // The pinned grammar exposes a simple cascade method in property,
+            // with no ordinary function/receiver node. Keep its actual site.
+            if let Some(head) = pending
+                .node
+                .child_by_field_name("property")
+                .or_else(|| {
+                    pending
+                        .node
+                        .child_by_field_name("function")
+                        .and_then(|function| function.child_by_field_name("property"))
+                })
+                .or_else(|| pending.node.child_by_field_name("function"))
+            {
+                push_call_relation_from_indexed_head(
+                    pending.node,
+                    source,
+                    file_path,
+                    &ctx.symbols,
+                    &call_file_index,
+                    from_fn,
+                    "dart",
+                    (head, true),
+                    &mut relations,
+                );
+            }
+        } else {
+            push_call_relation_from_indexed(
+                pending.node,
+                source,
+                file_path,
+                &ctx.symbols,
+                &call_file_index,
+                from_fn,
+                "dart",
+                &mut relations,
+            );
+        }
+        imports.annotate(
             pending.node,
             source,
-            file_path,
-            &ctx.symbols,
-            from_fn,
-            "dart",
-            &mut relations,
+            &visibility,
+            &mut relations[identity_relation_start..],
         );
         rgctl_plugin_helpers::callable_identity::call(
             pending.node,
             source,
             rgctl_plugin_helpers::callable_identity::Policy::Dart,
             ctx.symbols.get(pending.from_symbol_idx),
+            &mut relations[identity_relation_start..],
+        );
+        cascade_types.annotate(
+            pending.node,
+            pending.cascade_receiver,
+            source,
+            &visibility,
+            &mut relations[identity_relation_start..],
+        );
+        crate::semantics::annotate_dispatch(
+            pending.node,
+            source,
+            pending
+                .receiver_symbol_idx
+                .and_then(|index| ctx.symbols.get(index)),
+            &visibility,
+            &member_families,
             &mut relations[identity_relation_start..],
         );
     }
@@ -825,7 +884,6 @@ pub fn extract_all_single_pass(
     lexical_targets.apply(file_path, &ctx.symbols, &mut relations);
     Ok(ExtractAllResult::from_parts(ctx.symbols, relations))
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

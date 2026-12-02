@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 #[cfg(test)]
 mod ast_coverage;
+mod execution;
 mod plugin;
 mod single_pass;
 pub use plugin::GroovyPlugin;
@@ -16,3 +17,5 @@ pub use plugin::GroovyPlugin;
 pub fn register(registry: &mut LanguageRegistry) {
     registry.register_language_plugin(Arc::new(GroovyPlugin::new().expect("init GroovyPlugin")));
 }
+
+mod semantics;

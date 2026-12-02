@@ -146,6 +146,14 @@ impl GoPlugin {
             source,
             rgctl_plugin_helpers::callable_identity::Policy::Go,
         );
+        symbol.callable_signature = Some(Box::new(crate::semantics::callable_signature(
+            node, source, &symbol,
+        )));
+        if let Some(receiver) = receiver_type.as_deref() {
+            symbol.dispatch_owner = Some(receiver.trim_start_matches('*').into());
+            symbol.override_identity = Some(crate::dispatch::contract(node, source).into());
+        }
+
         Ok(symbol)
     }
 
@@ -326,6 +334,18 @@ impl GoPlugin {
                             field_type = Some(t.utf8_text(source)?.to_string());
                         }
 
+                        // The Go grammar exposes '*' on an anonymous field as
+                        // a sibling token, outside its named type field.
+                        if names.is_empty()
+                            && field_child
+                                .children(&mut field_child.walk())
+                                .any(|part| part.kind() == "*")
+                            && let Some(ty) = field_type.as_mut()
+                            && !ty.starts_with('*')
+                        {
+                            ty.insert(0, '*');
+                        }
+
                         // Embedded field: no explicit name (LF-06).
                         if names.is_empty() {
                             if let Some(ty) = &field_type {
@@ -417,10 +437,9 @@ impl GoPlugin {
         iface_name: &str,
         source: &[u8],
         file_path: &str,
-        prior_symbols: &[Symbol],
+        _prior_symbols: &[Symbol],
     ) -> Result<Vec<Symbol>> {
         let mut methods = Vec::new();
-        let mut embedded: Vec<String> = Vec::new();
         let mut cursor = interface_type.walk();
         for child in interface_type.children(&mut cursor) {
             match child.kind() {
@@ -484,46 +503,18 @@ impl GoPlugin {
                         source,
                         rgctl_plugin_helpers::callable_identity::Policy::Go,
                     );
+                    symbol.callable_signature = Some(Box::new(
+                        crate::semantics::callable_signature(child, source, &symbol),
+                    ));
+                    symbol.override_identity =
+                        Some(crate::dispatch::contract(child, source).into());
+                    symbol.dispatch_owner = Some(iface_name.into());
                     methods.push(symbol);
-                }
-                "type_identifier" | "qualified_type" | "type_elem" => {
-                    // Embedded interface (e.g. RuntimeService embeds PodSandboxManager).
-                    if let Ok(t) = child.utf8_text(source) {
-                        let bare = t.trim().rsplit('.').next().unwrap_or(t).trim().to_string();
-                        if !bare.is_empty() && bare != iface_name {
-                            embedded.push(bare);
-                        }
-                    }
                 }
                 _ => {}
             }
         }
 
-        for embed in &embedded {
-            for s in prior_symbols {
-                if s.symbol_type != SymbolType::Function {
-                    continue;
-                }
-                let Some(qn) = s.qualified_name.as_deref() else {
-                    continue;
-                };
-                let prefix = format!("{embed}.");
-                if let Some(method_name) = qn.strip_prefix(&prefix) {
-                    if methods.iter().any(|m| m.name == method_name) {
-                        continue;
-                    }
-                    let mut promoted = s.clone();
-                    promoted.qualified_name = Some(format!("{iface_name}.{method_name}"));
-                    promoted.metadata = serde_json::json!({
-                        "language": "go",
-                        "interface_method": true,
-                        "receiver_type": iface_name,
-                        "promoted_from": embed,
-                    });
-                    methods.push(promoted);
-                }
-            }
-        }
         Ok(methods)
     }
 
@@ -716,6 +707,14 @@ impl GoPlugin {
                         name: name.clone(),
                         symbol_type: SymbolType::Import,
                         qualified_name: Some(path.clone()),
+                        import_binding: (!matches!(name.as_str(), "_" | ".")).then(|| {
+                            Box::new(ImportBinding {
+                                local: name.clone().into_boxed_str(),
+                                target: path.clone().into_boxed_str(),
+                                module: Some(path.clone().into_boxed_str()),
+                                ..Default::default()
+                            })
+                        }),
                         location: SourceLocation {
                             file: file_path.to_string(),
                             start_line: node.start_position().row + 1,
@@ -903,109 +902,6 @@ impl GoPlugin {
         Ok(out)
     }
 
-    /// Best-effort method-set satisfaction → `Implements`, and embed → `Extends`.
-    pub(crate) fn emit_implements_and_embeds(
-        &self,
-        symbols: &[Symbol],
-        file_path: &Path,
-        relations: &mut Vec<Relation>,
-    ) {
-        let file = file_path.to_string_lossy().to_string();
-        let loc = SourceLocation {
-            file: file.clone(),
-            start_line: 1,
-            end_line: 1,
-            start_column: 0,
-            end_column: 0,
-        };
-
-        let mut type_methods: std::collections::HashMap<String, std::collections::HashSet<String>> =
-            std::collections::HashMap::new();
-        for s in symbols {
-            if s.symbol_type != SymbolType::Function {
-                continue;
-            }
-            // Interface method stubs are not concrete implementors.
-            if s.metadata.get("interface_method").and_then(|v| v.as_bool()) == Some(true) {
-                continue;
-            }
-            if let Some(rt) = s.metadata.get("receiver_type").and_then(|v| v.as_str()) {
-                type_methods
-                    .entry(rt.to_string())
-                    .or_default()
-                    .insert(s.name.clone());
-            }
-        }
-
-        let mut iface_methods: std::collections::HashMap<
-            String,
-            std::collections::HashSet<String>,
-        > = std::collections::HashMap::new();
-        for s in symbols {
-            if s.symbol_type != SymbolType::Function {
-                continue;
-            }
-            if s.metadata.get("interface_method").and_then(|v| v.as_bool()) != Some(true) {
-                continue;
-            }
-            if let Some(rt) = s.metadata.get("receiver_type").and_then(|v| v.as_str()) {
-                iface_methods
-                    .entry(rt.to_string())
-                    .or_default()
-                    .insert(s.name.clone());
-            }
-        }
-
-        for (ty, methods) in &type_methods {
-            for (iface, required) in &iface_methods {
-                if required.is_empty() {
-                    continue;
-                }
-                if required.iter().all(|m| methods.contains(m)) {
-                    relations.push(Relation {
-                        from: ty.clone(),
-                        to: iface.clone(),
-                        relation_type: RelationType::Implements,
-                        location: loc.clone(),
-                        metadata: serde_json::json!({ "language": "go" }),
-                        to_qualified_hint: Some(iface.clone()),
-                        to_type_hint: None,
-                        ..Default::default()
-                    });
-                }
-            }
-        }
-
-        for s in symbols {
-            if s.symbol_type != SymbolType::Struct {
-                continue;
-            }
-            for f in &s.fields {
-                if f.visibility.as_deref() != Some("embedded") {
-                    continue;
-                }
-                let embed = f
-                    .field_type
-                    .as_deref()
-                    .unwrap_or(f.name.as_str())
-                    .trim_start_matches('*');
-                relations.push(Relation {
-                    from: s.name.clone(),
-                    to: embed.to_string(),
-                    relation_type: RelationType::Extends,
-                    location: loc.clone(),
-                    metadata: serde_json::json!({
-                        "language": "go",
-                        "embed": true,
-                    }),
-                    to_qualified_hint: Some(embed.to_string()),
-                    to_type_hint: None,
-                    ..Default::default()
-                });
-            }
-        }
-    }
-
     fn parse(&self, file_path: &Path, source: &[u8]) -> Result<tree_sitter::Tree> {
         parse_with_pool("go", tree_sitter_go::LANGUAGE.into(), source).map_err(|e| {
             Error::ParseError {
@@ -1034,27 +930,6 @@ impl GoPlugin {
             &literal_names,
         )?;
         Ok(symbols)
-    }
-
-    fn relations_from_tree(
-        &self,
-        root: Node,
-        source: &[u8],
-        file_path: &Path,
-        symbols: &[Symbol],
-    ) -> Result<Vec<Relation>> {
-        let mut relations = Vec::new();
-        walk_calls(
-            root,
-            source,
-            file_path,
-            symbols,
-            GO_CALL_KINDS,
-            "go",
-            &mut relations,
-        );
-        self.emit_implements_and_embeds(symbols, file_path, &mut relations);
-        Ok(relations)
     }
 }
 
@@ -1158,6 +1033,9 @@ impl Default for GoPlugin {
 }
 
 impl LanguagePlugin for GoPlugin {
+    fn semantics(&self) -> Option<&'static rgctl_plugin_api::LanguageSemantics> {
+        Some(&crate::semantics::SEMANTICS)
+    }
     fn language_id(&self) -> &str {
         "go"
     }
@@ -1188,6 +1066,7 @@ impl LanguagePlugin for GoPlugin {
             &mut symbols,
             &mut [],
         );
+        crate::dispatch::finalize_symbols(&mut symbols);
         Ok(symbols)
     }
 
@@ -1195,31 +1074,10 @@ impl LanguagePlugin for GoPlugin {
         &self,
         file_path: &Path,
         source: &[u8],
-        symbols: &[Symbol],
+        _symbols: &[Symbol],
     ) -> Result<Vec<Relation>> {
-        let tree = self.parse(file_path, source)?;
-        let root = tree.root_node();
-        let mut relations = self.relations_from_tree(root, source, file_path, symbols)?;
-        let mut sym_copy = symbols.to_vec();
-        rgctl_plugin_helpers::apply_framework_catalog(
-            "go",
-            source,
-            Some(root),
-            &mut sym_copy,
-            &mut relations,
-        );
-        rgctl_plugin_helpers::qualified_names::qualify_go_file(
-            file_path,
-            package_name(root, source),
-            &mut sym_copy,
-            &mut relations,
-        );
-        rgctl_plugin_helpers::callable_identity::finish(
-            rgctl_plugin_helpers::callable_identity::Policy::Go,
-            &mut sym_copy,
-            &mut relations,
-        );
-        Ok(relations)
+        // Both entrypoints preserve the same source binding before target rewriting.
+        extract_all_single_pass(self, file_path, source).map(|all| all.relations)
     }
 
     fn extract_all(&self, file_path: &Path, source: &[u8]) -> Result<ExtractAllResult> {
@@ -1292,7 +1150,6 @@ impl LanguagePlugin for GoPlugin {
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

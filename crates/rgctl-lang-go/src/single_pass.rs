@@ -294,7 +294,7 @@ pub fn extract_all_single_pass_in_repo(
                 }
 
                 // --- Calls (deferred) ---
-                if GO_CALL_KINDS.contains(&kind) {
+                if GO_CALL_KINDS.contains(&kind) || kind == "type_conversion_expression" {
                     if let Some(frame) = ctx.scopes.current_function() {
                         if let Some(idx) = frame.symbol_idx {
                             pending_calls.push(PendingCall {
@@ -375,6 +375,14 @@ pub fn extract_all_single_pass_in_repo(
         (Some(pkg), None) => Some(std::borrow::Cow::Borrowed(pkg)),
         (None, _) => None,
     };
+    let imports = crate::semantics::Imports::new(&ctx.symbols);
+    let calls = crate::semantics::Calls::new(&ctx.symbols, root);
+    let dispatch = crate::dispatch::Dispatch::new(
+        root,
+        source,
+        &ctx.symbols,
+        go_module.as_deref().unwrap_or(""),
+    );
     let call_file_index = CallFileIndex::new(file_path, &ctx.symbols)
         .with_go_package_name(go_module.as_deref())
         .with_go_bindings(call_bindings);
@@ -383,7 +391,12 @@ pub fn extract_all_single_pass_in_repo(
         let Some(from_fn) = ctx.symbols.get(pending.from_symbol_idx) else {
             continue;
         };
-        push_call_relation_from_indexed(
+        let Some((head, indirect, type_arguments)) =
+            calls.head(pending.node, source, &call_file_index)
+        else {
+            continue;
+        };
+        push_call_relation_from_indexed_head(
             pending.node,
             source,
             file_path,
@@ -391,7 +404,14 @@ pub fn extract_all_single_pass_in_repo(
             &call_file_index,
             from_fn,
             "go",
+            (head, indirect),
             &mut relations,
+        );
+        imports.annotate(
+            pending.node,
+            source,
+            &call_file_index,
+            &mut relations[identity_relation_start..],
         );
         rgctl_plugin_helpers::callable_identity::call(
             pending.node,
@@ -400,9 +420,37 @@ pub fn extract_all_single_pass_in_repo(
             ctx.symbols.get(pending.from_symbol_idx),
             &mut relations[identity_relation_start..],
         );
+        let mut signature = calls.signature(
+            pending.node,
+            source,
+            pending.from_symbol_idx,
+            from_fn,
+            (type_arguments, indirect),
+            &call_file_index,
+        );
+        for relation in &mut relations[identity_relation_start..] {
+            relation.explicit_generic_arity = signature
+                .type_arguments
+                .as_ref()
+                .and_then(|types| u8::try_from(types.len()).ok());
+            if !indirect && matches!(head.kind(), "identifier" | "type_identifier") {
+                if let (Some(package), Ok(name)) = (go_module.as_deref(), head.utf8_text(source)) {
+                    relation.to_qualified_hint = Some(format!("{package}.{name}"));
+                    relation.to_qualified_hint_origin = QualifiedNameOrigin::Package;
+                }
+            }
+            relation.call_signature = Some(Box::new(signature.clone()));
+        }
+        dispatch.annotate(
+            pending.node,
+            source,
+            &call_file_index,
+            &mut signature,
+            &mut relations[identity_relation_start..],
+        );
     }
 
-    plugin.emit_implements_and_embeds(&ctx.symbols, file_path, &mut relations);
+    dispatch.emit_hierarchy(file_path, &mut relations);
 
     rgctl_plugin_helpers::apply_framework_catalog(
         "go",
@@ -424,5 +472,6 @@ pub fn extract_all_single_pass_in_repo(
         &mut result.symbols,
         &mut result.relations,
     );
+    crate::dispatch::finalize_symbols(&mut result.symbols);
     Ok(result)
 }

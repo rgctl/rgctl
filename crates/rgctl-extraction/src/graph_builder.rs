@@ -19,6 +19,23 @@ use std::hash::{Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
 use uuid::Uuid;
 
+#[path = "graph_builder_imports.rs"]
+mod imports;
+use imports::RegisteredImport;
+#[path = "graph_builder_dispatch.rs"]
+mod dispatch;
+
+fn is_puppet_class_relation(relation: &Relation) -> bool {
+    matches!(
+        relation.relation_type,
+        RelationType::IncludesClass | RelationType::InheritsClass
+    ) && (relation.language_str() == Some("puppet")
+        || relation
+            .to_type_hint
+            .as_deref()
+            .is_some_and(|hint| hint.eq_ignore_ascii_case("puppetclass")))
+}
+
 trait SymbolIndexLookup {
     fn key_parts(&self) -> (u32, &str, NodeType);
 }
@@ -60,6 +77,45 @@ impl<'a> Borrow<dyn SymbolIndexLookup + 'a> for (u32, Box<str>, NodeType) {
     }
 }
 
+/// Borrowed canonical identity columns, also available without decoding worker spill bytes.
+#[derive(Clone, Copy)]
+struct SymbolNodeParts<'a> {
+    id: Uuid,
+    node_type: NodeType,
+    name: &'a str,
+    qualified_name: Option<&'a str>,
+    visibility: rgctl_plugin_api::SymbolVisibility,
+}
+
+impl<'a> SymbolNodeParts<'a> {
+    fn from_symbol(symbol: &'a Symbol, id: Uuid) -> Self {
+        Self {
+            id,
+            node_type: symbol_type_to_node_type(symbol.symbol_type),
+            name: canonical_symbol_name(symbol),
+            qualified_name: canonical_symbol_qualified_name(symbol, None),
+            visibility: derive_symbol_visibility(symbol),
+        }
+    }
+
+    fn from_node(node: &'a Node) -> Self {
+        Self {
+            id: node.id,
+            node_type: node.node_type,
+            name: &node.name,
+            qualified_name: node.qualified_name.as_deref(),
+            visibility: node.visibility,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SourceOwnerSpan {
+    file: u32,
+    start: (usize, usize),
+    end: (usize, usize),
+}
+
 #[derive(Debug, Clone, Copy)]
 struct LineSpan {
     start: usize,
@@ -98,6 +154,11 @@ pub(crate) struct Pass2WorkerScratch {
 /// Deterministic Pass-2 resolution plan computed read-only against `&GraphBuilder`.
 pub(crate) enum NonInheritancePlan {
     Skip,
+    Imported {
+        from_id: Option<Uuid>,
+        binding_id: Option<Uuid>,
+        to_id: Option<Uuid>,
+    },
     FastRejectPark {
         from_id: Option<Uuid>,
     },
@@ -180,24 +241,42 @@ pub struct GraphBuilder {
     /// Child type simple name → direct bases `(base_simple_name, is_interface)`.
     /// Populated from Extends / Implements / IncludesClass / InheritsClass in pass 2.
     inheritance_bases: HashMap<String, Vec<(String, bool)>>,
-    /// Owner simple name → `(method_simple_name, function_node_id)` declared on that type.
-    type_methods: FxHashMap<String, Vec<(String, Uuid)>>,
-    /// Cached MRO chains (simple type names, self first).
-    mro_cache: FxHashMap<String, Vec<String>>,
     /// Unresolved / external-stub relations parked for cross-repo merge.
     parked_relations: Vec<ParkedRelationRecord>,
     declaration_ids: FxHashSet<Uuid>,
     callable_parameters: FxHashMap<Uuid, String>,
+    override_resolver: rgctl_graph::override_resolution::OverrideResolver,
+    dispatch_policies: FxHashMap<String, rgctl_plugin_api::DispatchPolicy>,
+    dispatch_type_names: FxHashMap<Uuid, Box<str>>,
+    dispatch_type_kinds: FxHashMap<Uuid, rgctl_plugin_api::DispatchTypeKind>,
+    pending_override_methods: Vec<dispatch::PendingMethod>,
+    dispatch_ready: bool,
+    callable_signatures: FxHashMap<Uuid, Box<rgctl_plugin_api::CallableSignature>>,
+    signature_matchers: FxHashMap<String, rgctl_plugin_api::SignatureMatcher>,
     /// Shared dispatch contracts, available even when graph nodes spill to disk.
     method_identities: FxHashMap<Uuid, String>,
     /// Type members cannot be selected as free functions by lexical fallback.
     member_method_ids: FxHashSet<Uuid>,
-    method_override_owners: FxHashMap<Uuid, String>,
-    signature_families: FxHashSet<Uuid>,
     unresolved_calls: usize,
     callable_resolution_samples: Vec<Relation>,
     /// `file_path → (imported_symbol_or_alias → module_source_path)` from Import symbols.
     file_imports_index: FxHashMap<String, FxHashMap<String, String>>,
+    source_imports: FxHashMap<u32, FxHashMap<u32, RegisteredImport>>,
+    rust_modules: imports::RustModuleIndex,
+    export_imports: FxHashMap<u32, FxHashMap<Box<str>, Vec<u32>>>,
+    import_paths: FxHashMap<String, SmallVec<[u32; 1]>>,
+    import_callable_names: FxHashMap<u32, FxHashMap<String, Vec<Uuid>>>,
+    import_file_languages: FxHashMap<u32, Box<str>>,
+    import_file_modules: FxHashMap<u32, Box<str>>,
+    import_binding_nodes: FxHashSet<Uuid>,
+    import_lexical_ids: FxHashSet<Uuid>,
+    import_superseded_ids: FxHashSet<Uuid>,
+    import_callable_arities: FxHashMap<Uuid, (u16, u16)>,
+    import_private_cpp_ids: FxHashSet<Uuid>,
+    cpp_include_paths: FxHashMap<u32, FxHashSet<String>>,
+    cpp_visible_headers: FxHashMap<u32, FxHashSet<u32>>,
+    puppet_class_spans: FxHashMap<Uuid, SourceOwnerSpan>,
+    import_declaration_links: FxHashSet<(Uuid, Uuid)>,
     /// External stub node UUIDs (`O(1)` membership test in `park_relation_if_needed`).
     external_stub_ids: FxHashSet<Uuid>,
 }
@@ -627,6 +706,7 @@ impl GraphBuilder {
         }
         let id = node.id;
         let norm = normalize_file_key(&file_path);
+        self.index_import_file(&file_path);
         self.file_nodes.insert(file_path, id);
         register_file_lookup_keys(&mut self.file_path_lookup, &norm, id);
         self.commit_node(node);
@@ -721,6 +801,24 @@ impl GraphBuilder {
             .qualified_name
             .as_deref()
             .unwrap_or(symbol.name.as_str());
+        let binding_key = symbol.import_binding.as_ref().map(|binding| {
+            format!(
+                "{base_name}\u{1e}{}\u{1e}{}",
+                binding.local,
+                binding.scope_owner.as_deref().unwrap_or("")
+            )
+        });
+        let binding_key = binding_key.map(|key| {
+            match symbol
+                .import_binding
+                .as_ref()
+                .and_then(|binding| binding.arity)
+            {
+                Some(arity) => format!("{key}\u{1e}arity:{arity}"),
+                None => key,
+            }
+        });
+        let base_name = binding_key.as_deref().unwrap_or(base_name);
         let mut key_name: Cow<'_, str> = if let Some(discriminator) = discriminator_opt {
             Cow::Owned(format!("{base_name}\u{1f}{discriminator}"))
         } else {
@@ -737,6 +835,7 @@ impl GraphBuilder {
             key_name = Cow::Borrowed(symbol.name.as_str());
             if let Some(id) = self.get_symbol_id(key_file_intern, &key_name, node_type) {
                 self.add_edge(file_id, id, EdgeType::Uses);
+                self.index_source_import_binding(symbol, id);
                 return id;
             }
         }
@@ -745,6 +844,7 @@ impl GraphBuilder {
         let precomputed_disc = prep.and_then(|p| p.overload_disc);
         if has_identity_discriminator {
             if let Some(id) = self.get_symbol_id(key_file_intern, &key_name, node_type) {
+                self.index_source_import_binding(symbol, id);
                 return id;
             }
         } else if let Some(id) = self.resolve_overload_collision(
@@ -756,6 +856,7 @@ impl GraphBuilder {
             &mut qn_override,
             &mut overloaded_base_qn,
         ) {
+            self.index_source_import_binding(symbol, id);
             return id;
         }
 
@@ -780,6 +881,8 @@ impl GraphBuilder {
             let start = off as usize;
             let end = start + len as usize;
             if let Some(encoded_bytes) = arena.get(start..end) {
+                let parts = SymbolNodeParts::from_symbol(symbol, id);
+                self.index_symbol_source_facts(symbol, id, node_type, file_intern);
                 if node_type == NodeType::Function && !self.node_types.contains_key(&id) {
                     let (cyclomatic, cognitive, loc) = p.hot_metrics.unwrap_or((1, 1, 0));
                     self.hot_functions.push(HotFunctionSummary {
@@ -829,11 +932,14 @@ impl GraphBuilder {
                 self.symbol_files.insert(id, file_intern);
                 self.index_symbol_resolution_parts(
                     &key_name,
-                    &symbol.name,
-                    symbol.qualified_name.as_deref(),
+                    parts.name,
+                    parts.qualified_name,
                     id,
                     p.is_field_label,
-                    has_identity_discriminator,
+                    has_identity_discriminator
+                        || symbol.import_binding.as_ref().is_some_and(|binding| {
+                            binding.scope_owner.is_some() || binding.arity.is_some()
+                        }),
                     generated_qualified,
                 );
                 self.symbol_index.insert(
@@ -844,7 +950,9 @@ impl GraphBuilder {
                     ),
                     id,
                 );
+                self.index_native_import_facts(symbol, parts);
                 self.index_type_method(symbol, id);
+                self.index_dispatch_symbol(symbol, parts, file_intern);
                 self.index_import_binding(symbol);
                 self.commit_preencoded_node(
                     id,
@@ -873,7 +981,7 @@ impl GraphBuilder {
             })
         });
         let metrics = rgctl_plugin_api::complexity_from_metadata(symbol);
-        let node = build_node_from_symbol(
+        let mut node = build_node_from_symbol(
             symbol,
             qn_override.as_deref(),
             body,
@@ -881,7 +989,40 @@ impl GraphBuilder {
             prep,
             metrics.as_ref(),
         );
+        if self.spill.is_none() {
+            let capability = dispatch::capability(symbol);
+            if capability != rgctl_plugin_api::OverrideCapability::ALL {
+                node.properties
+                    .insert("override_capability".into(), capability.bits().to_string());
+            }
+            if let Some(owner) = &symbol.dispatch_owner {
+                node.properties
+                    .insert("dispatch_owner".into(), owner.to_string());
+            }
+            if let Some(kind) = symbol.dispatch_kind {
+                let kind = match kind {
+                    rgctl_plugin_api::DispatchTypeKind::Class => "class",
+                    rgctl_plugin_api::DispatchTypeKind::Interface => "interface",
+                    rgctl_plugin_api::DispatchTypeKind::Mixin => "mixin",
+                };
+                node.properties.insert("dispatch_kind".into(), kind.into());
+            }
+            if matches!(
+                node_type,
+                NodeType::Class
+                    | NodeType::Struct
+                    | NodeType::Interface
+                    | NodeType::Enum
+                    | NodeType::Module
+                    | NodeType::Annotation
+            ) && let Some(policy) = self.dispatch_policies.get(&symbol.location.file)
+            {
+                node.properties
+                    .insert("dispatch_policy".into(), policy.as_str().into());
+            }
+        }
         let id = node.id;
+        self.index_symbol_source_facts(symbol, id, node_type, file_intern);
         if node_type == NodeType::Function && !self.node_types.contains_key(&id) {
             let cyclomatic = metrics.as_ref().map_or(1, |m| m.cyclomatic) as u32;
             let cognitive = metrics
@@ -942,7 +1083,9 @@ impl GraphBuilder {
             ),
             id,
         );
+        self.index_native_import_facts(symbol, SymbolNodeParts::from_node(&node));
         self.index_type_method(symbol, id);
+        self.index_dispatch_symbol(symbol, SymbolNodeParts::from_node(&node), file_intern);
         self.index_import_binding(symbol);
         self.commit_node(node);
         self.add_edge(id, file_id, EdgeType::DefinedIn);
@@ -951,6 +1094,38 @@ impl GraphBuilder {
             self.add_field_members(id, symbol, file_id);
         }
         id
+    }
+
+    fn index_symbol_source_facts(
+        &mut self,
+        symbol: &Symbol,
+        id: Uuid,
+        node_type: NodeType,
+        file_intern: u32,
+    ) {
+        if node_type == NodeType::Function
+            && symbol.language_str() == Some("elixir")
+            && let Some(arity) = symbol
+                .override_identity_str()
+                .and_then(|identity| identity.strip_prefix("arity:"))
+                .and_then(|arity| arity.split(':').next())
+                .and_then(|arity| arity.parse::<u16>().ok())
+        {
+            self.import_callable_arities.insert(id, (arity, arity));
+        }
+        if node_type == NodeType::PuppetClass {
+            self.puppet_class_spans.insert(
+                id,
+                SourceOwnerSpan {
+                    file: file_intern,
+                    start: (symbol.location.start_line, symbol.location.start_column),
+                    end: (symbol.location.end_line, symbol.location.end_column),
+                },
+            );
+        }
+        if let Some(signature) = &symbol.callable_signature {
+            self.callable_signatures.insert(id, signature.clone());
+        }
     }
 
     /// Record Import symbol bindings for parked-relation module hints.
@@ -1033,33 +1208,6 @@ impl GraphBuilder {
             .filter(|s| !s.is_empty())
         {
             self.method_identities.insert(id, identity.to_owned());
-        }
-        if let Some(owner) = symbol.override_owner_str() {
-            self.method_override_owners.insert(id, owner.to_owned());
-        }
-        if symbol.language_str() == Some("typescript") {
-            self.signature_families.insert(id);
-        }
-        // A logical module or lexical function prefix is not a receiver type.
-        if symbol.qualified_name_origin != rgctl_plugin_api::QualifiedNameOrigin::Native {
-            return;
-        }
-        let Some(qn) = symbol.qualified_name.as_deref() else {
-            return;
-        };
-        let Some((owner, method)) = split_owner_method(qn) else {
-            return;
-        };
-        let method = method.to_string();
-        let owners = [owner, type_simple_name(owner)];
-        for o in owners {
-            if o.is_empty() {
-                continue;
-            }
-            let entry = self.type_methods.entry(o.to_string()).or_default();
-            if !entry.iter().any(|(m, uid)| m == &method && *uid == id) {
-                entry.push((method.clone(), id));
-            }
         }
     }
 
@@ -1281,33 +1429,9 @@ impl GraphBuilder {
             }
         }
 
-        self.member_method_ids.clear();
-        for (owner, methods) in &self.type_methods {
-            if self
-                .symbols_by_qualified
-                .get(owner)
-                .map(SmallVec::as_slice)
-                .or_else(|| self.symbols_by_suffix.get(owner).map(SmallVec::as_slice))
-                .is_some_and(|ids| {
-                    ids.iter().any(|id| {
-                        matches!(
-                            self.node_types.get(id),
-                            Some(
-                                NodeType::Class
-                                    | NodeType::Struct
-                                    | NodeType::Interface
-                                    | NodeType::Enum
-                                    | NodeType::Annotation
-                            )
-                        )
-                    })
-                })
-            {
-                self.member_method_ids
-                    .extend(methods.iter().map(|(_, id)| *id));
-            }
-        }
+        self.index_dispatch_members();
         self.build_c_preferred_impl();
+        self.link_import_declarations();
 
         self.indexes_built = true;
 
@@ -1363,6 +1487,75 @@ impl GraphBuilder {
         self.add_edge(id, file_id, EdgeType::DefinedIn);
         self.add_edge(file_id, id, EdgeType::Contains);
         id
+    }
+
+    pub(crate) fn register_signature_matcher(
+        &mut self,
+        file: &str,
+        matcher: rgctl_plugin_api::SignatureMatcher,
+    ) {
+        self.signature_matchers.insert(file.to_owned(), matcher);
+    }
+
+    /// Select only among an established source family, never discover a receiver.
+    fn select_signature_candidate(
+        &self,
+        candidates: &[Uuid],
+        relation: &Relation,
+        eligible: impl Fn(&Uuid) -> bool,
+    ) -> Option<Option<Uuid>> {
+        use rgctl_plugin_api::SignatureMatch;
+        let call = relation.call_signature.as_deref()?;
+        let matcher = self.signature_matchers.get(&relation.location.file)?;
+        let eligible = |id: &Uuid| {
+            eligible(id)
+                && (!relation.lexical_callable_target
+                    || (self
+                        .symbol_files
+                        .get(id)
+                        .and_then(|file| self.file_str(*file))
+                        == Some(relation.location.file.as_str())
+                        && self
+                            .method_identities
+                            .get(id)
+                            .map(String::as_str)
+                            .unwrap_or("")
+                            == relation.to_identity_discriminator_str().unwrap_or("")))
+        };
+        let mut ranked = Vec::new();
+        let mut missing = false;
+        let mut known = false;
+        for id in candidates.iter().filter(|id| eligible(id)) {
+            let Some(declaration) = self.callable_signatures.get(id) else {
+                missing = true;
+                continue;
+            };
+            known = true;
+            match matcher(declaration, call) {
+                SignatureMatch::Inapplicable => {}
+                SignatureMatch::Applicable(rank) => ranked.push((*id, rank, false)),
+                SignatureMatch::Possible(rank) => ranked.push((*id, rank, true)),
+            }
+        }
+        if !known {
+            return None;
+        }
+        if missing {
+            return Some(None);
+        }
+        let Some(best) = ranked.iter().map(|(_, rank, _)| *rank).min() else {
+            return Some(None);
+        };
+        let mut winners = ranked.iter().filter(|(_, rank, _)| *rank == best);
+        let winner = winners.next();
+        if winners.next().is_some()
+            || winner.is_some_and(|(_, _, possible)| *possible && ranked.len() > 1)
+        {
+            return Some(None);
+        }
+        // A less certain candidate can still win if it is the only applicable
+        // member of the proven family; no type-dependent tie is guessed.
+        Some(winner.map(|(id, _, _)| *id))
     }
 
     /// Resolve only the supplied canonical identity. Do not fall back to a
@@ -1458,11 +1651,15 @@ impl GraphBuilder {
         &self,
         name: &str,
         file: &str,
-        identity: Option<&str>,
-        arguments: Option<&str>,
+        evidence: (Option<&str>, Option<&str>),
         inherited_overloads: bool,
         free_only: bool,
+        proof: Option<&Relation>,
     ) -> Option<Option<Uuid>> {
+        let (identity, arguments) = evidence;
+        let typed_arguments = proof.is_some_and(|proof| proof.call_signature.is_some())
+            && self.signature_matchers.contains_key(file);
+        let search_arguments = typed_arguments || (arguments.is_some() && identity.is_none());
         let direct = |name: &str| {
             let candidates = self
                 .symbols_by_qualified
@@ -1481,6 +1678,11 @@ impl GraphBuilder {
             };
             if !candidates.iter().any(eligible) {
                 return None;
+            }
+            if let Some(proof) = proof
+                && let Some(selected) = self.select_signature_candidate(candidates, proof, eligible)
+            {
+                return Some(selected);
             }
             if let Some(identity) = identity {
                 return Some(
@@ -1520,40 +1722,60 @@ impl GraphBuilder {
             });
             Some(chosen)
         };
+        if inherited_overloads
+            && typed_arguments
+            && let Some(proof) = proof
+            && let Some((owner, method)) = split_owner_method(name)
+            && let Some(owner) = self.resolve_dispatch_type(owner, Some(file))
+        {
+            let mut candidates = Vec::new();
+            let mut hidden = FxHashSet::default();
+            for ancestor in self.override_resolver.chain(owner) {
+                let mut layer = FxHashSet::default();
+                for id in self.override_resolver.direct_methods(*ancestor, method) {
+                    let identity = self.method_identities.get(id);
+                    if identity.is_some_and(|identity| hidden.contains(identity)) {
+                        continue;
+                    }
+                    candidates.push(*id);
+                    if let Some(identity) = identity {
+                        layer.insert(identity.clone());
+                    }
+                }
+                hidden.extend(layer);
+            }
+            if !candidates.is_empty()
+                && let Some(selected) = self.select_signature_candidate(&candidates, proof, |id| {
+                    !free_only || !self.member_method_ids.contains(id)
+                })
+            {
+                return Some(selected);
+            }
+        }
         let local = direct(name);
         if local.is_some_and(|found| found.is_some())
-            || local.is_some()
-                && !(inherited_overloads && arguments.is_some() && identity.is_none())
+            || local.is_some() && !(inherited_overloads && search_arguments)
         {
             return local;
         }
         let Some((owner, method)) = split_owner_method(name) else {
             return local;
         };
-        let owner_simple = type_simple_name(owner);
-        if !self.inheritance_bases.contains_key(owner_simple) {
+        let Some(owner_id) = self.resolve_dispatch_type(owner, Some(file)) else {
             return local;
-        }
-        let cached_chain;
-        let chain: &[String] = if let Some(cached) = self.mro_cache.get(owner_simple) {
-            cached.as_slice()
-        } else {
-            cached_chain = compute_mro_chain(owner, &self.inheritance_bases);
-            cached_chain.as_slice()
         };
         let mut key = String::with_capacity(name.len());
-        for ancestor in chain.iter().skip(1) {
+        for ancestor in self.override_resolver.chain(owner_id).iter().skip(1) {
+            let Some(ancestor) = self.dispatch_type_names.get(ancestor) else {
+                continue;
+            };
             for separator in [".", "::", "#"] {
                 key.clear();
                 key.push_str(ancestor);
                 key.push_str(separator);
                 key.push_str(method);
                 if let Some(found) = direct(&key) {
-                    if found.is_some()
-                        || !inherited_overloads
-                        || arguments.is_none()
-                        || identity.is_some()
-                    {
+                    if found.is_some() || !inherited_overloads || !search_arguments {
                         return Some(found);
                     }
                 }
@@ -1564,19 +1786,24 @@ impl GraphBuilder {
 
     /// Pre-warm MRO chains after inheritance relations finish so parallel Pass-2 reads `&self` lock-free.
     pub(crate) fn warm_mro_cache(&mut self) {
-        if self.inheritance_bases.is_empty() {
-            return;
-        }
-        let keys: Vec<String> = self.inheritance_bases.keys().cloned().collect();
-        for key in keys {
-            if !self.mro_cache.contains_key(key.as_str()) {
-                let chain = compute_mro_chain(&key, &self.inheritance_bases);
-                self.mro_cache.insert(key, chain);
-            }
-        }
+        self.prepare_dispatch();
     }
 
     fn resolve_from_endpoint_readonly(&self, relation: &Relation, is_calls: bool) -> Option<Uuid> {
+        if is_puppet_class_relation(relation)
+            && let Some(class) = self
+                .resolve_symbol_readonly_typed(
+                    &relation.from,
+                    &relation.location.file,
+                    None,
+                    None,
+                    Some(NodeType::PuppetClass),
+                    None,
+                )
+                .filter(|id| self.puppet_class_owns(*id, relation))
+        {
+            return Some(class);
+        }
         let expected_callable = is_calls.then_some(NodeType::Function);
         let exact_from = relation.from_identity_discriminator_str();
         let mut from_id = if let Some(identity) = exact_from {
@@ -1620,9 +1847,18 @@ impl GraphBuilder {
         relation: &Relation,
         scratch: &mut Pass2WorkerScratch,
     ) -> NonInheritancePlan {
+        if relation.import_call.is_some() && !relation.indirect_call {
+            return self.resolve_import_plan(relation);
+        }
         let is_calls = relation.relation_type == RelationType::Calls;
         let lang = relation.language_str();
-        if is_calls && lang == Some("c") && !self.c_preferred_impl.contains_key(&relation.to) {
+        if is_calls
+            && lang == Some("c")
+            && !self.c_preferred_impl.contains_key(&relation.to)
+            && self
+                .unique_same_file_symbol(&relation.to, &relation.location.file, true)
+                .is_none()
+        {
             let can_resolve = if let Some(&cached) = scratch.bare_fn_cache.get(relation.to.as_str())
             {
                 cached.is_some()
@@ -1664,7 +1900,11 @@ impl GraphBuilder {
             }
         }
 
-        let expected_callable = is_calls.then_some(NodeType::Function);
+        let expected_callable = if is_puppet_class_relation(relation) {
+            Some(NodeType::PuppetClass)
+        } else {
+            is_calls.then_some(NodeType::Function)
+        };
         let from_id = self.resolve_from_endpoint_readonly(relation, is_calls);
         let (to_type_hint, to_qualified_hint) = self.enrich_go_type_hints(relation);
 
@@ -1675,21 +1915,28 @@ impl GraphBuilder {
             .unwrap_or(&relation.to);
         let explicit_to = relation.to_identity_discriminator_str();
         let argument_to = relation.argument_identity_discriminator_str();
-        let unresolved_generic =
-            relation.explicit_generic_arity_val().is_some() && explicit_to.is_none();
+        let unresolved_generic = relation.explicit_generic_arity_val().is_some()
+            && explicit_to.is_none()
+            && relation.call_signature.is_none();
 
-        let mut scoped = if is_calls && !relation.indirect_call {
-            if explicit_to.is_none() && argument_to.is_none() {
+        let mut scoped = if is_calls && !relation.indirect_call && relation.dispatch.is_some() {
+            self.resolve_dispatch_call(relation)
+        } else if let Some(identity) =
+            explicit_to.filter(|_| !is_calls && relation.relation_type == RelationType::Defines)
+        {
+            Some(self.resolve_callable_identity(target, &relation.location.file, identity))
+        } else if is_calls && !relation.indirect_call {
+            if explicit_to.is_none() && argument_to.is_none() && relation.call_signature.is_none() {
                 if let Some(&cached) = scratch.scoped_none_cache.get(target) {
                     cached
                 } else {
                     let res = self.resolve_scoped_callable(
                         target,
                         &relation.location.file,
-                        None,
-                        None,
+                        (None, None),
                         java_call,
                         false,
+                        Some(relation),
                     );
                     scratch.scoped_none_cache.insert(target.to_owned(), res);
                     res
@@ -1698,10 +1945,10 @@ impl GraphBuilder {
                 self.resolve_scoped_callable(
                     target,
                     &relation.location.file,
-                    explicit_to,
-                    argument_to,
+                    (explicit_to, argument_to),
                     java_call,
                     false,
+                    Some(relation),
                 )
             }
         } else {
@@ -1713,18 +1960,40 @@ impl GraphBuilder {
             scoped = self.resolve_scoped_callable(
                 &relation.to,
                 &relation.location.file,
-                None,
-                argument_to,
+                (None, argument_to),
                 java_call,
                 true,
+                Some(relation),
             );
         }
         let exact_id = if unresolved_generic {
             None
+        } else if !is_calls
+            && relation.to_qualified_hint_origin == rgctl_plugin_api::QualifiedNameOrigin::Package
+        {
+            self.symbols_by_qualified
+                .get(target)
+                .and_then(|ids| self.unique_typed(ids, expected_callable))
         } else {
             scoped.flatten()
         };
-        let signature_call = java_call || (is_calls && relation.is_exact_callable_resolution());
+        let exact_id = exact_id.or_else(|| {
+            if !is_calls
+                || self
+                    .symbols_by_qualified
+                    .get(target)
+                    .is_some_and(|ids| ids.iter().any(|id| self.is_callable_id(*id)))
+            {
+                return None;
+            }
+            let fallback = relation.fallback_qualified_hint.as_deref()?;
+            self.resolve_exact_fallback(fallback, relation)
+        });
+        let signature_call = java_call
+            || (is_calls
+                && (relation.is_exact_callable_resolution()
+                    || relation.call_signature.is_some()
+                    || relation.dispatch.is_some()));
         let ambiguous_java = signature_call
             && exact_id.is_none()
             && self
@@ -1737,11 +2006,12 @@ impl GraphBuilder {
             exact_id
         } else if relation.indirect_call
             || explicit_to.is_some()
-            || (is_calls
-                && relation.to_qualified_hint_origin
-                    == rgctl_plugin_api::QualifiedNameOrigin::Package)
+            || relation.to_qualified_hint_origin == rgctl_plugin_api::QualifiedNameOrigin::Package
             || ambiguous_java
-            || signature_call && (argument_to.is_some() || scoped == Some(None))
+            || signature_call
+                && (argument_to.is_some()
+                    || relation.call_signature.is_some()
+                    || scoped == Some(None))
         {
             None
         } else {
@@ -1760,7 +2030,9 @@ impl GraphBuilder {
         if to_id.is_none() && is_mainframe_relation(relation) {
             to_id = self.unique_same_file_symbol(&relation.to, &relation.location.file, is_calls);
         }
-        if to_id.is_none() {
+        if to_id.is_none()
+            && relation.to_qualified_hint_origin != rgctl_plugin_api::QualifiedNameOrigin::Package
+        {
             if let Some(id) = self.lookup_file_node(&relation.to, &relation.location.file) {
                 to_id = Some(id);
             } else if relation
@@ -1790,6 +2062,14 @@ impl GraphBuilder {
     ) -> Result<()> {
         match plan {
             NonInheritancePlan::Skip => Ok(()),
+            NonInheritancePlan::Imported {
+                from_id,
+                binding_id,
+                to_id,
+            } => {
+                self.apply_import_plan(relation, from_id, binding_id, to_id);
+                Ok(())
+            }
             NonInheritancePlan::FastRejectPark { from_id } => {
                 if let Some(from) = from_id {
                     self.park_relation_if_needed(
@@ -1863,11 +2143,28 @@ impl GraphBuilder {
         relation: &Relation,
         runtime_stub_qns: Option<&mut FxHashSet<String>>,
     ) -> Result<()> {
+        if relation.relation_type == RelationType::Calls {
+            self.prepare_dispatch();
+        }
+        if relation.import_call.is_some() && !relation.indirect_call {
+            if let NonInheritancePlan::Imported {
+                from_id,
+                binding_id,
+                to_id,
+            } = self.resolve_import_plan(relation)
+            {
+                self.apply_import_plan(relation, from_id, binding_id, to_id);
+            }
+            return Ok(());
+        }
         let is_calls = relation.relation_type == RelationType::Calls;
         let lang = relation.language_str();
         if is_calls
             && lang == Some("c")
             && !self.c_preferred_impl.contains_key(&relation.to)
+            && self
+                .unique_same_file_symbol(&relation.to, &relation.location.file, true)
+                .is_none()
             && !self.suffix_resolve_cache.contains_key(&relation.to)
         {
             let can_resolve = self.symbols_by_suffix.get(&relation.to).is_some_and(|ids| {
@@ -1911,7 +2208,12 @@ impl GraphBuilder {
             }
         }
 
-        let expected_callable = is_calls.then_some(NodeType::Function);
+        let expected_callable = if is_puppet_class_relation(relation) {
+            Some(NodeType::PuppetClass)
+        } else {
+            is_calls.then_some(NodeType::Function)
+        };
+        let from_expected_callable = is_calls.then_some(NodeType::Function);
         let exact_from = relation.from_identity_discriminator_str();
         let mut from_id = if let Some(identity) = exact_from {
             self.resolve_callable_identity(&relation.from, &relation.location.file, identity)
@@ -1927,7 +2229,7 @@ impl GraphBuilder {
                     &relation.location.file,
                     None,
                     None,
-                    expected_callable,
+                    from_expected_callable,
                 )
             })
         };
@@ -1939,10 +2241,25 @@ impl GraphBuilder {
             from_id = self
                 .symbols_by_qualified
                 .get(&relation.from)
-                .and_then(|ids| self.unique_typed(ids, expected_callable));
+                .and_then(|ids| self.unique_typed(ids, from_expected_callable));
         }
         if from_id.is_none() && exact_from.is_none() && !is_calls {
             from_id = self.lookup_file_node(&relation.from, &relation.location.file);
+        }
+
+        if is_puppet_class_relation(relation)
+            && let Some(class) = self
+                .resolve_symbol_readonly_typed(
+                    &relation.from,
+                    &relation.location.file,
+                    None,
+                    None,
+                    Some(NodeType::PuppetClass),
+                    None,
+                )
+                .filter(|id| self.puppet_class_owns(*id, relation))
+        {
+            from_id = Some(class);
         }
 
         let (to_type_hint, to_qualified_hint) = self.enrich_go_type_hints(relation);
@@ -1954,16 +2271,23 @@ impl GraphBuilder {
             .unwrap_or(&relation.to);
         let explicit_to = relation.to_identity_discriminator_str();
         let argument_to = relation.argument_identity_discriminator_str();
-        let unresolved_generic =
-            relation.explicit_generic_arity_val().is_some() && explicit_to.is_none();
-        let mut scoped = if is_calls && !relation.indirect_call {
+        let unresolved_generic = relation.explicit_generic_arity_val().is_some()
+            && explicit_to.is_none()
+            && relation.call_signature.is_none();
+        let mut scoped = if is_calls && !relation.indirect_call && relation.dispatch.is_some() {
+            self.resolve_dispatch_call(relation)
+        } else if let Some(identity) =
+            explicit_to.filter(|_| !is_calls && relation.relation_type == RelationType::Defines)
+        {
+            Some(self.resolve_callable_identity(target, &relation.location.file, identity))
+        } else if is_calls && !relation.indirect_call {
             self.resolve_scoped_callable(
                 target,
                 &relation.location.file,
-                explicit_to,
-                argument_to,
+                (explicit_to, argument_to),
                 java_call,
                 false,
+                Some(relation),
             )
         } else {
             None
@@ -1973,18 +2297,40 @@ impl GraphBuilder {
             scoped = self.resolve_scoped_callable(
                 &relation.to,
                 &relation.location.file,
-                None,
-                argument_to,
+                (None, argument_to),
                 java_call,
                 true,
+                Some(relation),
             );
         }
         let exact_id = if unresolved_generic {
             None
+        } else if !is_calls
+            && relation.to_qualified_hint_origin == rgctl_plugin_api::QualifiedNameOrigin::Package
+        {
+            self.symbols_by_qualified
+                .get(target)
+                .and_then(|ids| self.unique_typed(ids, expected_callable))
         } else {
             scoped.flatten()
         };
-        let signature_call = java_call || (is_calls && relation.is_exact_callable_resolution());
+        let exact_id = exact_id.or_else(|| {
+            if !is_calls
+                || self
+                    .symbols_by_qualified
+                    .get(target)
+                    .is_some_and(|ids| ids.iter().any(|id| self.is_callable_id(*id)))
+            {
+                return None;
+            }
+            let fallback = relation.fallback_qualified_hint.as_deref()?;
+            self.resolve_exact_fallback(fallback, relation)
+        });
+        let signature_call = java_call
+            || (is_calls
+                && (relation.is_exact_callable_resolution()
+                    || relation.call_signature.is_some()
+                    || relation.dispatch.is_some()));
         let ambiguous_java = signature_call
             && exact_id.is_none()
             && self
@@ -1997,11 +2343,12 @@ impl GraphBuilder {
             exact_id
         } else if relation.indirect_call
             || explicit_to.is_some()
-            || (is_calls
-                && relation.to_qualified_hint_origin
-                    == rgctl_plugin_api::QualifiedNameOrigin::Package)
+            || relation.to_qualified_hint_origin == rgctl_plugin_api::QualifiedNameOrigin::Package
             || ambiguous_java
-            || signature_call && (argument_to.is_some() || scoped == Some(None))
+            || signature_call
+                && (argument_to.is_some()
+                    || relation.call_signature.is_some()
+                    || scoped == Some(None))
         {
             None
         } else {
@@ -2018,7 +2365,9 @@ impl GraphBuilder {
         if to_id.is_none() && is_mainframe_relation(relation) {
             to_id = self.unique_same_file_symbol(&relation.to, &relation.location.file, is_calls);
         }
-        if to_id.is_none() {
+        if to_id.is_none()
+            && relation.to_qualified_hint_origin != rgctl_plugin_api::QualifiedNameOrigin::Package
+        {
             if let Some(id) = self.lookup_file_node(&relation.to, &relation.location.file) {
                 to_id = Some(id);
             } else if relation
@@ -2032,6 +2381,8 @@ impl GraphBuilder {
 
         if is_inheritance_relation(relation.relation_type)
             && let Some(to) = to_id
+            && !(is_puppet_class_relation(relation)
+                && self.node_types.get(&to) == Some(&NodeType::PuppetClass))
             && !matches!(
                 self.node_types.get(&to),
                 Some(
@@ -2238,6 +2589,7 @@ impl GraphBuilder {
                         .and_then(|v| v.as_str())
                         .is_some_and(|m| matches!(m, "include" | "prepend"));
                 self.record_inheritance(child, parent, is_iface, prepend_front);
+                self.record_dispatch_base(from, to, relation);
             }
             if relation.relation_type == RelationType::AnnotatedWith
                 && !relation.metadata.is_null()
@@ -2367,172 +2719,29 @@ impl GraphBuilder {
             } else {
                 entry.push((parent.to_string(), is_interface));
             }
-            self.mro_cache.clear();
         }
     }
 
-    /// Class-over-interface MRO: `self` → non-interface bases (DFS) → interfaces.
-    /// Good default for Java/TS/Kotlin/PHP and a sound ancestor walk for call resolve.
-    fn mro_chain_cached(&mut self, type_name: &str) -> Vec<String> {
-        let key = type_simple_name(type_name).to_string();
-        if let Some(cached) = self.mro_cache.get(key.as_str()) {
-            return cached.clone();
-        }
-        let out = compute_mro_chain(type_name, &self.inheritance_bases);
-        self.mro_cache.insert(key, out.clone());
-        out
-    }
-
-    /// Resolve `method` on `type_name` by walking the MRO (`sep` ∈ `.` / `::` / `#`).
+    /// Compatibility lookup over the same prepared declaration-identity index.
     fn resolve_via_mro(&mut self, type_name: &str, method: &str, skip_self: bool) -> Option<Uuid> {
-        if method.is_empty() || type_name.is_empty() {
-            return None;
-        }
-        // C / non-OOP corpora: skip String + Vec allocs when no inheritance graph.
-        if self.inheritance_bases.is_empty()
-            || !self
-                .inheritance_bases
-                .contains_key(type_simple_name(type_name))
-        {
-            return None;
-        }
-        let chain = self.mro_chain_cached(type_name);
-        self.lookup_method_on_chain(&chain, method, skip_self)
+        self.prepare_dispatch();
+        self.resolve_via_mro_ref(type_name, method, skip_self)
     }
 
-    fn resolve_via_mro_ref(&self, type_name: &str, method: &str, skip_self: bool) -> Option<Uuid> {
-        if method.is_empty() || type_name.is_empty() {
-            return None;
-        }
-        if self.inheritance_bases.is_empty()
-            || !self
-                .inheritance_bases
-                .contains_key(type_simple_name(type_name))
-        {
-            return None;
-        }
-        let chain = self
-            .mro_cache
-            .get(type_simple_name(type_name))
-            .cloned()
-            .unwrap_or_else(|| compute_mro_chain(type_name, &self.inheritance_bases));
-        self.lookup_method_on_chain(&chain, method, skip_self)
-    }
-
-    fn lookup_method_on_chain(
-        &self,
-        chain: &[String],
-        method: &str,
-        skip_self: bool,
-    ) -> Option<Uuid> {
-        // Always skip chain[0] (self): Step 2/3 already probed the receiver type
-        // via qualified/suffix indexes. Re-walking self through `type_methods`
-        // would collapse ambiguous FQNs (QE duplicate-qualified-name invariant).
-        // `skip_self` is retained for API clarity (super.* callers pass true).
-        let _ = skip_self;
-        // Reuse one buffer across separator probes — avoid `format!` per hop on
-        // the sequential merge / relation-resolution thread (AGENTS.md hot path).
-        let mut key = String::with_capacity(64);
-        for ancestor in chain.iter().skip(1) {
-            for sep in [".", "::", "#"] {
-                key.clear();
-                key.push_str(ancestor);
-                key.push_str(sep);
-                key.push_str(method);
-                if let Some(id) = self
-                    .symbols_by_qualified
-                    .get(&key)
-                    .and_then(|ids| self.unique_resolved_for(ids, true))
-                {
-                    return Some(id);
-                }
-                if let Some(id) = self
-                    .symbols_by_suffix
-                    .get(&key)
-                    .and_then(|ids| self.unique_resolved_for(ids, true))
-                {
-                    return Some(id);
-                }
-            }
-            if let Some(id) = self
-                .type_methods
-                .get(ancestor)
-                .and_then(|ms| unique_method_id(ms, method))
-            {
-                return Some(id);
-            }
-        }
-        None
+    fn resolve_via_mro_ref(&self, type_name: &str, method: &str, _skip_self: bool) -> Option<Uuid> {
+        let owner = self.resolve_dispatch_type(type_name, None)?;
+        // Own members were already checked with exact overload evidence. Never
+        // collapse an ambiguous direct family through the compatibility path.
+        self.override_resolver.resolve_method(owner, method, true)
     }
 
     /// Emit `EdgeType::Overrides` for every subtype method that shadows an ancestor.
     ///
     /// Call after inheritance relations are committed (end of pass 2).
     pub fn emit_mro_overrides(&mut self) {
-        if self.inheritance_bases.is_empty() || self.type_methods.is_empty() {
-            return;
-        }
-        let mut owners: Vec<String> = self.type_methods.keys().cloned().collect();
-        owners.sort_unstable();
-        let mut edges = Vec::new();
-        for owner in owners {
-            let methods = match self.type_methods.get(&owner) {
-                Some(m) => m.clone(),
-                None => continue,
-            };
-            let chain = self.mro_chain_cached(&owner);
-            if chain.len() < 2 {
-                continue;
-            }
-            for (method, child_id) in methods {
-                for ancestor in chain.iter().skip(1) {
-                    if self
-                        .method_override_owners
-                        .get(&child_id)
-                        .is_some_and(|owner| {
-                            owner != ancestor && type_simple_name(owner) != ancestor
-                        })
-                    {
-                        continue;
-                    }
-                    let Some(methods) = self.type_methods.get(ancestor) else {
-                        continue;
-                    };
-                    let identity = self.method_identities.get(&child_id);
-                    let mut candidates: Vec<_> = methods
-                        .iter()
-                        .filter(|(name, id)| {
-                            name == &method && self.method_identities.get(id) == identity
-                        })
-                        .map(|(_, id)| *id)
-                        .collect();
-                    // A paired declaration must not hide its runtime body.
-                    if candidates
-                        .iter()
-                        .any(|id| !self.declaration_ids.contains(id))
-                    {
-                        candidates.retain(|id| !self.declaration_ids.contains(id));
-                    }
-                    if candidates.len() != 1
-                        && !(self.signature_families.contains(&child_id)
-                            && !candidates.is_empty()
-                            && candidates
-                                .iter()
-                                .all(|id| self.signature_families.contains(id)))
-                    {
-                        continue;
-                    }
-                    for ancestor_id in candidates {
-                        if ancestor_id != child_id {
-                            edges.push(Edge::new(child_id, ancestor_id, EdgeType::Overrides));
-                        }
-                    }
-                    break; // nearest ancestor with a matching dispatch contract
-                }
-            }
-        }
-        for edge in edges {
-            self.commit_edge(edge);
+        self.prepare_dispatch();
+        for (child, parent) in self.override_resolver.override_pairs() {
+            self.commit_edge(Edge::new(child, parent, EdgeType::Overrides));
         }
     }
 
@@ -3030,10 +3239,6 @@ impl GraphBuilder {
             Some(NodeType::Function) => self.is_callable_id(*id),
             Some(kind) => self.node_types.get(id) == Some(&kind),
         }
-    }
-
-    fn unique_resolved_for(&self, ids: &[Uuid], calls_only: bool) -> Option<Uuid> {
-        self.unique_typed(ids, calls_only.then_some(NodeType::Function))
     }
 
     fn unique_same_file_symbol(&self, name: &str, file: &str, calls_only: bool) -> Option<Uuid> {
@@ -3565,6 +3770,25 @@ pub(crate) fn overload_disc_for_symbol(symbol: &Symbol) -> u64 {
     overload_disc(symbol)
 }
 
+fn canonical_symbol_name(symbol: &Symbol) -> &str {
+    symbol
+        .import_binding
+        .as_ref()
+        .map_or(symbol.name.as_str(), |binding| binding.local.as_ref())
+}
+
+fn canonical_symbol_qualified_name<'a>(
+    symbol: &'a Symbol,
+    qn_override: Option<&'a str>,
+) -> Option<&'a str> {
+    symbol
+        .import_binding
+        .as_ref()
+        .map(|binding| binding.target.as_ref())
+        .or(qn_override)
+        .or(symbol.qualified_name.as_deref())
+}
+
 /// Construct the canonical [`Node`] for `symbol` (shared between parallel extract workers and
 /// the merge-thread fallback so pre-encoded bytes match bit-for-bit).
 pub(crate) fn build_node_from_symbol(
@@ -3592,7 +3816,7 @@ pub(crate) fn build_node_from_symbol(
         .and_then(|p| p.name_span_overflow)
         .or(symbol.name_span_overflow);
 
-    let mut node = Node::new(node_type, symbol.name.clone())
+    let mut node = Node::new(node_type, canonical_symbol_name(symbol))
         .with_file_path(symbol.location.file.clone())
         .with_location(symbol.location.start_line, symbol.location.end_line)
         .with_byte_spans(
@@ -3604,7 +3828,7 @@ pub(crate) fn build_node_from_symbol(
         );
     node.visibility = derive_symbol_visibility(symbol);
 
-    if let Some(qn) = qn_override.or(symbol.qualified_name.as_deref()) {
+    if let Some(qn) = canonical_symbol_qualified_name(symbol, qn_override) {
         node = node.with_qualified_name(qn);
     }
     if let Some(sig) = &symbol.signature {
@@ -3652,6 +3876,8 @@ pub(crate) fn build_node_from_symbol(
 
     let lang_str = symbol.language_str();
     let role_str = symbol.callable_role_str();
+    let persist_role = role_str == Some("declaration")
+        || (lang_str == Some("typescript") && role_str == Some("implementation"));
     let superseded = symbol.is_superseded_definition();
     let override_id = symbol.override_identity_str();
     let override_owner = symbol.override_owner_str();
@@ -3662,7 +3888,7 @@ pub(crate) fn build_node_from_symbol(
         + usize::from(symbol.documentation.is_some())
         + if metrics.is_some() { 5 } else { 0 }
         + usize::from(lang_str.is_some())
-        + usize::from(role_str == Some("declaration"))
+        + usize::from(persist_role)
         + usize::from(superseded)
         + usize::from(override_id.is_some())
         + usize::from(override_owner.is_some())
@@ -3695,9 +3921,9 @@ pub(crate) fn build_node_from_symbol(
         node.properties
             .insert("returns".to_string(), m.returns.to_string());
     }
-    if role_str == Some("declaration") {
+    if persist_role && let Some(role) = role_str {
         node.properties
-            .insert("callable_role".to_string(), "declaration".to_string());
+            .insert("callable_role".to_string(), role.to_string());
     }
     if superseded {
         node.properties
@@ -3757,6 +3983,19 @@ pub(crate) fn build_node_from_symbol(
 
     if let Some(discriminator) = discriminator_opt {
         node = node.with_identity_discriminator(discriminator);
+    }
+    if let Some(binding) = &symbol.import_binding
+        && let Some(owner) = &binding.scope_owner
+    {
+        node = node.with_identity_discriminator(format!("import-owner:{owner}"));
+    }
+    if let Some(binding) = &symbol.import_binding
+        && let Some(arity) = binding.arity
+    {
+        node = node.with_identity_discriminator(format!(
+            "import-owner:{}:arity:{arity}",
+            binding.scope_owner.as_deref().unwrap_or("")
+        ));
     }
     node
 }
@@ -3852,22 +4091,6 @@ fn unique_resolved(ids: &[Uuid]) -> Option<Uuid> {
 }
 
 /// Return the sole method UUID for `method` on an owner, or `None` if ambiguous.
-fn unique_method_id(ms: &[(String, Uuid)], method: &str) -> Option<Uuid> {
-    let mut found: Option<Uuid> = None;
-    for (m, id) in ms {
-        if m != method {
-            continue;
-        }
-        match found {
-            None => found = Some(*id),
-            Some(prev) if prev == *id => {}
-            Some(_) => return None,
-        }
-    }
-    found
-}
-
-/// When a C symbol appears in both `.h` and `.c`, prefer the sole `.c` definition.
 fn single_c_preferred_impl(
     ids: &[Uuid],
     symbol_files: &FxHashMap<Uuid, u32>,
@@ -4332,106 +4555,6 @@ pub(crate) fn is_inheritance_relation(rt: RelationType) -> bool {
     )
 }
 
-fn compute_mro_chain(type_name: &str, bases: &HashMap<String, Vec<(String, bool)>>) -> Vec<String> {
-    let key = type_simple_name(type_name);
-    let mut visiting = std::collections::HashSet::new();
-    let mut memo: HashMap<String, Vec<String>> = HashMap::new();
-    if let Some(c3) = compute_c3_mro(key, bases, &mut visiting, &mut memo) {
-        return c3;
-    }
-
-    let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    fn walk(
-        name: &str,
-        bases: &HashMap<String, Vec<(String, bool)>>,
-        out: &mut Vec<String>,
-        seen: &mut std::collections::HashSet<String>,
-    ) {
-        if !seen.insert(name.to_string()) {
-            return;
-        }
-        out.push(name.to_string());
-        let Some(direct) = bases.get(name) else {
-            return;
-        };
-        let (classes, ifaces): (Vec<_>, Vec<_>) =
-            direct.iter().cloned().partition(|(_, iface)| !*iface);
-        for (base, _) in classes.into_iter().chain(ifaces) {
-            walk(&base, bases, out, seen);
-        }
-    }
-    walk(key, bases, &mut out, &mut seen);
-    out
-}
-
-fn compute_c3_mro(
-    name: &str,
-    bases: &HashMap<String, Vec<(String, bool)>>,
-    visiting: &mut std::collections::HashSet<String>,
-    memo: &mut HashMap<String, Vec<String>>,
-) -> Option<Vec<String>> {
-    if let Some(cached) = memo.get(name) {
-        return Some(cached.clone());
-    }
-    if !visiting.insert(name.to_string()) {
-        return None;
-    }
-    let Some(direct) = bases.get(name) else {
-        visiting.remove(name);
-        let single = vec![name.to_string()];
-        memo.insert(name.to_string(), single.clone());
-        return Some(single);
-    };
-    let (classes, ifaces): (Vec<_>, Vec<_>) =
-        direct.iter().cloned().partition(|(_, iface)| !*iface);
-    let ordered_parents: Vec<String> = classes.into_iter().chain(ifaces).map(|(p, _)| p).collect();
-    if ordered_parents.is_empty() {
-        visiting.remove(name);
-        let single = vec![name.to_string()];
-        memo.insert(name.to_string(), single.clone());
-        return Some(single);
-    }
-
-    let mut sequences: Vec<std::collections::VecDeque<String>> =
-        Vec::with_capacity(ordered_parents.len() + 1);
-    for parent in &ordered_parents {
-        let parent_mro = compute_c3_mro(parent, bases, visiting, memo)?;
-        sequences.push(parent_mro.into_iter().collect());
-    }
-    sequences.push(ordered_parents.into_iter().collect());
-
-    let mut result = vec![name.to_string()];
-    loop {
-        sequences.retain(|seq| !seq.is_empty());
-        if sequences.is_empty() {
-            break;
-        }
-        let mut chosen: Option<String> = None;
-        for seq in &sequences {
-            let candidate = &seq[0];
-            let in_any_tail = sequences
-                .iter()
-                .any(|other| other.iter().skip(1).any(|item| item == candidate));
-            if !in_any_tail {
-                chosen = Some(candidate.clone());
-                break;
-            }
-        }
-        let head = chosen?;
-        result.push(head.clone());
-        for seq in &mut sequences {
-            if seq.front() == Some(&head) {
-                seq.pop_front();
-            }
-        }
-    }
-
-    visiting.remove(name);
-    memo.insert(name.to_string(), result.clone());
-    Some(result)
-}
-
 /// Strip known source/header file extensions from import paths (e.g. `package:foo/client.dart` →
 /// `package:foo/client`, `openssl/ssl.h` → `openssl/ssl`) before extracting the trailing binding stem.
 fn strip_import_extension(module: &str) -> &str {
@@ -4506,7 +4629,6 @@ fn is_super_call(name: &str, qualified_hint: Option<&str>, type_name: &str) -> b
         || probe.starts_with("super#")
         || name == "super"
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

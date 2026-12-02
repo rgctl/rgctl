@@ -224,7 +224,8 @@ pub fn extract_all_single_pass_in_repo(
     let dispatch = ts_dispatch();
 
     let mut ctx = SinglePassCtx::new(dispatch);
-    let mut lexical_targets = rgctl_plugin_api::LexicalCallTargets::new("typescript");
+    let mut lexical_targets =
+        rgctl_plugin_api::LexicalCallTargets::with_semantics(&crate::semantics::SEMANTICS);
     let mut relations = Vec::new();
     let mut pending_calls: Vec<PendingCall<'_>> = Vec::new();
 
@@ -414,6 +415,14 @@ pub fn extract_all_single_pass_in_repo(
                         ));
                     }
                     "export_statement" => {
+                        ctx.symbols.extend(
+                            rgctl_plugin_helpers::ecmascript::extract_reexport_symbols(
+                                node,
+                                source,
+                                &file_path_str,
+                                "typescript",
+                            ),
+                        );
                         if let Some(sym) =
                             plugin.extract_export_type_symbol(node, source, &file_path_str)
                         {
@@ -554,6 +563,7 @@ pub fn extract_all_single_pass_in_repo(
         .collect();
 
     let call_file_index = CallFileIndex::new(file_path, &ctx.symbols);
+    let mut import_call_sites = Vec::with_capacity(pending_calls.len());
     for pending in pending_calls {
         let identity_relation_start = relations.len();
         let Some(from_fn) = ctx.symbols.get(pending.from_symbol_idx) else {
@@ -588,6 +598,7 @@ pub fn extract_all_single_pass_in_repo(
             ctx.symbols.get(pending.from_symbol_idx),
             &mut relations[identity_relation_start..],
         );
+        import_call_sites.push((pending.node, identity_relation_start..relations.len()));
     }
 
     rgctl_plugin_helpers::apply_framework_catalog(
@@ -610,6 +621,29 @@ pub fn extract_all_single_pass_in_repo(
         &mut result.symbols,
         &mut result.relations,
     );
+    crate::member_contracts::stamp_owners(&mut result.symbols);
+    crate::member_contracts::qualify_heritage(&result.symbols, &mut result.relations);
+    let contracts = crate::member_contracts::CallContracts::new(&result.symbols);
+    let values = lexical_targets.value_visibility();
     lexical_targets.apply(file_path, &result.symbols, &mut result.relations);
+    let import_index = rgctl_plugin_api::ImportCallIndex::new(&result.symbols);
+    let namespace_calls = crate::semantics::NamespaceCalls::new(&result.symbols);
+    for (node, range) in import_call_sites {
+        namespace_calls.annotate(node, source, &values, &mut result.relations[range.clone()]);
+        crate::semantics::annotate_import_call(
+            node,
+            source,
+            &import_index,
+            &values,
+            &mut result.relations[range.clone()],
+        );
+        contracts.annotate(
+            node,
+            source,
+            &result.symbols,
+            &values,
+            &mut result.relations[range],
+        );
+    }
     Ok(result)
 }

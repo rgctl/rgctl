@@ -6,6 +6,7 @@ use crate::plugin::{
     source_location, template_enclosed_type, type_definition_typedef_name, type_name,
     type_name_from_type_node, using_import_names,
 };
+use crate::semantics::ExecutionContext;
 use rgctl_plugin_api::*;
 use rgctl_plugin_api::{Error, Result};
 use rgctl_plugin_helpers::record_symbol_spans;
@@ -145,7 +146,7 @@ struct PendingCall<'a> {
 }
 
 enum Visit<'a> {
-    Pre(Node<'a>, usize, Option<String>),
+    Pre(Node<'a>, usize, Option<String>, ExecutionContext),
     LeaveScope,
     LeaveGuard,
 }
@@ -166,12 +167,14 @@ pub fn extract_all_single_pass(
     let dispatch = cpp_dispatch();
 
     let mut ctx = SinglePassCtx::new(dispatch);
-    let mut lexical_targets = rgctl_plugin_api::LexicalCallTargets::new("cpp");
+    let mut lexical_targets =
+        rgctl_plugin_api::LexicalCallTargets::with_semantics(&crate::semantics::SEMANTICS);
     let mut relations = Vec::new();
     let mut pending_calls: Vec<PendingCall<'_>> = Vec::new();
+    let mut lambda_identities = crate::semantics::LambdaIdentities::default();
     let mut depth_warned = false;
 
-    let mut stack = vec![Visit::Pre(root, 0, None)];
+    let mut stack = vec![Visit::Pre(root, 0, None, ExecutionContext::ROOT)];
 
     while let Some(visit) = stack.pop() {
         match visit {
@@ -184,7 +187,7 @@ pub fn extract_all_single_pass(
                 ctx.scopes.leave_branch();
                 let _ = ctx.leave_scope();
             }
-            Visit::Pre(node, depth, scope) => {
+            Visit::Pre(node, depth, scope, execution) => {
                 if depth > AST_MAX_DEPTH {
                     if !depth_warned {
                         tracing::warn!(
@@ -197,12 +200,14 @@ pub fn extract_all_single_pass(
                     continue;
                 }
 
+                // Passive type-token nodes also establish unevaluated operands.
+                let execution = execution.at_node(node, source);
                 lexical_targets.observe(node, source);
                 let mask = rgctl_plugin_api::dispatch_lookup_tracked(dispatch, node.kind_id());
                 if mask.is_passive() {
                     for i in (0..node.child_count()).rev() {
                         if let Some(child) = node.child(i) {
-                            stack.push(Visit::Pre(child, depth + 1, scope.clone()));
+                            stack.push(Visit::Pre(child, depth + 1, scope.clone(), execution));
                         }
                     }
                     continue;
@@ -508,6 +513,13 @@ pub fn extract_all_single_pass(
                         let mut symbol = Symbol {
                             name: text,
                             symbol_type: SymbolType::Import,
+                            import_binding: crate::semantics::import_binding(node, source).map(
+                                |mut binding| {
+                                    binding.scope_owner =
+                                        crate::semantics::import_scope_owner(&ctx);
+                                    binding
+                                },
+                            ),
                             qualified_name: None,
                             location: source_location(node, &file_path_str),
                             signature: None,
@@ -527,6 +539,13 @@ pub fn extract_all_single_pass(
                         let mut symbol = Symbol {
                             name: name.clone(),
                             symbol_type: SymbolType::Import,
+                            import_binding: crate::semantics::import_binding(node, source).map(
+                                |mut binding| {
+                                    binding.scope_owner =
+                                        crate::semantics::import_scope_owner(&ctx);
+                                    binding
+                                },
+                            ),
                             qualified_name: qualified,
                             location: source_location(node, &file_path_str),
                             signature: Some(node.utf8_text(source)?.trim().to_string()),
@@ -546,9 +565,9 @@ pub fn extract_all_single_pass(
                             relations.push(rel);
                         }
                     }
-                    "new_expression" => {
+                    "new_expression" if execution.evaluated => {
                         if let Some(from_fn) =
-                            containing_function_from_scope(&ctx.scopes, &ctx.symbols)
+                            execution.owner.and_then(|index| ctx.symbols.get(index))
                         {
                             let from = from_fn
                                 .qualified_name
@@ -575,12 +594,11 @@ pub fn extract_all_single_pass(
                         }
                     }
                     "lambda_expression" => {
-                        if let Some(mut sym) = depth::extract_lambda_expression(
-                            node,
-                            source,
-                            &file_path_str,
-                            &ctx.scopes,
-                        ) {
+                        let identity =
+                            lambda_identities.next(execution.owner, &ctx.symbols, &ctx.scopes);
+                        if let Some(mut sym) =
+                            depth::extract_lambda_expression(node, source, &file_path_str, identity)
+                        {
                             let params = 0u32;
                             let loc = ((node.end_position().row - node.start_position().row) + 1)
                                 .max(1) as u32;
@@ -605,12 +623,15 @@ pub fn extract_all_single_pass(
                         }
                     }
                     "namespace_alias_definition" => {
-                        if let Some(sym) = depth::extract_namespace_alias(
+                        if let Some(mut sym) = depth::extract_namespace_alias(
                             node,
                             source,
                             &file_path_str,
                             &ctx.scopes,
                         ) {
+                            if let Some(binding) = sym.import_binding.as_mut() {
+                                binding.scope_owner = crate::semantics::import_scope_owner(&ctx);
+                            }
                             ctx.symbols.push(sym);
                         }
                     }
@@ -621,8 +642,10 @@ pub fn extract_all_single_pass(
                             relations.push(rel);
                         }
                     }
-                    "delete_expression" => {
-                        let from = containing_function_from_scope(&ctx.scopes, &ctx.symbols)
+                    "delete_expression" if execution.evaluated => {
+                        let from = execution
+                            .owner
+                            .and_then(|index| ctx.symbols.get(index))
                             .map(|f| f.qualified_name.clone().unwrap_or_else(|| f.name.clone()))
                             .unwrap_or_else(|| file_path_str.to_string());
                         if let Some(rel) =
@@ -652,19 +675,17 @@ pub fn extract_all_single_pass(
                     _ => {}
                 }
 
-                if CPP_CALL_KINDS.contains(&kind) {
-                    if let Some(frame) = ctx.scopes.current_function() {
-                        if let Some(idx) = frame.symbol_idx {
-                            pending_calls.push(PendingCall {
-                                node,
-                                from_symbol_idx: idx,
-                                scope: child_scope.clone(),
-                            });
-                        }
+                if execution.evaluated && CPP_CALL_KINDS.contains(&kind) {
+                    if let Some(index) = execution.owner {
+                        pending_calls.push(PendingCall {
+                            node,
+                            from_symbol_idx: index,
+                            scope: child_scope.clone(),
+                        });
                     }
                 }
 
-                if ctx.scopes.current_function().is_some() {
+                if execution.evaluated && ctx.scopes.current_function().is_some() {
                     match kind {
                         "if_statement"
                         | "switch_statement"
@@ -711,6 +732,18 @@ pub fn extract_all_single_pass(
                     stack.push(Visit::LeaveScope);
                 }
 
+                let callable_owner = if pushed_scope
+                    && matches!(
+                        kind,
+                        "function_definition" | "template_declaration" | "lambda_expression"
+                    ) {
+                    ctx.scopes
+                        .current_function()
+                        .and_then(|frame| frame.symbol_idx)
+                } else {
+                    None
+                };
+
                 // `#if 0` / `#if false`: skip the dead arm but still walk `#else` / `#elif`.
                 let dead_preproc = matches!(kind, "preproc_if" | "preproc_ifdef")
                     && is_dead_preproc_condition(node, source);
@@ -721,13 +754,21 @@ pub fn extract_all_single_pass(
                     if dead_preproc && !matches!(child.kind(), "preproc_else" | "preproc_elif") {
                         continue;
                     }
-                    stack.push(Visit::Pre(child, depth + 1, child_scope.clone()));
+                    stack.push(Visit::Pre(
+                        child,
+                        depth + 1,
+                        child_scope.clone(),
+                        execution.for_child(node, child, callable_owner),
+                    ));
                 }
             }
         }
     }
 
     let call_file_index = CallFileIndex::new(file_path, &ctx.symbols);
+    let import_index = rgctl_plugin_api::ImportCallIndex::new(&ctx.symbols);
+    let import_visibility = lexical_targets.value_visibility();
+    let mut import_calls = Vec::new();
     for pending in pending_calls {
         let identity_relation_start = relations.len();
         let Some(from_fn) = ctx.symbols.get(pending.from_symbol_idx) else {
@@ -770,6 +811,15 @@ pub fn extract_all_single_pass(
             ctx.symbols.get(pending.from_symbol_idx),
             &mut relations[identity_relation_start..],
         );
+        if let Some(import_call) =
+            crate::semantics::import_call(&import_index, &import_visibility, pending.node, source)
+        {
+            for (offset, relation) in relations[identity_relation_start..].iter().enumerate() {
+                if relation.relation_type == RelationType::Calls {
+                    import_calls.push((identity_relation_start + offset, import_call.clone()));
+                }
+            }
+        }
     }
 
     rgctl_plugin_helpers::callable_identity::finish(
@@ -779,6 +829,14 @@ pub fn extract_all_single_pass(
     );
 
     lexical_targets.apply(file_path, &ctx.symbols, &mut relations);
+    for (index, import_call) in import_calls {
+        if let Some(relation) = relations.get_mut(index) {
+            if !relation.indirect_call {
+                relation.import_call = Some(Box::new(import_call));
+            }
+        }
+    }
+
     Ok(ExtractAllResult::from_parts(ctx.symbols, relations))
 }
 

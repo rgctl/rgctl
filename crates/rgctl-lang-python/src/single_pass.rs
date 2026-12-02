@@ -212,7 +212,8 @@ pub fn extract_all_single_pass_in_repo(
     let dispatch = python_dispatch();
 
     let mut ctx = SinglePassCtx::new(dispatch);
-    let mut lexical_targets = rgctl_plugin_api::LexicalCallTargets::new("python");
+    let mut lexical_targets =
+        rgctl_plugin_api::LexicalCallTargets::with_semantics(&crate::semantics::SEMANTICS);
     let mut relations = Vec::new();
     let mut pending_calls: Vec<PendingCall<'_>> = Vec::new();
     let mut pending_subscripts: Vec<PendingSubscript<'_>> = Vec::new();
@@ -468,6 +469,7 @@ pub fn extract_all_single_pass_in_repo(
         .collect();
 
     let call_file_index = CallFileIndex::new(file_path, &ctx.symbols);
+    let mut import_call_sites = Vec::with_capacity(pending_calls.len());
     for pending in pending_calls {
         let identity_relation_start = relations.len();
         let Some(from_fn) = ctx.symbols.get(pending.from_symbol_idx) else {
@@ -506,6 +508,11 @@ pub fn extract_all_single_pass_in_repo(
             ctx.symbols.get(pending.from_symbol_idx),
             &mut relations[identity_relation_start..],
         );
+        import_call_sites.push((
+            pending.node,
+            pending.from_symbol_idx,
+            identity_relation_start..relations.len(),
+        ));
     }
 
     for pending in pending_subscripts {
@@ -560,6 +567,18 @@ pub fn extract_all_single_pass_in_repo(
         &mut result.symbols,
         &mut result.relations,
     );
+    let values = lexical_targets.value_visibility();
     lexical_targets.apply(file_path, &result.symbols, &mut result.relations);
+    let import_index = rgctl_plugin_api::ImportCallIndex::new(&result.symbols);
+    for (node, owner, range) in import_call_sites {
+        crate::semantics::annotate_import_call(
+            node,
+            source,
+            &import_index,
+            &values,
+            &result.symbols[owner],
+            &mut result.relations[range],
+        );
+    }
     Ok(result)
 }

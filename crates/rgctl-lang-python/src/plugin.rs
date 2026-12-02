@@ -813,8 +813,10 @@ impl PythonPlugin {
             })
             .collect();
         let call_file_index = CallFileIndex::new(file_path, symbols);
-        let mut lexical_targets = rgctl_plugin_api::LexicalCallTargets::new("python");
+        let mut lexical_targets =
+            rgctl_plugin_api::LexicalCallTargets::with_semantics(&crate::semantics::SEMANTICS);
         let mut stack = vec![(root, 0usize)];
+        let mut import_call_sites = Vec::new();
 
         while let Some((node, depth)) = stack.pop() {
             lexical_targets.observe(node, source);
@@ -843,6 +845,7 @@ impl PythonPlugin {
                     Some(from_fn),
                     &mut relations[identity_start..],
                 );
+                import_call_sites.push((node, from_fn, identity_start..relations.len()));
             }
 
             for i in (0..node.child_count()).rev() {
@@ -851,7 +854,19 @@ impl PythonPlugin {
                 }
             }
         }
+        let values = lexical_targets.value_visibility();
         lexical_targets.apply(file_path, symbols, relations);
+        let import_index = rgctl_plugin_api::ImportCallIndex::new(symbols);
+        for (node, caller, range) in import_call_sites {
+            crate::semantics::annotate_import_call(
+                node,
+                source,
+                &import_index,
+                &values,
+                caller,
+                &mut relations[range],
+            );
+        }
     }
 }
 
@@ -901,6 +916,9 @@ impl Default for PythonPlugin {
 }
 
 impl LanguagePlugin for PythonPlugin {
+    fn semantics(&self) -> Option<&'static rgctl_plugin_api::LanguageSemantics> {
+        Some(&crate::semantics::SEMANTICS)
+    }
     fn language_id(&self) -> &str {
         "python"
     }

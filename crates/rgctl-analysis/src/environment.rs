@@ -137,6 +137,9 @@ impl Default for EnvironmentLimits {
 struct Declaration {
     name: String,
     scope: OperandSpan,
+    /// Native binding visibility can begin after its enclosing lexical scope.
+    visibility: Option<OperandSpan>,
+    function_declaration: bool,
     owner: Uuid,
     at: OperandSpan,
     field: bool,
@@ -190,6 +193,8 @@ fn environment_children(node: Node<'_>) -> impl Iterator<Item = Node<'_>> {
 #[path = "environment_scopes.rs"]
 mod scopes;
 use scopes::EnvironmentScopes;
+#[path = "environment_bindings.rs"]
+mod native_bindings;
 fn is_class(kind: &str) -> bool {
     matches!(
         kind,
@@ -248,29 +253,46 @@ fn environment_name<'a>(mut node: Node<'_>, source: &'a [u8], language: &str) ->
     }
     None
 }
+struct DeclarationLookup<'declarations, 'native, 'source> {
+    declarations: &'declarations [Declaration],
+    by_name: &'declarations HashMap<String, Vec<usize>>,
+    native: Option<&'native native_bindings::NativeBindings<'native, 'source>>,
+}
+
 fn resolve<'a>(
     name: &str,
     at: OperandSpan,
     language: &str,
-    decls: &'a [Declaration],
-    by_name: &HashMap<String, Vec<usize>>,
+    lookup: &DeclarationLookup<'a, '_, '_>,
     checks: &mut usize,
     limit: usize,
 ) -> Option<&'a Declaration> {
     let mut best: Option<&Declaration> = None;
-    for &i in by_name.get(name).into_iter().flatten() {
+    let native = lookup.native.and_then(|native| native.winning(name, at));
+    for &i in lookup.by_name.get(name).into_iter().flatten() {
         if *checks >= limit {
             return None;
         }
         *checks += 1;
-        let d = &decls[i];
+        let d = &lookup.declarations[i];
+        if native.is_some_and(|native| {
+            d.at != native.at
+                && !(d.owner == native.owner
+                    && d.scope == native.scope
+                    && d.visibility == Some(native.visibility))
+        }) {
+            continue;
+        }
         if d.field && language != "java" {
             continue;
         }
+        let visibility = d.visibility.unwrap_or(d.scope);
         if contains(d.scope, at)
+            && contains(visibility, at)
             && best.is_none_or(|old| {
-                (d.scope.end - d.scope.start, d.at.start)
-                    < (old.scope.end - old.scope.start, old.at.start)
+                let old_visibility = old.visibility.unwrap_or(old.scope);
+                (visibility.end - visibility.start, d.at.start)
+                    < (old_visibility.end - old_visibility.start, old.at.start)
             })
         {
             best = Some(d)
@@ -298,7 +320,9 @@ impl ParsedSourceFile {
             .filter_map(|p| p.operands.span.map(|s| (s, p.id)))
             .collect();
         let mut output = EnvironmentFacts::default();
-        let scopes = EnvironmentScopes::build(root, source, language, &ids, module, limits)?;
+        let semantics = self.semantics().filter(|rules| rules.id == language);
+        let scopes =
+            EnvironmentScopes::build(root, source, language, &ids, module, limits, semantics)?;
         if scopes.limited {
             output.diagnostics.push(EnvironmentDiagnostic::LimitReached);
             return Ok(output);
@@ -438,6 +462,8 @@ impl ParsedSourceFile {
                 decls.push(Declaration {
                     name: name.into(),
                     scope,
+                    visibility: None,
+                    function_declaration: false,
                     owner: p.id,
                     at,
                     field: false,
@@ -482,6 +508,8 @@ impl ParsedSourceFile {
                 decls.push(Declaration {
                     name: text.clone(),
                     scope,
+                    visibility: None,
+                    function_declaration: true,
                     owner,
                     at: span(name)?,
                     field,
@@ -556,6 +584,8 @@ impl ParsedSourceFile {
                     decls.push(Declaration {
                         name: name.clone(),
                         scope,
+                        visibility: None,
+                        function_declaration: false,
                         owner: if global_cell { module } else { owner },
                         at,
                         field,
@@ -577,20 +607,53 @@ impl ParsedSourceFile {
             }
             stack.extend(environment_children(node));
         }
-        // Same scope/name is one cell; assignments and var redeclarations retain alternatives.
+        let native = (!scopes.native_bindings.is_empty())
+            .then(|| {
+                native_bindings::NativeBindings::build(
+                    &scopes,
+                    &ids,
+                    module,
+                    root_span,
+                    &directives,
+                )
+            })
+            .transpose()?;
+        if let Some(native) = native.as_ref() {
+            if !native.reconcile(&mut decls, &mut writes, limits) {
+                output.diagnostics.push(EnvironmentDiagnostic::LimitReached);
+                return Ok(output);
+            }
+        }
+        // Same scope/name/visibility is one cell; distinct native shadowing
+        // declarations retain their source identities and visibility intervals.
         decls.sort_by(|a, b| {
-            (a.scope.start, a.scope.end, &a.name, a.at.start).cmp(&(
-                b.scope.start,
-                b.scope.end,
-                &b.name,
-                b.at.start,
-            ))
+            (
+                a.scope.start,
+                a.scope.end,
+                &a.name,
+                a.visibility.map(|s| (s.start, s.end)),
+                a.at.start,
+            )
+                .cmp(&(
+                    b.scope.start,
+                    b.scope.end,
+                    &b.name,
+                    b.visibility.map(|s| (s.start, s.end)),
+                    b.at.start,
+                ))
         });
-        decls.dedup_by(|a, b| a.scope == b.scope && a.name == b.name);
+        decls.dedup_by(|a, b| {
+            a.scope == b.scope && a.name == b.name && a.visibility == b.visibility
+        });
         let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
         for (i, d) in decls.iter().enumerate() {
             by_name.entry(d.name.clone()).or_default().push(i);
         }
+        let lookup = DeclarationLookup {
+            declarations: &decls,
+            by_name: &by_name,
+            native: native.as_ref(),
+        };
         let mut values = HashMap::new();
         let mut callable_spans = HashMap::new();
         for p in procedures {
@@ -621,7 +684,7 @@ impl ParsedSourceFile {
                         .into_iter()
                         .flatten()
                         .map(|&i| &decls[i])
-                        .find(|d| d.owner == p.id && d.at == at)
+                        .find(|d| d.owner == p.id && (d.at == at || contains(at, d.at)))
                 {
                     stores
                         .entry(EnvironmentBinding {
@@ -666,8 +729,7 @@ impl ParsedSourceFile {
                     &w.name,
                     w.at,
                     language,
-                    &decls,
-                    &by_name,
+                    &lookup,
                     &mut checks,
                     limits.max_checks,
                 )
@@ -729,8 +791,7 @@ impl ParsedSourceFile {
                         name,
                         base_at,
                         language,
-                        &decls,
-                        &by_name,
+                        &lookup,
                         &mut checks,
                         limits.max_checks,
                     )
@@ -758,15 +819,7 @@ impl ParsedSourceFile {
                 } else {
                     name
                 };
-                let resolved = resolve(
-                    name,
-                    at,
-                    language,
-                    &decls,
-                    &by_name,
-                    &mut checks,
-                    limits.max_checks,
-                );
+                let resolved = resolve(name, at, language, &lookup, &mut checks, limits.max_checks);
                 let resolved = if force_global {
                     by_name
                         .get(name)
@@ -778,14 +831,15 @@ impl ParsedSourceFile {
                     resolved
                 };
                 let resolved = resolved.filter(|d| {
-                    !(d.owner != p.id
-                        && !force_global
-                        && captures
-                            .get(&p.id)
-                            .and_then(Option::as_ref)
-                            .is_some_and(|names| !names.contains(name))
-                        && !(language == "cpp" && d.owner == module)
-                        && !(language == "ruby" && name.starts_with('$')))
+                    scopes.can_capture(p.id, d, module)
+                        && !(d.owner != p.id
+                            && !force_global
+                            && captures
+                                .get(&p.id)
+                                .and_then(Option::as_ref)
+                                .is_some_and(|names| !names.contains(name))
+                            && !(language == "cpp" && d.owner == module)
+                            && !(language == "ruby" && name.starts_with('$')))
                         && !(language == "php"
                             && p.id != module
                             && d.owner == module
@@ -964,7 +1018,6 @@ impl ParsedSourceFile {
         Ok(output)
     }
 }
-
 #[cfg(test)]
 #[path = "environment_tests.rs"]
 mod tests;

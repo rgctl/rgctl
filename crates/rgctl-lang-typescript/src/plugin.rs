@@ -350,7 +350,7 @@ impl TypeScriptPlugin {
 
         for child in node.children(&mut cursor) {
             match child.kind() {
-                "identifier" | "property_identifier" => {
+                "identifier" | "property_identifier" | "private_property_identifier" => {
                     if name.is_none() && !is_expr {
                         name = Some(child.utf8_text(source)?.to_string());
                     }
@@ -978,6 +978,21 @@ impl TypeScriptPlugin {
                 symbols.push(plugin.extract_function(node, source, file_path)?);
             }
             match node.kind() {
+                "function_signature" => {
+                    symbols.push(plugin.extract_function(node, source, file_path)?);
+                }
+                "method_signature"
+                    if node
+                        .parent()
+                        .is_some_and(|parent| parent.kind() == "class_body") =>
+                {
+                    if let Some(owner) = plugin.find_containing_class_name(node, source) {
+                        symbols.push(
+                            plugin.extract_method_signature(node, source, file_path, &owner)?,
+                        );
+                    }
+                }
+
                 "class_declaration" | "abstract_class_declaration" => {
                     symbols.push(plugin.extract_class(node, source, file_path)?);
                 }
@@ -1026,6 +1041,12 @@ impl TypeScriptPlugin {
                     ));
                 }
                 "export_statement" => {
+                    symbols.extend(rgctl_plugin_helpers::ecmascript::extract_reexport_symbols(
+                        node,
+                        source,
+                        file_path,
+                        "typescript",
+                    ));
                     if let Some(sym) = plugin.extract_export_type_symbol(node, source, file_path) {
                         symbols.push(sym);
                     }
@@ -1078,8 +1099,10 @@ impl TypeScriptPlugin {
             .filter(|s| s.symbol_type == SymbolType::Class)
             .map(|s| (s.name.clone(), s.fields.clone()))
             .collect();
-        let mut lexical_targets = rgctl_plugin_api::LexicalCallTargets::new("typescript");
+        let mut lexical_targets =
+            rgctl_plugin_api::LexicalCallTargets::with_semantics(&crate::semantics::SEMANTICS);
         let mut stack = vec![(root, 0usize)];
+        let mut import_call_sites = Vec::new();
 
         while let Some((node, depth)) = stack.pop() {
             lexical_targets.observe(node, source);
@@ -1090,6 +1113,7 @@ impl TypeScriptPlugin {
             if node.kind() == "call_expression"
                 && let Some(from_fn) = containing_function(node, &function_symbols)
             {
+                let before = relations.len();
                 let callee = node
                     .child_by_field_name("function")
                     .and_then(|n| callee_name(n, source))
@@ -1131,6 +1155,7 @@ impl TypeScriptPlugin {
                         ..Default::default()
                     });
                 }
+                import_call_sites.push((node, before..relations.len()));
             }
 
             let mut cursor = node.walk();
@@ -1139,7 +1164,22 @@ impl TypeScriptPlugin {
                 stack.push((child, depth + 1));
             }
         }
+        let contracts = crate::member_contracts::CallContracts::new(symbols);
+        let values = lexical_targets.value_visibility();
         lexical_targets.apply(file_path, symbols, relations);
+        let import_index = rgctl_plugin_api::ImportCallIndex::new(symbols);
+        let namespace_calls = crate::semantics::NamespaceCalls::new(symbols);
+        for (node, range) in import_call_sites {
+            namespace_calls.annotate(node, source, &values, &mut relations[range.clone()]);
+            crate::semantics::annotate_import_call(
+                node,
+                source,
+                &import_index,
+                &values,
+                &mut relations[range.clone()],
+            );
+            contracts.annotate(node, source, symbols, &values, &mut relations[range]);
+        }
     }
 
     pub(crate) fn is_unresolved_call(&self, call: Node, source: &[u8]) -> bool {
@@ -1738,6 +1778,9 @@ impl Default for TypeScriptPlugin {
 }
 
 impl LanguagePlugin for TypeScriptPlugin {
+    fn semantics(&self) -> Option<&'static rgctl_plugin_api::LanguageSemantics> {
+        Some(&crate::semantics::SEMANTICS)
+    }
     fn language_id(&self) -> &str {
         "typescript"
     }
@@ -1759,6 +1802,7 @@ impl LanguagePlugin for TypeScriptPlugin {
             &mut symbols,
             &mut [],
         );
+        crate::member_contracts::stamp_owners(&mut symbols);
         Ok(symbols)
     }
 
@@ -1789,6 +1833,7 @@ impl LanguagePlugin for TypeScriptPlugin {
             &mut sym_copy,
             &mut relations,
         );
+        crate::member_contracts::qualify_heritage(&sym_copy, &mut relations);
         Ok(relations)
     }
 
@@ -1868,7 +1913,6 @@ impl LanguagePlugin for TypeScriptPlugin {
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

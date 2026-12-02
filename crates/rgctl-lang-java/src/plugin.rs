@@ -54,6 +54,8 @@ const NESTING_CONTAINER_KINDS: &[&str] = &[
 /// relations walk (both walks may share one tree via `extract_all`).
 pub(crate) struct ExtractCtx {
     package: Option<String>,
+    receiver_bindings: crate::semantics::ReceiverBindings,
+    signature_names: crate::semantics::SignatureNames,
     /// Simple import name → fully qualified type (e.g. `OncePerRequestFilter` → `org.springframework...`).
     imports: HashMap<String, String>,
     /// Static import member → owner FQN (e.g. `emptyList` → `java.util.Collections`
@@ -73,11 +75,18 @@ pub(crate) struct ExtractCtx {
 impl ExtractCtx {
     pub(crate) fn new(root: Node, source: &[u8]) -> Self {
         let (imports, static_imports) = Self::collect_imports(root, source);
+        let anon_names = Self::collect_anonymous_names(root);
+        let receiver_bindings = crate::semantics::ReceiverBindings::new(root, source, &anon_names);
+        let package = Self::find_package_name(root, source);
+        let signature_names =
+            crate::semantics::SignatureNames::new(root, source, package.as_deref());
         Self {
-            package: Self::find_package_name(root, source),
+            receiver_bindings,
+            signature_names,
+            package,
             imports,
             static_imports,
-            anon_names: Self::collect_anonymous_names(root),
+            anon_names,
             lambda_counters: RefCell::new(HashMap::new()),
             lambda_indices: RefCell::new(HashMap::new()),
         }
@@ -810,7 +819,31 @@ impl JavaPlugin {
             ..Default::default()
         };
         record_symbol_spans(&mut symbol, node, Some(name_node));
-        callable_identity::try_symbol(symbol, node, source, Policy::Java)
+        self.source_callable_symbol(symbol, node, source, ctx)
+    }
+
+    fn source_callable_symbol(
+        &self,
+        symbol: Symbol,
+        node: Node<'_>,
+        source: &[u8],
+        ctx: &ExtractCtx,
+    ) -> Result<Symbol> {
+        let mut symbol = callable_identity::try_symbol(symbol, node, source, Policy::Java)?;
+        if matches!(
+            node.kind(),
+            "method_declaration" | "constructor_declaration" | "compact_constructor_declaration"
+        ) {
+            let owner = symbol.qualified_name.as_deref().unwrap_or(&symbol.name);
+            let signature =
+                callable_identity::java::source_signature(&symbol, node, source, |name| {
+                    ctx.signature_names
+                        .qualify(name, owner, &ctx.imports, ctx.package.as_deref())
+                });
+            symbol.callable_signature = Some(Box::new(signature));
+            crate::semantics::annotate_override(&mut symbol, node.kind() != "method_declaration");
+        }
+        Ok(symbol)
     }
 
     pub(crate) fn extract_constructor(
@@ -862,7 +895,7 @@ impl JavaPlugin {
             ..Default::default()
         };
         record_symbol_spans(&mut symbol, node, Some(name_node));
-        callable_identity::try_symbol(symbol, node, source, Policy::Java)
+        self.source_callable_symbol(symbol, node, source, ctx)
     }
 
     /// `compact_constructor_declaration` (records): `record Point(int x, int y) { public Point { ... } }`.
@@ -913,7 +946,7 @@ impl JavaPlugin {
             ..Default::default()
         };
         record_symbol_spans(&mut symbol, node, Some(name_node));
-        callable_identity::try_symbol(symbol, node, source, Policy::Java)
+        self.source_callable_symbol(symbol, node, source, ctx)
     }
 
     /// One source-ordered procedure per type/storage convention, including
@@ -1784,7 +1817,7 @@ impl JavaPlugin {
             ..Default::default()
         };
         record_symbol_spans(&mut symbol, node, node.child_by_field_name("name"));
-        callable_identity::try_symbol(symbol, node, source, Policy::Java)
+        self.source_callable_symbol(symbol, node, source, ctx)
     }
 
     pub(crate) fn extract_package_symbol(
@@ -2360,6 +2393,10 @@ impl JavaPlugin {
                 && let Ok(raw) = object.utf8_text(source)
                 && !matches!(object.kind(), "this" | "super")
                 && let Some(from) = callable
+                && ctx
+                    .receiver_bindings
+                    .value_type(raw, node.start_byte())
+                    .is_none()
                 && let Some(target) = ctx.resolve_type_fqn(raw, &same_file_types)
             {
                 let to = format!("{target}.<clinit>");
@@ -2393,7 +2430,7 @@ impl JavaPlugin {
         let ctx = ExtractCtx::new(root, source);
         let mut relations = Vec::new();
 
-        self.extract_calls(root, source, file_path, symbols, &mut relations)?;
+        self.extract_calls(root, source, file_path, &ctx, symbols, &mut relations)?;
         self.collect_non_call_relations(root, source, file_path, &ctx, symbols, &mut relations)?;
 
         Ok(relations)
@@ -2490,6 +2527,9 @@ impl JavaPlugin {
 }
 
 impl LanguagePlugin for JavaPlugin {
+    fn semantics(&self) -> Option<&'static rgctl_plugin_api::LanguageSemantics> {
+        Some(&crate::semantics::SEMANTICS)
+    }
     fn language_id(&self) -> &str {
         "java"
     }
@@ -2692,15 +2732,15 @@ impl JavaPlugin {
         root: Node,
         source: &[u8],
         file: &Path,
+        ctx: &ExtractCtx,
         symbols: &[Symbol],
         relations: &mut Vec<Relation>,
     ) -> Result<()> {
-        let ctx = ExtractCtx::new(root, source);
         let mut stack = vec![root];
         let mut pending = Vec::new();
         while let Some(node) = stack.pop() {
             if node.kind() == "method_invocation"
-                && let Some(qn) = self.find_containing_callable_qn(node, source, &ctx)
+                && let Some(qn) = self.find_containing_callable_qn(node, source, ctx)
                 && let Some((index, _)) = symbols
                     .iter()
                     .enumerate()
@@ -2716,7 +2756,7 @@ impl JavaPlugin {
             let mut c = node.walk();
             stack.extend(node.named_children(&mut c));
         }
-        self.flush_pending_calls(&pending, source, file, &ctx, symbols, relations);
+        self.flush_pending_calls(&pending, source, file, ctx, symbols, relations);
         Ok(())
     }
 
@@ -3296,63 +3336,81 @@ impl JavaPlugin {
         same_file_types: &HashSet<String>,
         relations: &mut Vec<Relation>,
     ) -> Result<()> {
-        if node.kind() == "field_access"
-            && let Some(field_node) = node.child_by_field_name("field")
-        {
-            let field_name = field_node.utf8_text(source).unwrap_or("");
-            if field_node.kind() == "identifier"
-                && !field_name.is_empty()
-                && let Some(from) = self.find_containing_callable_qn(node, source, ctx)
+        let mut pending = vec![(node, 0usize)];
+        let mut warned = false;
+        while let Some((node, depth)) = pending.pop() {
+            if depth > 2048 {
+                if !warned {
+                    tracing::warn!("Java field references reached AST depth limit");
+                    warned = true;
+                }
+                continue;
+            }
+            if node.kind() == "field_access"
+                && let Some(field_node) = node.child_by_field_name("field")
             {
-                let (to_qualified_hint, to_type_hint) = match node.child_by_field_name("object") {
-                    Some(obj) if obj.kind() == "this" => self
-                        .find_enclosing_type_node(node)
-                        .and_then(|t| t.child_by_field_name("name"))
-                        .and_then(|n| n.utf8_text(source).ok())
-                        .map(|owner| {
-                            let owner_fqn = ctx
-                                .resolve_type_fqn(owner, same_file_types)
-                                .unwrap_or_else(|| owner.to_string());
-                            (
-                                Some(format!("{owner_fqn}.{field_name}")),
-                                Some(strip_java_type_sugar(&owner_fqn)),
-                            )
-                        })
-                        .unwrap_or((None, None)),
-                    Some(obj) if obj.kind() == "identifier" => {
-                        let obj_text = obj.utf8_text(source).unwrap_or("");
-                        self.find_containing_class_node(node)
-                            .and_then(|c| self.find_field_type(c, obj_text, source))
-                            .or_else(|| self.find_local_variable_type(node, obj_text, source))
-                            .map(|owner| {
-                                let owner_fqn = ctx
-                                    .resolve_type_fqn(&owner, same_file_types)
-                                    .unwrap_or(owner);
+                let field_name = field_node.utf8_text(source).unwrap_or("");
+                if field_node.kind() == "identifier"
+                    && !field_name.is_empty()
+                    && let Some(from) = self.find_containing_callable_qn(node, source, ctx)
+                {
+                    let receiver = match node.child_by_field_name("object") {
+                        Some(obj) if obj.kind() == "this" => {
+                            ctx.receiver_bindings.owner_name(node).map(|owner| {
+                                let owner_fqn = ctx.qualify_type(owner);
                                 (
                                     Some(format!("{owner_fqn}.{field_name}")),
                                     Some(strip_java_type_sugar(&owner_fqn)),
                                 )
                             })
-                            .unwrap_or((None, None))
+                        }
+                        Some(obj) if obj.kind() == "identifier" => {
+                            let obj_text = obj.utf8_text(source).unwrap_or("");
+                            match ctx
+                                .receiver_bindings
+                                .value_type(obj_text, node.start_byte())
+                            {
+                                Some(Some(owner)) => {
+                                    let owner_fqn = ctx
+                                        .resolve_type_fqn(owner, same_file_types)
+                                        .unwrap_or_else(|| owner.to_owned());
+                                    Some((
+                                        Some(format!("{owner_fqn}.{field_name}")),
+                                        Some(strip_java_type_sugar(&owner_fqn)),
+                                    ))
+                                }
+                                // An unknown local receiver cannot fall through to
+                                // a same-spelled field or arbitrary field endpoint.
+                                Some(None) => None,
+                                None => Some((None, None)),
+                            }
+                        }
+                        _ => Some((None, None)),
+                    };
+                    if let Some((to_qualified_hint, to_type_hint)) = receiver {
+                        relations.push(Relation {
+                            from,
+                            to: field_name.to_string(),
+                            relation_type: RelationType::References,
+                            location: source_location(node, &file_path.to_string_lossy()),
+                            metadata: serde_json::json!({ "language": "java" }),
+                            to_qualified_hint,
+                            to_type_hint,
+                            ..Default::default()
+                        });
                     }
-                    _ => (None, None),
-                };
-                relations.push(Relation {
-                    from,
-                    to: field_name.to_string(),
-                    relation_type: RelationType::References,
-                    location: source_location(node, &file_path.to_string_lossy()),
-                    metadata: serde_json::json!({ "language": "java" }),
-                    to_qualified_hint,
-                    to_type_hint,
-                    ..Default::default()
-                });
+                }
             }
-        }
 
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            self.extract_field_access(child, source, file_path, ctx, same_file_types, relations)?;
+            let mut cursor = node.walk();
+            if cursor.goto_last_child() {
+                loop {
+                    pending.push((cursor.node(), depth + 1));
+                    if !cursor.goto_previous_sibling() {
+                        break;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -3748,6 +3806,16 @@ impl JavaPlugin {
             .map(|s| s.name.clone())
             .collect();
 
+        let mut named_callables = HashMap::<&str, Vec<&Symbol>>::new();
+        for symbol in symbols.iter().filter(|symbol| {
+            symbol.symbol_type == SymbolType::Function
+                && symbol.location.file == file_path.to_string_lossy()
+        }) {
+            named_callables
+                .entry(&symbol.name)
+                .or_default()
+                .push(symbol);
+        }
         for &(node, from_idx) in pending {
             let Some(from_fn) = symbols.get(from_idx) else {
                 continue;
@@ -3767,29 +3835,29 @@ impl JavaPlugin {
                 .clone()
                 .unwrap_or_else(|| from_fn.name.clone());
 
-            let (to_type_hint, to_qualified_hint) = self.resolve_call_receiver(
+            let (to_type_hint, to_qualified_hint, unknown_receiver) = self.resolve_call_receiver(
                 node,
                 source,
                 extract_ctx,
-                symbols,
                 from_fn,
                 callee,
                 &same_file_types,
             );
 
-            let same_file_matches: Vec<_> = symbols
-                .iter()
-                .filter(|s| {
-                    s.name == callee
-                        && s.symbol_type == SymbolType::Function
-                        && s.location.file == file_path.to_string_lossy()
+            let mut candidates = named_callables
+                .get(callee)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|symbol| {
+                    !unknown_receiver
                         && to_qualified_hint
                             .as_deref()
-                            .is_none_or(|hint| s.qualified_name.as_deref() == Some(hint))
-                })
-                .collect();
-            let local_target = match same_file_matches.as_slice() {
-                [only] => only
+                            .is_none_or(|hint| symbol.qualified_name.as_deref() == Some(hint))
+                });
+            let only = candidates.next();
+            let local_target = match (only, candidates.next()) {
+                (Some(only), None) => only
                     .qualified_name
                     .clone()
                     .unwrap_or_else(|| callee.to_string()),
@@ -3808,16 +3876,68 @@ impl JavaPlugin {
                 metadata,
                 to_qualified_hint,
                 to_type_hint,
+                indirect_call: unknown_receiver,
                 ..Default::default()
             });
-            callable_identity::call_with_local_types(
+            let call_signature = callable_identity::java::source_call_signature(
+                node,
+                source,
+                from_fn,
+                |name| match extract_ctx
+                    .receiver_bindings
+                    .value_type(name, node.start_byte())
+                {
+                    Some(known) => known.map(str::to_owned),
+                    None => extract_ctx
+                        .receiver_bindings
+                        .field_type(node, name)
+                        .flatten()
+                        .map(str::to_owned),
+                },
+                |name| {
+                    extract_ctx.signature_names.qualify(
+                        name,
+                        from_fn.qualified_name.as_deref().unwrap_or(&from_fn.name),
+                        &extract_ctx.imports,
+                        extract_ctx.package.as_deref(),
+                    )
+                },
+            );
+            relations[relation_start].call_signature = Some(Box::new(call_signature));
+            callable_identity::call_with_scoped_local_types(
                 node,
                 source,
                 Policy::Java,
                 Some(from_fn),
                 &mut relations[relation_start..],
-                |name| self.find_local_variable_type(node, name, source),
+                |name| {
+                    extract_ctx
+                        .receiver_bindings
+                        .value_type(name, node.start_byte())
+                        .map(|known| known.map(str::to_owned))
+                },
             );
+            if node
+                .child_by_field_name("object")
+                .is_some_and(|object| object.kind() == "super")
+            {
+                if let Some(owner) = extract_ctx.receiver_bindings.owner_name(node) {
+                    let owner = match extract_ctx.package.as_deref() {
+                        Some(package) if !owner.starts_with(&format!("{package}.")) => {
+                            format!("{package}.{owner}")
+                        }
+                        _ => owner.to_owned(),
+                    };
+                    relations[relation_start].to = callee.to_owned();
+                    relations[relation_start].dispatch =
+                        Some(Box::new(rgctl_plugin_api::CallDispatch {
+                            kind: rgctl_plugin_api::DispatchKind::Parent,
+                            owner: owner.into(),
+                            selector: None,
+                        }));
+                    relations[relation_start].indirect_call = false;
+                }
+            }
         }
     }
 
@@ -3828,11 +3948,10 @@ impl JavaPlugin {
         call: Node,
         source: &[u8],
         extract_ctx: &ExtractCtx,
-        symbols: &[Symbol],
         from_fn: &Symbol,
         callee: &str,
         same_file_types: &HashSet<String>,
-    ) -> (Option<String>, Option<String>) {
+    ) -> (Option<String>, Option<String>, bool) {
         let owner_fqn = from_fn
             .qualified_name
             .as_deref()
@@ -3848,17 +3967,21 @@ impl JavaPlugin {
             // Bare call: static import member, else enclosing type.
             if let Some(owner) = extract_ctx.static_imports.get(callee) {
                 let simple = strip_java_type_sugar(owner);
-                return (Some(simple.clone()), Some(format!("{owner}.{callee}")));
+                return (
+                    Some(simple.clone()),
+                    Some(format!("{owner}.{callee}")),
+                    false,
+                );
             }
             let qh = owner_fqn
                 .as_ref()
                 .map(|o| format!("{o}.{callee}"))
                 .or_else(|| owner_simple.as_ref().map(|o| format!("{o}.{callee}")));
-            return (owner_simple.or(owner_fqn), qh);
+            return (owner_simple.or(owner_fqn), qh, false);
         };
 
         let Ok(obj_text) = object.utf8_text(source).map(str::trim) else {
-            return (None, None);
+            return (None, None, false);
         };
 
         if object.kind() == "this" || obj_text == "this" {
@@ -3866,90 +3989,54 @@ impl JavaPlugin {
                 .as_ref()
                 .map(|o| format!("{o}.{callee}"))
                 .or_else(|| owner_simple.as_ref().map(|o| format!("{o}.{callee}")));
-            return (owner_simple.or(owner_fqn), qh);
+            return (owner_simple.or(owner_fqn), qh, false);
         }
         if object.kind() == "super" || obj_text == "super" {
-            return (owner_simple.clone(), Some(format!("super.{callee}")));
+            return (owner_simple.clone(), Some(format!("super.{callee}")), false);
         }
 
-        // `this.field.method()` / `recv.field.method()` via field_access receiver.
+        // Explicit `this.field` bypasses all same-spelled lexical values.
         if object.kind() == "field_access" {
-            if let Some(field_node) = object.child_by_field_name("field")
-                && let Ok(field_name) = field_node.utf8_text(source)
+            if let Some(field) = object.child_by_field_name("field")
+                && let Ok(name) = field.utf8_text(source)
+                && object
+                    .child_by_field_name("object")
+                    .is_some_and(|receiver| receiver.kind() == "this")
             {
-                let obj_obj = object.child_by_field_name("object");
-                let field_owner_is_this = obj_obj
-                    .map(|o| o.kind() == "this" || o.utf8_text(source).ok() == Some("this"))
-                    .unwrap_or(false);
-                if field_owner_is_this || obj_obj.is_none() {
-                    if let Some(owner_name) = owner_fqn.as_ref().or(owner_simple.as_ref())
-                        && let Some(class_sym) = symbols.iter().find(|s| {
-                            matches!(
-                                s.symbol_type,
-                                SymbolType::Class | SymbolType::Interface | SymbolType::Enum
-                            ) && (s.name == strip_java_type_sugar(owner_name)
-                                || s.qualified_name.as_deref() == Some(owner_name.as_str()))
-                        })
-                        && let Some(ft) = class_sym
-                            .fields
-                            .iter()
-                            .find(|f| f.name == field_name)
-                            .and_then(|f| f.field_type.as_deref())
-                    {
+                return match extract_ctx.receiver_bindings.field_type(call, name) {
+                    Some(Some(raw)) => {
                         let fqn = extract_ctx
-                            .resolve_type_fqn(ft, same_file_types)
-                            .unwrap_or_else(|| strip_java_type_sugar(ft));
-                        let simple = strip_java_type_sugar(&fqn);
-                        return (Some(simple.clone()), Some(format!("{fqn}.{callee}")));
+                            .resolve_type_fqn(raw, same_file_types)
+                            .unwrap_or_else(|| strip_java_type_sugar(raw));
+                        (
+                            Some(strip_java_type_sugar(&fqn)),
+                            Some(format!("{fqn}.{callee}")),
+                            false,
+                        )
                     }
-                }
+                    Some(None) => (None, None, true),
+                    None => (None, None, false),
+                };
             }
         }
 
         if object.kind() == "identifier" {
-            // Formal parameters.
-            if let Some(param_ty) = from_fn
-                .parameters
-                .iter()
-                .find(|p| p.name == obj_text)
-                .and_then(|p| p.param_type.as_deref())
+            match extract_ctx
+                .receiver_bindings
+                .value_type(obj_text, call.start_byte())
             {
-                let fqn = extract_ctx
-                    .resolve_type_fqn(param_ty, same_file_types)
-                    .unwrap_or_else(|| strip_java_type_sugar(param_ty));
-                let simple = strip_java_type_sugar(&fqn);
-                return (Some(simple), Some(format!("{fqn}.{callee}")));
-            }
-
-            // Locals / try-resource / foreach / catch / pattern (AST walk).
-            if let Some(type_name) = self.find_local_variable_type(call, obj_text, source) {
-                let fqn = extract_ctx
-                    .resolve_type_fqn(&type_name, same_file_types)
-                    .unwrap_or(type_name);
-                let simple = strip_java_type_sugar(&fqn);
-                return (Some(simple), Some(format!("{fqn}.{callee}")));
-            }
-
-            // Enclosing class fields.
-            if let Some(owner_name) = owner_fqn.as_ref().or(owner_simple.as_ref())
-                && let Some(class_sym) = symbols.iter().find(|s| {
-                    matches!(
-                        s.symbol_type,
-                        SymbolType::Class | SymbolType::Interface | SymbolType::Enum
-                    ) && (s.name == strip_java_type_sugar(owner_name)
-                        || s.qualified_name.as_deref() == Some(owner_name.as_str()))
-                })
-                && let Some(ft) = class_sym
-                    .fields
-                    .iter()
-                    .find(|f| f.name == obj_text)
-                    .and_then(|f| f.field_type.as_deref())
-            {
-                let fqn = extract_ctx
-                    .resolve_type_fqn(ft, same_file_types)
-                    .unwrap_or_else(|| strip_java_type_sugar(ft));
-                let simple = strip_java_type_sugar(&fqn);
-                return (Some(simple), Some(format!("{fqn}.{callee}")));
+                Some(Some(raw)) => {
+                    let fqn = extract_ctx
+                        .resolve_type_fqn(raw, same_file_types)
+                        .unwrap_or_else(|| strip_java_type_sugar(raw));
+                    return (
+                        Some(strip_java_type_sugar(&fqn)),
+                        Some(format!("{fqn}.{callee}")),
+                        false,
+                    );
+                }
+                Some(None) => return (None, None, true),
+                None => {}
             }
 
             // Static type receiver: PascalCase or imported type.
@@ -3964,144 +4051,13 @@ impl JavaPlugin {
                     .resolve_type_fqn(obj_text, same_file_types)
                     .unwrap_or_else(|| obj_text.to_string());
                 let simple = strip_java_type_sugar(&fqn);
-                return (Some(simple), Some(format!("{fqn}.{callee}")));
+                return (Some(simple), Some(format!("{fqn}.{callee}")), false);
             }
         }
 
-        (None, None)
-    }
-
-    /// Find the class_declaration node containing the given node
-    fn find_containing_class_node<'a>(&self, node: Node<'a>) -> Option<Node<'a>> {
-        let mut current = node;
-        while let Some(parent) = current.parent() {
-            if parent.kind() == "class_declaration" {
-                return Some(parent);
-            }
-            current = parent;
-        }
-        None
-    }
-
-    /// Find the type of a field in a class
-    /// For example: `private Helper helper = new Helper();` → returns "Helper"
-    fn find_field_type(&self, class_node: Node, field_name: &str, source: &[u8]) -> Option<String> {
-        // Find the class_body node first
-        let mut cursor = class_node.walk();
-        let class_body = class_node
-            .children(&mut cursor)
-            .find(|child| child.kind() == "class_body");
-
-        let class_body = class_body?;
-
-        // Now search inside the class_body for field_declaration nodes
-        let mut body_cursor = class_body.walk();
-        for child in class_body.children(&mut body_cursor) {
-            if child.kind() == "field_declaration" {
-                // Look for the type and declarator
-                let mut field_cursor = child.walk();
-                let mut type_name = None;
-                let mut found_field = false;
-
-                for field_child in child.children(&mut field_cursor) {
-                    // Extract the type
-                    if field_child.kind() == "type_identifier"
-                        || field_child.kind() == "generic_type"
-                    {
-                        type_name = field_child.utf8_text(source).ok().map(|s| {
-                            // Remove generics if present (e.g., "List<String>" → "List")
-                            s.split('<').next().unwrap_or(s).to_string()
-                        });
-                    }
-
-                    // Check if this is the field we're looking for
-                    if field_child.kind() == "variable_declarator"
-                        && let Some(name_node) = field_child.child_by_field_name("name")
-                        && let Ok(name) = name_node.utf8_text(source)
-                        && name == field_name
-                    {
-                        found_field = true;
-                    }
-                }
-
-                if found_field && type_name.is_some() {
-                    return type_name;
-                }
-            }
-        }
-        None
-    }
-
-    /// Find the type of a local variable
-    /// For example: `Helper h = ...; h.transform()` → returns "Helper"
-    fn find_local_variable_type(
-        &self,
-        start_node: Node,
-        var_name: &str,
-        source: &[u8],
-    ) -> Option<String> {
-        // Walk up to find the containing method
-        let mut current = start_node;
-        while let Some(parent) = current.parent() {
-            if parent.kind() == "method_declaration" || parent.kind() == "constructor_declaration" {
-                // Search for local_variable_declaration in this method
-                return self.search_local_variables(parent, var_name, source);
-            }
-            current = parent;
-        }
-        None
-    }
-
-    /// Search for local variable declarations in a method
-    fn search_local_variables(
-        &self,
-        method_node: Node,
-        var_name: &str,
-        source: &[u8],
-    ) -> Option<String> {
-        fn search_recursive(node: Node, var_name: &str, source: &[u8]) -> Option<String> {
-            if node.kind() == "local_variable_declaration" {
-                let mut type_name = None;
-                let mut found_var = false;
-
-                let mut local_cursor = node.walk();
-                for child in node.children(&mut local_cursor) {
-                    if child.kind() == "type_identifier" || child.kind() == "generic_type" {
-                        type_name = child
-                            .utf8_text(source)
-                            .ok()
-                            .map(|s| s.split('<').next().unwrap_or(s).to_string());
-                    }
-
-                    if child.kind() == "variable_declarator"
-                        && let Some(name_node) = child.child_by_field_name("name")
-                        && let Ok(name) = name_node.utf8_text(source)
-                        && name == var_name
-                    {
-                        found_var = true;
-                    }
-                }
-
-                if found_var && type_name.is_some() {
-                    return type_name;
-                }
-            }
-
-            // Recurse into children
-            let mut child_cursor = node.walk();
-            for child in node.children(&mut child_cursor) {
-                if let Some(result) = search_recursive(child, var_name, source) {
-                    return Some(result);
-                }
-            }
-
-            None
-        }
-
-        search_recursive(method_node, var_name, source)
+        (None, None, false)
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -86,9 +86,12 @@ pub fn extract_all_single_pass(
     let dispatch = puppet_dispatch();
 
     let mut ctx = SinglePassCtx::new(dispatch);
-    let mut lexical_targets = rgctl_plugin_api::LexicalCallTargets::new("puppet");
+    let mut lexical_targets =
+        rgctl_plugin_api::LexicalCallTargets::with_semantics(&crate::semantics::SEMANTICS);
     let mut relations = Vec::new();
     let mut depth_warned = false;
+    let mut lambda_ordinals = std::collections::HashMap::<Option<usize>, usize>::new();
+    let mut dynamic_resource_ordinals = std::collections::HashMap::<Option<usize>, usize>::new();
 
     let mut stack = vec![Visit::Pre(root, 0)];
 
@@ -129,6 +132,86 @@ pub fn extract_all_single_pass(
                 let kind = node.kind();
                 let before = ctx.symbols.len();
                 plugin.collect_symbol_at(node, source, &file_path_str, &mut ctx.symbols);
+                if kind == "lambda" && before < ctx.symbols.len() {
+                    let parent = ctx
+                        .scopes
+                        .current_function()
+                        .and_then(|frame| frame.symbol_idx);
+                    let ordinal = lambda_ordinals.entry(parent).or_default();
+                    *ordinal += 1;
+                    let owner = parent
+                        .map(|index| {
+                            ctx.symbols[index]
+                                .qualified_name
+                                .as_deref()
+                                .unwrap_or(&ctx.symbols[index].name)
+                        })
+                        .unwrap_or(&file_path_str);
+                    let (name, qualified) = crate::semantics::lambda_name(owner, *ordinal);
+                    let lambda = &mut ctx.symbols[before];
+                    lambda.name = name;
+                    lambda.qualified_name = Some(qualified.clone());
+                    lambda.qualified_name_origin = QualifiedNameOrigin::Lexical;
+                    if let Some(index) = parent {
+                        relations.push(Relation {
+                            from: ctx.symbols[index]
+                                .qualified_name
+                                .clone()
+                                .unwrap_or_else(|| ctx.symbols[index].name.clone()),
+                            to: qualified.clone(),
+                            to_qualified_hint: Some(qualified),
+                            to_qualified_hint_origin: QualifiedNameOrigin::Lexical,
+                            relation_type: RelationType::Defines,
+                            location: ctx.symbols[before].location.clone(),
+                            language: Some("puppet".into()),
+                            ..Default::default()
+                        });
+                    }
+                }
+
+                if kind == "resource_declaration"
+                    && ctx.symbols[before..].iter().any(|resource| {
+                        resource.symbol_type == SymbolType::PuppetResource
+                            && resource.name.starts_with("$dynamic$")
+                    })
+                {
+                    let parent = ctx
+                        .scopes
+                        .current_function()
+                        .and_then(|frame| frame.symbol_idx);
+                    let owner = parent.map(|index| {
+                        let owner = &ctx.symbols[index];
+                        (
+                            owner
+                                .qualified_name
+                                .as_deref()
+                                .unwrap_or(&owner.name)
+                                .to_owned(),
+                            owner.identity_discriminator_str().unwrap_or("").to_owned(),
+                        )
+                    });
+                    for resource in &mut ctx.symbols[before..] {
+                        if resource.symbol_type == SymbolType::PuppetResource
+                            && resource.name.starts_with("$dynamic$")
+                        {
+                            let ordinal = dynamic_resource_ordinals.entry(parent).or_default();
+                            *ordinal += 1;
+                            if let Some((resource_type, _)) = resource.name.split_once('[') {
+                                resource.name = format!("{resource_type}[{ordinal}]");
+                            }
+                            let (name, identity) = owner
+                                .as_ref()
+                                .map(|(name, identity)| (name.as_str(), identity.as_str()))
+                                .unwrap_or(("", ""));
+                            resource.qualified_name = Some(format!(
+                                "$dynamic${}:{name}{}:{identity}::{ordinal}",
+                                name.len(),
+                                identity.len()
+                            ));
+                            resource.qualified_name_origin = QualifiedNameOrigin::Lexical;
+                        }
+                    }
+                }
 
                 let mut pushed_scope = false;
                 // Bind function scope to CFG host / function / lambda just pushed.
@@ -171,7 +254,45 @@ pub fn extract_all_single_pass(
                     }
                 }
 
-                plugin.collect_relation_at(node, source, &file_path_str, &mut relations);
+                let relation_start = relations.len();
+                let call_owner = (kind == "function_call")
+                    .then(|| {
+                        ctx.scopes
+                            .current_function()
+                            .and_then(|frame| frame.symbol_idx)
+                    })
+                    .flatten()
+                    .map(|index| {
+                        ctx.symbols[index]
+                            .qualified_name
+                            .as_deref()
+                            .unwrap_or(&ctx.symbols[index].name)
+                    });
+                plugin.collect_relation_at(
+                    node,
+                    source,
+                    &file_path_str,
+                    &mut relations,
+                    call_owner,
+                );
+                if kind == "function_call"
+                    && let Some(index) = ctx
+                        .scopes
+                        .current_function()
+                        .and_then(|frame| frame.symbol_idx)
+                {
+                    let owner = &ctx.symbols[index];
+                    for relation in &mut relations[relation_start..] {
+                        if relation.relation_type == RelationType::Calls {
+                            relation.from = owner
+                                .qualified_name
+                                .clone()
+                                .unwrap_or_else(|| owner.name.clone());
+                            relation.from_identity_discriminator =
+                                owner.identity_discriminator_str().map(Into::into);
+                        }
+                    }
+                }
 
                 if ctx.scopes.current_function().is_some() {
                     if PUPPET_BRANCH_KINDS.contains(&kind) {
@@ -206,6 +327,11 @@ pub fn extract_all_single_pass(
             }
         }
     }
+
+    // Build roles after the native walk so forward declarations and aliases
+    // participate, without scanning all symbols at each reference site.
+    let resource_types = crate::semantics::ResourceTypes::new(&ctx.symbols);
+    relations.retain(|relation| resource_types.retain(relation));
 
     plugin.maybe_module_from_metadata(file_path, &mut ctx.symbols, &mut relations);
     rgctl_plugin_helpers::callable_identity::finish(

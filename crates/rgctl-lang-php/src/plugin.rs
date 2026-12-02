@@ -1,9 +1,7 @@
 //! PHP language plugin using Tree-sitter.
 
 use crate::single_pass::{extract_all_single_pass, php_ast_handlers};
-use rgctl_plugin_api::{
-    PHP_CALL_KINDS, callee_name, complexity_from_metadata, containing_function, parse_with_pool, *,
-};
+use rgctl_plugin_api::{PHP_CALL_KINDS, callee_name, complexity_from_metadata, parse_with_pool, *};
 use rgctl_plugin_helpers::ComplexityCalculator;
 use std::collections::HashMap;
 use std::path::Path;
@@ -70,6 +68,7 @@ impl PhpPlugin {
         let mut namespace = None;
         let file_path_str = file_path.to_string_lossy();
         self.traverse_symbols(root, source, &file_path_str, &mut namespace, &mut symbols)?;
+        crate::semantics::scope_imports(root, source, &mut symbols);
         Ok(symbols)
     }
 
@@ -145,12 +144,33 @@ impl PhpPlugin {
                     file_path,
                     namespace.as_deref(),
                 )?);
+                self.traverse_class_members(
+                    node,
+                    source,
+                    file_path,
+                    namespace.as_deref(),
+                    symbols,
+                )?;
             }
             "trait_declaration" => {
                 symbols.push(self.extract_trait(node, source, file_path, namespace.as_deref())?);
+                self.traverse_class_members(
+                    node,
+                    source,
+                    file_path,
+                    namespace.as_deref(),
+                    symbols,
+                )?;
             }
             "enum_declaration" => {
                 symbols.push(self.extract_enum(node, source, file_path, namespace.as_deref())?);
+                self.traverse_class_members(
+                    node,
+                    source,
+                    file_path,
+                    namespace.as_deref(),
+                    symbols,
+                )?;
             }
             "namespace_use_declaration" => {
                 self.extract_namespace_imports(node, source, file_path, symbols)?;
@@ -309,6 +329,11 @@ impl PhpPlugin {
             source,
             rgctl_plugin_helpers::callable_identity::Policy::Php,
         );
+        symbol.dispatch_owner = class_name.map(String::into_boxed_str);
+        if node.child_by_field_name("body").is_none() {
+            symbol.callable_role = Some(CallableRole::Declaration);
+        }
+        crate::semantics::method_capability(&mut symbol);
         Ok(Some(symbol))
     }
 
@@ -685,85 +710,7 @@ impl PhpPlugin {
             &import_map,
             &mut relations,
         );
-        self.extract_inheritance(root, source, file_path, None, &mut relations)?;
         Ok(relations)
-    }
-
-    pub(crate) fn extract_inheritance(
-        &self,
-        node: Node,
-        source: &[u8],
-        file_path: &Path,
-        namespace: Option<&str>,
-        relations: &mut Vec<Relation>,
-    ) -> Result<()> {
-        if node.kind() == "class_declaration" {
-            let name = type_name(node, source).unwrap_or_default();
-            if !name.is_empty() {
-                let mut cursor = node.walk();
-                for child in node.children(&mut cursor) {
-                    match child.kind() {
-                        "base_clause" => {
-                            for base in type_refs(child, source) {
-                                relations.push(relation(
-                                    &name,
-                                    &base,
-                                    RelationType::Extends,
-                                    child,
-                                    file_path,
-                                ));
-                            }
-                        }
-                        "class_interface_clause" => {
-                            for iface in type_refs(child, source) {
-                                relations.push(relation(
-                                    &name,
-                                    &iface,
-                                    RelationType::Implements,
-                                    child,
-                                    file_path,
-                                ));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                if let Some(body) = node
-                    .child_by_field_name("body")
-                    .or_else(|| find_child_kind(node, "declaration_list"))
-                {
-                    let mut body_cursor = body.walk();
-                    for child in body.children(&mut body_cursor) {
-                        if child.kind() == "use_declaration" {
-                            for trait_name in trait_names_from_use(child, source) {
-                                let resolved = qualify(namespace, &trait_name);
-                                relations.push(relation(
-                                    &name,
-                                    &resolved,
-                                    RelationType::Uses,
-                                    child,
-                                    file_path,
-                                ));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            let child_ns = if child.kind() == "namespace_definition" {
-                child
-                    .child_by_field_name("name")
-                    .and_then(|n| normalize_namespace(n, source))
-                    .or_else(|| namespace.map(str::to_string))
-            } else {
-                namespace.map(str::to_string)
-            };
-            self.extract_inheritance(child, source, file_path, child_ns.as_deref(), relations)?;
-        }
-        Ok(())
     }
 
     /// Top-level / class `const FOO = 1;` → Variable symbols (top-level) or Field names.
@@ -1054,6 +1001,9 @@ impl Default for PhpPlugin {
 }
 
 impl LanguagePlugin for PhpPlugin {
+    fn semantics(&self) -> Option<&'static rgctl_plugin_api::LanguageSemantics> {
+        Some(&crate::semantics::SEMANTICS)
+    }
     fn language_id(&self) -> &str {
         "php"
     }
@@ -1188,19 +1138,6 @@ fn visibility_modifiers(node: Node, source: &[u8]) -> Vec<String> {
     mods
 }
 
-fn type_refs(node: Node, source: &[u8]) -> Vec<String> {
-    let mut refs = Vec::new();
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if matches!(child.kind(), "name" | "qualified_name" | "relative_name") {
-            if let Ok(text) = child.utf8_text(source) {
-                refs.push(text.trim_start_matches('\\').to_string());
-            }
-        }
-    }
-    refs
-}
-
 fn find_child_kind<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
     let mut cursor = node.walk();
     node.children(&mut cursor).find(|c| c.kind() == kind)
@@ -1223,31 +1160,6 @@ fn first_line(node: Node, source: &[u8]) -> String {
         .unwrap_or("")
         .trim()
         .to_string()
-}
-
-fn relation(
-    from: &str,
-    to: &str,
-    relation_type: RelationType,
-    node: Node,
-    file_path: &Path,
-) -> Relation {
-    Relation {
-        from: from.to_string(),
-        to: to.to_string(),
-        relation_type,
-        location: SourceLocation {
-            file: file_path.to_string_lossy().to_string(),
-            start_line: node.start_position().row + 1,
-            end_line: node.end_position().row + 1,
-            start_column: node.start_position().column,
-            end_column: node.end_position().column,
-        },
-        metadata: serde_json::json!({}),
-        to_qualified_hint: None,
-        to_type_hint: None,
-        ..Default::default()
-    }
 }
 
 fn php_metadata(node: Node, source: &[u8]) -> serde_json::Value {
@@ -1391,6 +1303,9 @@ fn push_import_symbol(
         return;
     };
     let mut symbol = Symbol {
+        import_binding: Some(Box::new(crate::semantics::import_binding(
+            clause, source, &local, &qualified,
+        ))),
         name: local,
         symbol_type: SymbolType::Import,
         qualified_name: Some(qualified),
@@ -1438,37 +1353,6 @@ fn clause_import_names(
             .to_string()
     });
     Some((local, qualified))
-}
-
-fn trait_names_from_use(node: Node, source: &[u8]) -> Vec<String> {
-    let mut names = Vec::new();
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        match child.kind() {
-            "name" | "qualified_name" | "relative_name" => {
-                if let Ok(text) = child.utf8_text(source) {
-                    names.push(text.trim_start_matches('\\').to_string());
-                }
-            }
-            "use_list" => {
-                let mut lc = child.walk();
-                for item in child.children(&mut lc) {
-                    if item.kind() == "use_as_clause" {
-                        if let Some(n) = item
-                            .children(&mut item.walk())
-                            .find(|c| matches!(c.kind(), "name" | "qualified_name"))
-                        {
-                            if let Ok(text) = n.utf8_text(source) {
-                                names.push(text.trim_start_matches('\\').to_string());
-                            }
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    names
 }
 
 fn enclosing_owner_name(node: Node, symbols: &[Symbol]) -> Option<String> {
@@ -1559,22 +1443,25 @@ fn walk_php_calls(
     relations: &mut Vec<Relation>,
 ) {
     const MAX_DEPTH: usize = 2048;
-    let function_symbols: Vec<&Symbol> = symbols
-        .iter()
-        .filter(|s| s.symbol_type == SymbolType::Function)
-        .collect();
+    let mut dispatch_facts = crate::dispatch::Facts::new(root, source, file_path, symbols);
     let file_index = rgctl_plugin_api::CallFileIndex::new(file_path, symbols);
-    let mut lexical_targets = rgctl_plugin_api::LexicalCallTargets::new("php");
+    let import_calls = crate::semantics::ImportCalls::new(symbols);
+    let namespace_calls = crate::semantics::NamespaceCalls::new(symbols);
+    let mut lexical_targets =
+        rgctl_plugin_api::LexicalCallTargets::with_semantics(&crate::semantics::SEMANTICS);
     let mut stack = vec![(root, 0usize)];
+    let mut import_call_sites = Vec::new();
     while let Some((node, depth)) = stack.pop() {
         lexical_targets.observe(node, source);
         if depth > MAX_DEPTH {
             continue;
         }
         if PHP_CALL_KINDS.contains(&node.kind())
-            && let Some(from_fn) = containing_function(node, &function_symbols)
+            && let Some(from_fn) = dispatch_facts.function(node)
         {
+            let before = relations.len();
             push_php_call_relation_from(node, source, &file_index, from_fn, import_map, relations);
+            import_call_sites.push((node, before..relations.len()));
         }
         for i in (0..node.child_count()).rev() {
             if let Some(child) = node.child(i) {
@@ -1582,7 +1469,14 @@ fn walk_php_calls(
             }
         }
     }
+    let visibility = lexical_targets.value_visibility();
     lexical_targets.apply(file_path, symbols, relations);
+    for (node, range) in import_call_sites {
+        namespace_calls.annotate(node, source, &mut relations[range.clone()]);
+        import_calls.annotate(node, source, &mut relations[range.clone()]);
+        dispatch_facts.annotate(node, source, &visibility, &mut relations[range]);
+    }
+    dispatch_facts.append_hierarchy(relations);
 }
 
 pub(crate) fn push_php_call_relation_from(
@@ -1673,6 +1567,12 @@ fn php_call_target(node: Node, source: &[u8]) -> Option<(String, bool, Option<St
                     .unwrap_or_else(|| "dynamic".to_string());
                 return Some((name, true, None));
             }
+            if matches!(func.kind(), "name" | "qualified_name" | "relative_name") {
+                return func
+                    .utf8_text(source)
+                    .ok()
+                    .map(|name| (name.to_owned(), false, None));
+            }
             callee_name(node, source).map(|c| (c, false, None))
         }
         _ => callee_name(node, source).map(|c| (c, false, None)),
@@ -1705,7 +1605,6 @@ fn type_text(node: Node, source: &[u8]) -> Option<String> {
         .and_then(|n| n.utf8_text(source).ok())
         .map(|s| s.trim_start_matches('\\').to_string())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

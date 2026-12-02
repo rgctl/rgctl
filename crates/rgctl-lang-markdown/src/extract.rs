@@ -469,40 +469,47 @@ fn is_external_url(dest: &str) -> bool {
     lower.contains("://") || lower.starts_with("mailto:")
 }
 
-fn collect_link_definitions(node: Node<'_>, source: &[u8], defs: &mut HashMap<String, String>) {
-    if node.kind() == "link_reference_definition" {
-        let label = child_text_by_kind(node, source, "link_label");
-        let dest = child_text_by_kind(node, source, "link_destination");
-        if !label.is_empty() && !dest.is_empty() {
-            defs.insert(normalize_label(&label), strip_destination(&dest));
+fn collect_link_definitions(root: Node<'_>, source: &[u8], defs: &mut HashMap<String, String>) {
+    const MAX_AST_WALK_DEPTH: usize = 2048;
+    let mut stack = vec![(root, 0usize)];
+    while let Some((node, depth)) = stack.pop() {
+        if depth > MAX_AST_WALK_DEPTH {
+            continue;
         }
-        return;
-    }
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        collect_link_definitions(child, source, defs);
+        if node.kind() == "link_reference_definition" {
+            let label = child_text_by_kind(node, source, "link_label");
+            let dest = child_text_by_kind(node, source, "link_destination");
+            if !label.is_empty() && !dest.is_empty() {
+                // The walk is in source order. A normalized label's first
+                // definition is authoritative, even when later spellings differ.
+                defs.entry(crate::semantics::normalize_reference_label(&label))
+                    .or_insert_with(|| strip_destination(&dest));
+            }
+            continue;
+        }
+        let start = stack.len();
+        let mut cursor = node.walk();
+        for child in node.children(&mut cursor) {
+            stack.push((child, depth + 1));
+        }
+        stack[start..].reverse();
     }
 }
 
 fn resolve_reference(node: Node<'_>, ctx: &ExtractCtx<'_>) -> Option<String> {
     let label = child_text_by_kind(node, ctx.source, "link_label");
     let key = if label.is_empty() {
-        normalize_label(&link_text(node, ctx.source))
+        // Display text collapses broader Unicode whitespace. Reference matching
+        // needs the original label spelling for collapsed/shortcut links too.
+        crate::semantics::normalize_reference_label(&child_text_by_kind(
+            node,
+            ctx.source,
+            "link_text",
+        ))
     } else {
-        normalize_label(&label)
+        crate::semantics::normalize_reference_label(&label)
     };
     ctx.link_defs.get(&key).cloned()
-}
-
-fn normalize_label(label: &str) -> String {
-    label
-        .trim()
-        .trim_matches('[')
-        .trim_matches(']')
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_ascii_lowercase()
 }
 
 fn heading_level(node: Node<'_>) -> u8 {
@@ -727,7 +734,6 @@ fn scalar_to_string_toml(value: &toml::Value) -> String {
         _ => value.to_string(),
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -241,7 +241,8 @@ pub fn extract_all_single_pass(
     let dispatch = dispatch();
 
     let mut ctx = SinglePassCtx::new(dispatch);
-    let mut lexical_targets = rgctl_plugin_api::LexicalCallTargets::new("elixir");
+    let mut lexical_targets =
+        rgctl_plugin_api::LexicalCallTargets::with_semantics(&crate::semantics::SEMANTICS);
     let mut relations = Vec::new();
     let mut pending_calls: Vec<PendingCall<'_>> = Vec::new();
     let mut depth_warned = false;
@@ -370,13 +371,12 @@ pub fn extract_all_single_pass(
                                     ..Default::default()
                                 };
                                 record_symbol_spans_from_source(&mut sym, attr_node, source);
-                                ctx.symbols
-                                    .push(rgctl_plugin_helpers::callable_identity::symbol(
-                                        sym,
-                                        node,
-                                        source,
-                                        rgctl_plugin_helpers::callable_identity::Policy::Elixir,
-                                    ));
+                                ctx.symbols.push(crate::signature::symbol(
+                                    sym,
+                                    node,
+                                    source,
+                                    rgctl_plugin_helpers::callable_identity::Policy::Elixir,
+                                ));
                             }
                         } else if head == "defmodule" {
                             if let Some(name) = module_name(node, source) {
@@ -442,13 +442,12 @@ pub fn extract_all_single_pass(
                                     ..Default::default()
                                 };
                                 record_symbol_spans_from_source(&mut sym, node, source);
-                                ctx.symbols
-                                    .push(rgctl_plugin_helpers::callable_identity::symbol(
-                                        sym,
-                                        node,
-                                        source,
-                                        rgctl_plugin_helpers::callable_identity::Policy::Elixir,
-                                    ));
+                                ctx.symbols.push(crate::signature::symbol(
+                                    sym,
+                                    node,
+                                    source,
+                                    rgctl_plugin_helpers::callable_identity::Policy::Elixir,
+                                ));
                                 ctx.enter_scope(
                                     ScopeKind::Function,
                                     Some(name),
@@ -488,7 +487,13 @@ pub fn extract_all_single_pass(
                                 let mut sym = Symbol {
                                     name: target.clone(),
                                     symbol_type: SymbolType::Import,
-                                    qualified_name: Some(target),
+                                    import_binding: crate::semantics::import_binding(node, source)
+                                        .map(|mut binding| {
+                                            binding.scope_owner =
+                                                crate::semantics::import_scope_owner(&ctx);
+                                            binding
+                                        }),
+                                    qualified_name: Some(target.clone()),
                                     location: node_to_location(node, &file_path_str),
                                     signature: None,
                                     return_type: None,
@@ -504,6 +509,17 @@ pub fn extract_all_single_pass(
                                 };
                                 record_symbol_spans_from_source(&mut sym, node, source);
                                 ctx.symbols.push(sym);
+                                if head == "import" {
+                                    let owner = crate::semantics::import_scope_owner(&ctx);
+                                    let members = crate::semantics::only_symbols(
+                                        node,
+                                        source,
+                                        &target,
+                                        &file_path_str,
+                                        owner,
+                                    );
+                                    ctx.symbols.extend(members);
+                                }
                             }
                         } else if CFG_FORMS.contains(&head) {
                             if ctx.scopes.current_function().is_some() {
@@ -526,6 +542,7 @@ pub fn extract_all_single_pass(
                                 stack.push(Visit::LeaveGuard);
                             }
                         } else if !is_def_name_call(node, source)
+                            && !crate::semantics::capture_reference(node, source)
                             && ctx.scopes.current_function().is_some()
                             && elixir_call_target(node, source).is_some()
                         {
@@ -563,13 +580,12 @@ pub fn extract_all_single_pass(
                             ..Default::default()
                         };
                         record_symbol_spans_from_source(&mut sym, node, source);
-                        ctx.symbols
-                            .push(rgctl_plugin_helpers::callable_identity::symbol(
-                                sym,
-                                node,
-                                source,
-                                rgctl_plugin_helpers::callable_identity::Policy::Elixir,
-                            ));
+                        ctx.symbols.push(crate::signature::symbol(
+                            sym,
+                            node,
+                            source,
+                            rgctl_plugin_helpers::callable_identity::Policy::Elixir,
+                        ));
                         ctx.enter_scope(
                             ScopeKind::Lambda,
                             Some(name),
@@ -695,6 +711,10 @@ pub fn extract_all_single_pass(
         }
     }
 
+    let import_index = rgctl_plugin_api::ImportCallIndex::new(&ctx.symbols);
+    let only_calls = crate::semantics::OnlyCalls::new(&ctx.symbols);
+    let import_visibility = lexical_targets.value_visibility();
+    let mut import_calls = Vec::new();
     for pending in pending_calls {
         let identity_relation_start = relations.len();
         let Some(from_fn) = ctx.symbols.get(pending.from_symbol_idx) else {
@@ -750,6 +770,28 @@ pub fn extract_all_single_pass(
             ctx.symbols.get(pending.from_symbol_idx),
             &mut relations[identity_relation_start..],
         );
+        crate::signature::annotate(
+            pending.node,
+            &mut relations[identity_relation_start..],
+            source,
+        );
+        if let Some(import_call) = only_calls
+            .select(pending.node, source, from_fn)
+            .or_else(|| {
+                crate::semantics::import_call(
+                    &import_index,
+                    &import_visibility,
+                    pending.node,
+                    source,
+                )
+            })
+        {
+            for (offset, relation) in relations[identity_relation_start..].iter().enumerate() {
+                if relation.relation_type == RelationType::Calls {
+                    import_calls.push((identity_relation_start + offset, import_call.clone()));
+                }
+            }
+        }
     }
 
     rgctl_plugin_helpers::callable_identity::finish(
@@ -759,6 +801,14 @@ pub fn extract_all_single_pass(
     );
 
     lexical_targets.apply(file_path, &ctx.symbols, &mut relations);
+    for (index, import_call) in import_calls {
+        if let Some(relation) = relations.get_mut(index) {
+            if !relation.indirect_call {
+                relation.import_call = Some(Box::new(import_call));
+            }
+        }
+    }
+
     Ok(ExtractAllResult::from_parts(ctx.symbols, relations))
 }
 

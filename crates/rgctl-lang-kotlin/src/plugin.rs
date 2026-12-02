@@ -119,24 +119,7 @@ impl KotlinPlugin {
     }
 
     fn type_name(node: Node, source: &[u8]) -> Option<String> {
-        if let Some(name) = node.child_by_field_name("name") {
-            return name.utf8_text(source).ok().map(|s| s.trim().to_string());
-        }
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            if matches!(
-                child.kind(),
-                "type_identifier" | "simple_identifier" | "identifier"
-            ) && let Ok(t) = child.utf8_text(source)
-            {
-                let t = t.trim();
-                if !t.is_empty() && t != "class" && t != "object" && t != "interface" && t != "enum"
-                {
-                    return Some(t.to_string());
-                }
-            }
-        }
-        None
+        crate::semantics::type_name(node, source)
     }
 
     fn enclosing_type_path(node: Node, source: &[u8]) -> Vec<String> {
@@ -218,10 +201,7 @@ impl KotlinPlugin {
                     })
                 })
                 .unwrap_or_else(|| "_".to_string());
-            let param_type = child
-                .child_by_field_name("type")
-                .and_then(|n| n.utf8_text(source).ok())
-                .map(|s| s.trim().to_string());
+            let param_type = crate::semantics::declared_type(child, source);
             out.push(Parameter {
                 name,
                 param_type,
@@ -396,13 +376,7 @@ impl KotlinPlugin {
         package: Option<&str>,
         symbols: &mut Vec<Symbol>,
     ) {
-        let Some(simple) = Self::type_name(node, source).or_else(|| {
-            if node.kind() == "companion_object" {
-                Some("Companion".to_string())
-            } else {
-                None
-            }
-        }) else {
+        let Some(simple) = Self::type_name(node, source) else {
             return;
         };
         let mut type_path = Self::enclosing_type_path(node, source);
@@ -511,10 +485,7 @@ impl KotlinPlugin {
         } else {
             Self::qualify(package, &format!("{}.{}", type_path.join("."), name))
         };
-        let return_type = node
-            .child_by_field_name("type")
-            .and_then(|n| n.utf8_text(source).ok())
-            .map(|s| s.trim().to_string());
+        let return_type = crate::semantics::declared_type(node, source);
         let parameters = self.extract_parameters(node, source);
         let mut symbol = Symbol {
             name,
@@ -540,6 +511,7 @@ impl KotlinPlugin {
             source,
             rgctl_plugin_helpers::callable_identity::Policy::Kotlin,
         );
+        symbol.callable_signature = Some(crate::signature::declaration(node, source, &symbol));
         Some(symbol)
     }
 
@@ -753,11 +725,7 @@ impl KotlinPlugin {
                     }
                 }
                 "class_declaration" | "object_declaration" | "companion_object" => {
-                    let simple = if decl.kind() == "companion_object" {
-                        Self::type_name(decl, source).unwrap_or_else(|| "Companion".to_string())
-                    } else {
-                        Self::type_name(decl, source)?
-                    };
+                    let simple = Self::type_name(decl, source)?;
                     let mut type_path = Self::enclosing_type_path(decl, source);
                     if type_path.last() != Some(&simple) {
                         type_path.push(simple);
@@ -911,6 +879,7 @@ impl KotlinPlugin {
         let mut symbol = Symbol {
             name: simple,
             symbol_type: SymbolType::Import,
+            import_binding: crate::semantics::import_binding(node, source),
             qualified_name: Some(imported.to_string()),
             location: Self::loc(file, node),
             signature: Some(text.to_string()),
@@ -985,10 +954,19 @@ impl KotlinPlugin {
                     type_path.push(from_name.clone());
                 }
                 let from_qn = Self::qualify(package.as_deref(), &type_path.join("."));
+                let from_interface =
+                    Self::is_interface_or_enum(node, source).1 == SymbolType::Interface;
                 let mut inner = vec![node];
                 while let Some(n) = inner.pop() {
                     if n.kind() == "delegation_specifier" {
-                        self.emit_delegation_edges(n, source, file_path, &from_qn, relations);
+                        self.emit_delegation_edges(
+                            n,
+                            source,
+                            file_path,
+                            &from_qn,
+                            from_interface,
+                            relations,
+                        );
                     }
                     if n.id() != node.id()
                         && (TYPE_KINDS.contains(&n.kind()) || n.kind() == "function_declaration")
@@ -1021,15 +999,15 @@ impl KotlinPlugin {
         symbols: &[Symbol],
     ) -> Result<Vec<Relation>> {
         let mut relations = Vec::with_capacity(symbols.len().saturating_mul(2));
-        walk_calls(
+        let package = Self::package_name(root, source);
+        crate::semantics::call_relations(
             root,
             source,
             file_path,
             symbols,
-            KOTLIN_CALL_KINDS,
-            "kotlin",
+            package.as_deref(),
             &mut relations,
-        );
+        )?;
         self.collect_inheritance_relations(root, source, file_path, &mut relations);
         Ok(relations)
     }
@@ -1040,6 +1018,7 @@ impl KotlinPlugin {
         source: &[u8],
         file_path: &Path,
         from_qn: &str,
+        from_interface: bool,
         relations: &mut Vec<Relation>,
     ) {
         let text = node.utf8_text(source).unwrap_or("").trim();
@@ -1067,7 +1046,7 @@ impl KotlinPlugin {
         let has_ctor = node
             .children(&mut cursor)
             .any(|c| c.kind() == "constructor_invocation");
-        let relation_type = if has_ctor {
+        let relation_type = if from_interface || has_ctor {
             RelationType::Extends
         } else {
             rel_type
@@ -1112,6 +1091,9 @@ impl Default for KotlinPlugin {
 }
 
 impl LanguagePlugin for KotlinPlugin {
+    fn semantics(&self) -> Option<&'static rgctl_plugin_api::LanguageSemantics> {
+        Some(&crate::semantics::SEMANTICS)
+    }
     fn language_id(&self) -> &str {
         "kotlin"
     }

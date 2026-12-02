@@ -1379,6 +1379,12 @@ impl ColumnarGraphMmap {
                 } else {
                     name_index.insert(name.to_owned(), vec![id]);
                 }
+                if matches!(node_type, NodeType::Import | NodeType::Module)
+                    && let Some(qualified) =
+                        self.node_qualified_name_str(idx)?.filter(|q| *q != name)
+                {
+                    name_index.entry(qualified.to_owned()).or_default().push(id);
+                }
                 type_index.entry(node_type).or_default().push(id);
                 return Ok(());
             }
@@ -2139,6 +2145,18 @@ pub(crate) fn append_node_columnar_prehashed<S: std::hash::BuildHasher>(
     } else {
         name_index.insert(node.name.to_string(), vec![node.id]);
     }
+    if matches!(node.node_type, NodeType::Import | NodeType::Module)
+        && let Some(qualified) = node
+            .qualified_name
+            .as_deref()
+            .filter(|q| *q != node.name.as_str())
+    {
+        if let Some(bucket) = name_index.get_mut(qualified) {
+            bucket.push(node.id);
+        } else {
+            name_index.insert(qualified.to_owned(), vec![node.id]);
+        }
+    }
     type_index.entry(node.node_type).or_default().push(node.id);
     Ok(())
 }
@@ -2534,7 +2552,6 @@ pub fn write_columnar_from_backend(backend: &MemoryBackend, path: &Path) -> Resu
     )?;
     Ok(content_digest)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

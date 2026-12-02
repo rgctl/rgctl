@@ -859,6 +859,15 @@ impl MemoryBackend {
                 .or_default()
                 .push(node.id);
 
+            if matches!(node.node_type, NodeType::Import | NodeType::Module)
+                && let Some(qualified) = node
+                    .qualified_name
+                    .as_deref()
+                    .filter(|q| *q != node.name.as_str())
+            {
+                let qualified = self.string_interner.intern(qualified)?;
+                name_index.entry(qualified).or_default().push(node.id);
+            }
             type_index.entry(node.node_type).or_default().push(node.id);
 
             for label in &node.labels {
@@ -885,6 +894,15 @@ impl MemoryBackend {
     fn unindex_node(&self, node: &Node) -> Result<()> {
         let name_arc = self.string_interner.intern(&node.name)?;
         if let Some(ids) = write_lock(&self.node_name_index)?.get_mut(name_arc.as_ref()) {
+            ids.retain(|&x| x != node.id);
+        }
+        if matches!(node.node_type, NodeType::Import | NodeType::Module)
+            && let Some(qualified) = node
+                .qualified_name
+                .as_deref()
+                .filter(|q| *q != node.name.as_str())
+            && let Some(ids) = write_lock(&self.node_name_index)?.get_mut(qualified)
+        {
             ids.retain(|&x| x != node.id);
         }
         if let Some(ids) = write_lock(&self.node_type_index)?.get_mut(&node.node_type) {
@@ -1180,7 +1198,6 @@ fn node_matches_file(node: &Node, file_path: &str) -> bool {
     }
     false
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

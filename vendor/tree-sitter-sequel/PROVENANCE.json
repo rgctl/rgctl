@@ -1,0 +1,57 @@
+{
+  "package": "tree-sitter-sequel@0.3.11+rgctl.1",
+  "upstream": {
+    "repository": "https://github.com/DerekStride/tree-sitter-sql",
+    "version": "0.3.11",
+    "tag_commit": "7b51ecda191d36b92f5a90a8d1bc3faef1c7b8b8",
+    "crate_checksum": "9d198ad3c319c02e43c21efa1ec796b837afcb96ffaef1a40c1978fbdcec7d17",
+    "crate_vcs_dirty": true,
+    "source_basis": "Published0.3.11 crate; license from exact upstream tag. Source VCS metadata marks published artifact dirty.",
+    "license": "MIT"
+  },
+  "generator": {
+    "version": "0.24.4",
+    "commit": "fc8c1863e2e5724a0c40bb6e6cfc8631bfe5908b",
+    "abi": 14,
+    "command": "tree-sitter generate --abi 14",
+    "baseline_reproduction": "Regenerating unchanged published grammar exactly reproduces parser.c,grammar.json,node-types.json and parser.h bytes."
+  },
+  "changes": [
+    "Only _double_quote_string lexer regex changes from /\"[^\"]*\"/ to /\"([^\"]|\"\")*\"/ so doubled quotes remain inside one token.",
+    "Generated parser.c and grammar.json reflect that regex; node-types.json and all tree-sitter headers remain unchanged.",
+    "Production Rust binding omits upstream doctest/unit-test code; LANGUAGE,NODE_TYPES,HIGHLIGHTS_QUERY exports retained."
+  ],
+  "compatibility": {
+    "node_kind_count": 729,
+    "field_count": 53,
+    "all_existing_node_ids_and_field_names": "unchanged; measured under tree-sitter0.25.10",
+    "external_scanner": "unchanged",
+    "raw_source_rewriting": false
+  },
+  "no_tests_or_corpus_vendored": true,
+  "upstream_file_hashes": {
+    "grammar.js": "6b1f0554a355d8fe3b341ef25c7236cf4b433f85b632e39ade62931b78de16bc",
+    "src/parser.c": "852e088fb8470952cdb2a1b78c1c58626c7d91562b26baa4672d51f9754bf580",
+    "src/grammar.json": "d0ce0452876e14e73b533dd2a3010fbded021a55d153d6e6842cd0127efa971c",
+    "src/node-types.json": "227cb2197775686cc0b0064aa08e709f7f9575b724b2339371b10fb209e37d73",
+    "src/scanner.c": "de17b5cffc3c86f56cf6630abb969330c3c839a81ece0b901bdac0ecee93c403",
+    "src/tree_sitter/parser.h": "a1f6ef161fbaf48a0e10fca90ef5290a062462b307b3898aa562993853b9f80a",
+    "src/tree_sitter/alloc.h": "b29c1c9fb7cc82f58c84b376df1297d6e2737a1d655fd356db0859e3c29c2fea",
+    "src/tree_sitter/array.h": "5bdf6ed1a78e3409fd443e085ca967a64c188a5d082aaf7f819bccd53a471c94",
+    "queries/highlights.scm": "80e726903b67fbe471bf1272a447ab6a6758e95654f9e9c8f5c2e4af729af8de",
+    "bindings/rust/build.rs": "e77395b9ddee352b6cd32e36ddc655615e267b2d9bda1a93ffb927974c5c1c0a"
+  },
+  "vendor_file_hashes": {
+    "grammar.js": "6e2f1e199836a219f910065678379e20cb7e4b27c3c9d5b42e16a0d998a6580a",
+    "src/parser.c": "64eb234bad5feaf5f2fb048445f9d675903f92a52940af957db5985dadb89928",
+    "src/grammar.json": "b6eaec6bd6aad087ff2c9db7fc4360df58a691d574acfa6435bdc87b8630d8d3",
+    "src/node-types.json": "227cb2197775686cc0b0064aa08e709f7f9575b724b2339371b10fb209e37d73",
+    "src/scanner.c": "de17b5cffc3c86f56cf6630abb969330c3c839a81ece0b901bdac0ecee93c403",
+    "src/tree_sitter/parser.h": "a1f6ef161fbaf48a0e10fca90ef5290a062462b307b3898aa562993853b9f80a",
+    "src/tree_sitter/alloc.h": "b29c1c9fb7cc82f58c84b376df1297d6e2737a1d655fd356db0859e3c29c2fea",
+    "src/tree_sitter/array.h": "4ff743903dc46f5db6aa54f31c6b4d160a8a9779e5b2ab1ee59ae7ebcd850ea1",
+    "queries/highlights.scm": "80e726903b67fbe471bf1272a447ab6a6758e95654f9e9c8f5c2e4af729af8de",
+    "bindings/rust/build.rs": "e77395b9ddee352b6cd32e36ddc655615e267b2d9bda1a93ffb927974c5c1c0a"
+  },
+  "coverage_alias": "Bundled SQL AST coverage retains tree-sitter-sql@ prefix as required by existing spec; it denotes tree-sitter-sequel0.3.11+rgctl.1 via Cargo package alias."
+}

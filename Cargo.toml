@@ -416,6 +416,10 @@ name = "dashboard_gbuilder"
 path = "tests/dashboard_gbuilder.rs"
 
 [[test]]
+name = "tier1_language_acceptance"
+path = "tests/tier1_language_acceptance.rs"
+
+[[test]]
 name = "graph_correctness"
 path = "tests/graph_correctness.rs"
 
@@ -638,3 +642,9 @@ harness = false
 [[bench]]
 name = "blast_radius_benchmarks"
 harness = false
+
+[patch.crates-io]
+tree-sitter-groovy = { path = "vendor/tree-sitter-groovy" }
+tree-sitter-kotlin-ng = { path = "vendor/tree-sitter-kotlin-ng" }
+tree-sitter-puppet = { path = "vendor/tree-sitter-puppet" }
+tree-sitter-sequel = { path = "vendor/tree-sitter-sequel" }

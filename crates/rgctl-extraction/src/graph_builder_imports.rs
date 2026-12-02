@@ -1,0 +1,999 @@
+//! Indexed import resolution shared by serial and parallel graph construction.
+use super::*;
+use rgctl_plugin_api::ImportBinding;
+
+#[derive(Clone)]
+pub(super) struct RegisteredImport {
+    id: Uuid,
+    fact: ImportBinding,
+    language: Option<Box<str>>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct RustModuleOwner {
+    file: u32,
+    namespace: Box<str>,
+    inline_depth: u16,
+}
+
+struct RustModuleDeclaration {
+    file: u32,
+    qualified: Box<str>,
+    target: rgctl_plugin_api::ModuleTarget,
+}
+
+#[derive(Default)]
+pub(super) struct RustModuleIndex {
+    declarations: Vec<RustModuleDeclaration>,
+    parents: FxHashMap<u32, SmallVec<[RustModuleOwner; 2]>>,
+    children: FxHashMap<u32, FxHashMap<Box<str>, SmallVec<[u32; 2]>>>,
+    enum_variants: FxHashMap<Uuid, FxHashSet<Box<str>>>,
+    members: FxHashMap<u32, FxHashMap<Box<str>, SmallVec<[Uuid; 1]>>>,
+}
+
+#[derive(Clone, Copy)]
+struct ImportTargetQuery<'a> {
+    language: Option<&'a str>,
+    callable: bool,
+    proof: Option<&'a Relation>,
+    bare: bool,
+    source: &'a str,
+    arity: Option<u16>,
+}
+
+impl GraphBuilder {
+    pub(super) fn index_import_file(&mut self, path: &str) {
+        let file = self.intern_file(path);
+        let normalized = normalize_file_key(path);
+        self.import_paths
+            .entry(normalized.clone())
+            .or_default()
+            .push(file);
+        if let Some(parent) = Path::new(&normalized).parent() {
+            self.import_paths
+                .entry(format!("{}/", parent.display()))
+                .or_default()
+                .push(file);
+        }
+    }
+
+    pub(super) fn index_source_import_binding(&mut self, symbol: &Symbol, id: Uuid) {
+        if symbol.language_str() == Some("cpp")
+            && symbol.symbol_type == SymbolType::Import
+            && let Some(include) = symbol
+                .name
+                .trim()
+                .strip_prefix('#')
+                .and_then(|text| text.trim_start().strip_prefix("include"))
+        {
+            let include = include.trim();
+            // Only quoted includes prove a current-directory search. Angle
+            // includes require compiler include-path configuration.
+            let literal = include
+                .strip_prefix('"')
+                .and_then(|text| text.split_once('"').map(|(path, _)| path));
+            if let Some(path) = literal {
+                let file = self.intern_file(&symbol.location.file);
+                self.cpp_include_paths
+                    .entry(file)
+                    .or_default()
+                    .insert(path.to_owned());
+            }
+        }
+
+        if let Some(binding) = &symbol.import_binding
+            && let Some(start) = symbol.start_byte
+        {
+            self.import_binding_nodes.insert(id);
+            let file = self.intern_file(&symbol.location.file);
+            self.source_imports.entry(file).or_default().insert(
+                start,
+                RegisteredImport {
+                    id,
+                    fact: binding.as_ref().clone(),
+                    language: symbol.language_str().map(Into::into),
+                },
+            );
+            if binding.exported {
+                let exports = self
+                    .export_imports
+                    .entry(file)
+                    .or_default()
+                    .entry(binding.local.clone())
+                    .or_default();
+                if !exports.contains(&start) {
+                    exports.push(start);
+                }
+            }
+        }
+    }
+
+    pub(super) fn index_native_import_facts(&mut self, symbol: &Symbol, node: SymbolNodeParts<'_>) {
+        let file = self.intern_file(&symbol.location.file);
+        self.index_source_import_binding(symbol, node.id);
+        if symbol.language_str() == Some("rust") {
+            if let Some(target) = &symbol.module_target {
+                self.rust_modules.declarations.push(RustModuleDeclaration {
+                    file,
+                    qualified: symbol
+                        .qualified_name
+                        .as_deref()
+                        .unwrap_or(&symbol.name)
+                        .into(),
+                    target: target.as_ref().clone(),
+                });
+            }
+            if node.node_type == NodeType::Enum {
+                self.rust_modules.enum_variants.insert(
+                    node.id,
+                    symbol
+                        .fields
+                        .iter()
+                        .map(|field| field.name.as_str().into())
+                        .collect(),
+                );
+            }
+        }
+        if symbol.language_str() == Some("cpp")
+            && node.node_type == NodeType::Function
+            && node.visibility == rgctl_plugin_api::SymbolVisibility::Private
+        {
+            self.import_private_cpp_ids.insert(node.id);
+        }
+        if symbol.is_superseded_definition() {
+            self.import_superseded_ids.insert(node.id);
+        }
+        if matches!(
+            symbol.language_str(),
+            Some("javascript" | "typescript" | "python" | "dart")
+        ) && let Some(namespace) = &symbol.resolution_namespace
+        {
+            self.import_file_modules
+                .entry(file)
+                .or_insert_with(|| namespace.clone());
+        }
+        if let (Some(namespace), Some(qn)) = (&symbol.resolution_namespace, node.qualified_name) {
+            let prefix = format!("{namespace}.");
+            let qualified = if qn.starts_with(&prefix) {
+                qn.to_string()
+            } else {
+                format!("{prefix}{qn}")
+            };
+            self.symbols_by_qualified
+                .entry(qualified)
+                .or_default()
+                .push(node.id);
+        }
+        if symbol.import_binding.is_some()
+            || !matches!(
+                node.node_type,
+                NodeType::Function
+                    | NodeType::Class
+                    | NodeType::Struct
+                    | NodeType::Enum
+                    | NodeType::Interface
+                    | NodeType::Module
+                    | NodeType::TypeAlias
+            )
+        {
+            return;
+        }
+        if let Some(language) = symbol.language_str() {
+            self.import_file_languages
+                .entry(file)
+                .or_insert_with(|| language.into());
+        }
+        if symbol.qualified_name_origin == rgctl_plugin_api::QualifiedNameOrigin::Lexical
+            || symbol.symbol_type == SymbolType::Method
+        {
+            self.import_lexical_ids.insert(node.id);
+        }
+        if symbol.language_str() == Some("rust") {
+            self.rust_modules
+                .members
+                .entry(file)
+                .or_default()
+                .entry(node.qualified_name.unwrap_or(node.name).into())
+                .or_default()
+                .push(node.id);
+        }
+        let names = self.import_callable_names.entry(file).or_default();
+        let mut seen = FxHashSet::default();
+        for name in std::iter::once(node.name).chain(node.qualified_name) {
+            let mut offsets = vec![0];
+            for (i, ch) in name.char_indices() {
+                if ch == '.' || ch == '\\' {
+                    offsets.push(i + 1);
+                }
+                if name[i..].starts_with("::") {
+                    offsets.push(i + 2);
+                }
+            }
+            for offset in offsets {
+                let suffix = &name[offset..];
+                if suffix.is_empty() || !seen.insert(suffix) {
+                    continue;
+                }
+                names.entry(suffix.into()).or_default().push(node.id);
+            }
+        }
+    }
+
+    pub(super) fn puppet_class_owns(&self, id: Uuid, relation: &Relation) -> bool {
+        self.puppet_class_spans.get(&id).is_some_and(|span| {
+            self.lookup_file_id(&relation.location.file) == Some(span.file)
+                && span.start <= (relation.location.start_line, relation.location.start_column)
+                && (relation.location.end_line, relation.location.end_column) <= span.end
+        })
+    }
+
+    pub(super) fn resolve_import_plan(&self, relation: &Relation) -> NonInheritancePlan {
+        let from_id = self.resolve_from_endpoint_readonly(
+            relation,
+            relation.relation_type == RelationType::Calls,
+        );
+        let binding = self
+            .lookup_file_id(&relation.location.file)
+            .and_then(|file| self.source_imports.get(&file))
+            .and_then(|bindings| {
+                relation
+                    .import_call
+                    .as_ref()
+                    .and_then(|call| bindings.get(&call.binding_start))
+            });
+        let binding = binding.filter(|registered| {
+            relation
+                .import_call
+                .as_ref()
+                .is_some_and(|call| !call.unresolved && call.local == registered.fact.local)
+        });
+        let constructing = relation.language_str() == Some("rust")
+            && relation.relation_type == RelationType::Instantiates;
+        let to_id = binding.and_then(|binding| {
+            let member = relation
+                .import_call
+                .as_ref()
+                .and_then(|call| call.member.as_deref());
+            let destination = self.resolve_import_destination(
+                &relation.location.file,
+                binding,
+                if constructing { None } else { member },
+                relation.relation_type == RelationType::Calls,
+                Some(relation),
+            )?;
+            if constructing
+                && member.is_some_and(|member| {
+                    !matches!(member, "new" | "default")
+                        && !self
+                            .rust_modules
+                            .enum_variants
+                            .get(&destination)
+                            .is_some_and(|variants| variants.contains(member))
+                })
+            {
+                return None;
+            }
+            Some(destination)
+        });
+        NonInheritancePlan::Imported {
+            from_id,
+            binding_id: binding.map(|b| b.id),
+            to_id,
+        }
+    }
+
+    pub(super) fn apply_import_plan(
+        &mut self,
+        relation: &Relation,
+        from_id: Option<Uuid>,
+        binding_id: Option<Uuid>,
+        to_id: Option<Uuid>,
+    ) {
+        let Some(from) = from_id else {
+            return;
+        };
+        if relation.indirect_call {
+            return;
+        }
+        if relation
+            .import_call
+            .as_ref()
+            .is_some_and(|call| call.unresolved)
+        {
+            return;
+        }
+        if let Some(binding) = binding_id {
+            self.add_edge(from, binding, EdgeType::Uses);
+        }
+        if let Some(to) = to_id {
+            self.add_edge(from, to, relation_type_to_edge_type(relation.relation_type));
+            if is_inheritance_relation(relation.relation_type) {
+                let child = type_simple_name(&relation.from);
+                let parent = type_simple_name(
+                    relation
+                        .to_qualified_hint
+                        .as_deref()
+                        .unwrap_or(&relation.to),
+                );
+                let is_interface = relation.relation_type == RelationType::Implements
+                    || self.node_types.get(&to) == Some(&NodeType::Interface);
+                self.record_inheritance(child, parent, is_interface, false);
+                self.record_dispatch_base(from, to, relation);
+            }
+        }
+        // Missing typed imports remain bound to their searchable source import.
+        // Legacy parked-call merge lacks this binding's authoritative protocol
+        // and must not guess a declaration from an unrelated suffix.
+    }
+
+    fn index_cpp_import_visibility(&mut self) {
+        let files: Vec<_> = self
+            .source_imports
+            .iter()
+            .filter(|(_, bindings)| {
+                bindings
+                    .values()
+                    .any(|binding| binding.language.as_deref() == Some("cpp"))
+            })
+            .map(|(file, _)| *file)
+            .collect();
+        for source in files {
+            let mut visible = FxHashSet::default();
+            let mut pending = vec![source];
+            while let Some(file) = pending.pop() {
+                if !visible.insert(file) {
+                    continue;
+                }
+                let Some(includes) = self.cpp_include_paths.get(&file) else {
+                    continue;
+                };
+                let parent = Path::new(self.interned_files[file as usize].as_ref())
+                    .parent()
+                    .unwrap_or(Path::new(""));
+                for include in includes {
+                    let path = join_path_normalized(parent, include);
+                    if let Some(targets) = self.import_paths.get(&normalize_file_key(&path)) {
+                        pending.extend(targets.iter().copied());
+                    }
+                }
+            }
+            self.cpp_visible_headers.insert(source, visible);
+        }
+    }
+
+    pub(super) fn link_import_declarations(&mut self) {
+        self.index_cpp_import_visibility();
+        self.index_rust_module_owners();
+        let mut files: Vec<_> = self.source_imports.keys().copied().collect();
+        files.sort_by(|a, b| {
+            self.interned_files[*a as usize].cmp(&self.interned_files[*b as usize])
+        });
+        for file in files {
+            let mut starts: Vec<_> = self.source_imports[&file].keys().copied().collect();
+            starts.sort_unstable();
+            for start in starts {
+                let binding = &self.source_imports[&file][&start];
+                let id = binding.id;
+                let destination = self.resolve_import_destination(
+                    &self.interned_files[file as usize],
+                    binding,
+                    None,
+                    false,
+                    None,
+                );
+                if let Some(destination) = destination
+                    && destination != id
+                    && self.import_declaration_links.insert((id, destination))
+                {
+                    self.add_edge(id, destination, EdgeType::Uses);
+                }
+            }
+        }
+    }
+
+    fn resolve_import_destination(
+        &self,
+        anchor: &str,
+        initial: &RegisteredImport,
+        member: Option<&str>,
+        callable: bool,
+        proof: Option<&Relation>,
+    ) -> Option<Uuid> {
+        let mut pending = vec![(anchor.to_owned(), initial, member.map(str::to_owned))];
+        let mut visited = FxHashSet::default();
+        let mut resolved = None;
+        while let Some((anchor, binding, member)) = pending.pop() {
+            if !visited.insert((binding.id, member.clone())) {
+                continue;
+            }
+            let fact = &binding.fact;
+            let query = ImportTargetQuery {
+                language: binding.language.as_deref(),
+                callable,
+                proof,
+                bare: false,
+                source: &anchor,
+                arity: fact.arity,
+            };
+            if binding.language.as_deref() == Some("rust") && fact.target.starts_with("super::") {
+                let destination =
+                    self.resolve_rust_parent_import(&anchor, binding, member.as_deref(), query);
+                if let Some(id) = destination {
+                    if resolved.is_some_and(|old| old != id) {
+                        return None;
+                    }
+                    resolved = Some(id);
+                }
+                continue;
+            }
+            let qualified =
+                append_import_member(&fact.target, member.as_deref(), binding.language.as_deref());
+            // An ECMAScript package specifier is not a repository file module.
+            // Relative specifiers resolve through the exact source path below;
+            // bare packages stay unresolved until package resolution proves them.
+            let direct_allowed = !(matches!(
+                binding.language.as_deref(),
+                Some("javascript" | "typescript")
+            ) && fact.module.is_some());
+            let direct = direct_allowed
+                .then(|| {
+                    self.symbols_by_qualified
+                        .get(&qualified)
+                        .and_then(|ids| self.unique_import_target(ids, query))
+                })
+                .flatten();
+            let canonical =
+                fact.module
+                    .as_deref()
+                    .zip(fact.imported.as_deref())
+                    .map(|(module, name)| {
+                        append_import_member(
+                            &append_import_member(module, Some(name), binding.language.as_deref()),
+                            member.as_deref(),
+                            binding.language.as_deref(),
+                        )
+                    });
+            let direct = direct.or_else(|| {
+                if !direct_allowed {
+                    return None;
+                }
+                canonical
+                    .as_deref()
+                    .and_then(|name| self.symbols_by_qualified.get(name))
+                    .and_then(|ids| self.unique_import_target(ids, query))
+            });
+            if let Some(id) = direct {
+                if resolved.is_some_and(|old| old != id) {
+                    return None;
+                }
+                resolved = Some(id);
+                continue;
+            }
+            let files = self.import_target_files(&anchor, binding);
+            let imported = match (fact.imported.as_deref(), member.as_deref()) {
+                (Some(name), suffix) => {
+                    append_import_member(name, suffix, binding.language.as_deref())
+                }
+                (None, Some(suffix)) => suffix.to_owned(),
+                (None, None) => {
+                    if !callable && files.len() == 1 {
+                        let path = self.interned_files[files[0] as usize].as_ref();
+                        if let Some(id) = self.file_nodes.get(path) {
+                            if resolved.is_some_and(|old| old != *id) {
+                                return None;
+                            }
+                            resolved = Some(*id);
+                        }
+                    }
+                    continue;
+                }
+            };
+            for file in files {
+                let module = self.import_file_modules.get(&file);
+                let bare = !imported.contains(['.', ':', char::from(92)]);
+                let canonical = module.map(|module| format!("{module}.{imported}"));
+                let ids = if bare && module.is_some() {
+                    canonical
+                        .as_deref()
+                        .and_then(|qualified| self.symbols_by_qualified.get(qualified))
+                        .map(SmallVec::as_slice)
+                } else {
+                    self.import_callable_names
+                        .get(&file)
+                        .and_then(|names| names.get(&imported))
+                        .map(Vec::as_slice)
+                };
+                if let Some(ids) = ids
+                    && let Some(id) = self.unique_import_target(
+                        ids,
+                        ImportTargetQuery {
+                            bare: !imported.contains(['.', ':', char::from(92)]),
+                            ..query
+                        },
+                    )
+                {
+                    if resolved.is_some_and(|old| old != id) {
+                        return None;
+                    }
+                    resolved = Some(id);
+                    continue;
+                }
+                let (exported, suffix) = imported
+                    .split_once('.')
+                    .map_or((imported.as_str(), None), |(name, rest)| (name, Some(rest)));
+                if let Some(exports) = self
+                    .export_imports
+                    .get(&file)
+                    .and_then(|names| names.get(exported))
+                {
+                    for start in exports {
+                        if let Some(next) = self
+                            .source_imports
+                            .get(&file)
+                            .and_then(|items| items.get(start))
+                        {
+                            pending.push((
+                                self.interned_files[file as usize].to_string(),
+                                next,
+                                suffix.map(str::to_owned),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        resolved
+    }
+
+    pub(super) fn resolve_exact_fallback(&self, name: &str, relation: &Relation) -> Option<Uuid> {
+        let ids = self.symbols_by_qualified.get(name)?;
+        self.unique_import_target(
+            ids,
+            ImportTargetQuery {
+                language: relation.language_str(),
+                callable: true,
+                proof: Some(relation),
+                bare: true,
+                source: &relation.location.file,
+                arity: None,
+            },
+        )
+    }
+
+    fn unique_import_target(&self, ids: &[Uuid], query: ImportTargetQuery<'_>) -> Option<Uuid> {
+        let ImportTargetQuery {
+            language,
+            callable,
+            proof,
+            bare,
+            source,
+            arity,
+        } = query;
+        let eligible = |id: &Uuid| {
+            if (language == Some("rust")
+                && proof
+                    .is_some_and(|relation| relation.relation_type == RelationType::Instantiates)
+                && !matches!(
+                    self.node_types.get(id),
+                    Some(NodeType::Struct | NodeType::Enum | NodeType::Class)
+                ))
+                || (self.import_private_cpp_ids.contains(id)
+                    && !self.member_method_ids.contains(id)
+                    && self.symbol_files.get(id).is_some_and(|file| {
+                        self.interned_files
+                            .get(*file as usize)
+                            .is_some_and(|path| path.as_ref() != source)
+                            && !self
+                                .lookup_file_id(source)
+                                .and_then(|source| self.cpp_visible_headers.get(&source))
+                                .is_some_and(|visible| visible.contains(file))
+                    }))
+                || self.import_binding_nodes.contains(id)
+                || self.external_stub_ids.contains(id)
+                || self.import_superseded_ids.contains(id)
+                || arity.is_some_and(|arity| {
+                    !self
+                        .import_callable_arities
+                        .get(id)
+                        .is_some_and(|(min, max)| *min <= arity && arity <= *max)
+                })
+                || (bare
+                    && (self.member_method_ids.contains(id)
+                        || self.import_lexical_ids.contains(id)))
+                || (callable && !self.is_callable_id(*id))
+                || (!callable
+                    && !matches!(
+                        self.node_types.get(id),
+                        Some(
+                            NodeType::Function
+                                | NodeType::Class
+                                | NodeType::Struct
+                                | NodeType::Enum
+                                | NodeType::Interface
+                                | NodeType::Module
+                                | NodeType::TypeAlias
+                        )
+                    ))
+            {
+                return false;
+            }
+            let actual = self
+                .symbol_files
+                .get(id)
+                .and_then(|file| self.import_file_languages.get(file))
+                .map(AsRef::as_ref);
+            !matches!((language,actual), (Some(expected),Some(actual)) if expected != actual && !(matches!(expected,"javascript"|"typescript") && matches!(actual,"javascript"|"typescript")))
+        };
+        if callable
+            && let Some(proof) = proof
+            && let Some(selected) = self.select_signature_candidate(ids, proof, eligible)
+        {
+            return selected;
+        }
+        let exact = proof
+            .filter(|_| arity.is_none())
+            .and_then(Relation::to_identity_discriminator_str)
+            .filter(|id| !id.is_empty());
+        let arguments = proof.and_then(Relation::argument_identity_discriminator_str);
+        let mut first = None;
+        let mut overloaded = false;
+        for id in ids.iter().filter(|id| eligible(id)) {
+            if first.is_some_and(|old| old != id) {
+                overloaded = true;
+            }
+            first = Some(id);
+        }
+        let matches = |id: &Uuid| {
+            eligible(id)
+                && exact.is_none_or(|identity| {
+                    self.method_identities.get(id).map(String::as_str) == Some(identity)
+                })
+                && !(exact.is_none()
+                    && overloaded
+                    && arguments.is_some_and(|arguments| {
+                        self.callable_parameters.get(id).map(String::as_str) != Some(arguments)
+                    }))
+        };
+        let mut parameters = None;
+        let mut same_parameters = true;
+        for id in ids.iter().filter(|id| matches(id)) {
+            let tuple = self.callable_parameters.get(id);
+            if tuple.is_none() || parameters.is_some_and(|previous| Some(previous) != tuple) {
+                same_parameters = false;
+            }
+            if let Some(tuple) = tuple {
+                parameters = Some(tuple);
+            }
+        }
+        let prefer_implementation = (exact.is_some() || arguments.is_some() || same_parameters)
+            && ids
+                .iter()
+                .any(|id| matches(id) && !self.declaration_ids.contains(id));
+        let mut result = None;
+        for id in ids {
+            if !matches(id) || (prefer_implementation && self.declaration_ids.contains(id)) {
+                continue;
+            }
+            if result.is_some_and(|old| old != *id) {
+                return None;
+            }
+            result = Some(*id);
+        }
+        result
+    }
+
+    /// Resolve physical ownership once, after every file has been indexed. The
+    /// queue follows explicit mod declarations, never repository symbol suffixes.
+    fn index_rust_module_owners(&mut self) {
+        self.rust_modules.parents.clear();
+        self.rust_modules.children.clear();
+        let mut candidates = Vec::new();
+        let mut incoming: FxHashMap<u32, FxHashSet<u32>> = FxHashMap::default();
+        let mut by_file: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
+        let mut roots = FxHashSet::default();
+        for (index, declaration) in self.rust_modules.declarations.iter().enumerate() {
+            let parent = Path::new(self.interned_files[declaration.file as usize].as_ref())
+                .parent()
+                .unwrap_or(Path::new(""));
+            let stem = join_path_normalized(parent, &declaration.target.path);
+            let mut targets = SmallVec::<[u32; 2]>::new();
+            for path in [format!("{stem}.rs"), format!("{stem}/mod.rs")] {
+                if let Some(files) = self.import_paths.get(&normalize_file_key(&path)) {
+                    for file in files {
+                        if self
+                            .import_file_languages
+                            .get(file)
+                            .is_some_and(|language| language.as_ref() == "rust")
+                            && !targets.contains(file)
+                        {
+                            targets.push(*file);
+                        }
+                    }
+                }
+            }
+            // Both layouts present is ambiguous even if one happens to declare
+            // the requested name. Absence of that name is not ownership proof.
+            if targets.len() != 1 {
+                continue;
+            }
+            let target = targets[0];
+            incoming.entry(target).or_default().insert(declaration.file);
+            by_file
+                .entry(declaration.file)
+                .or_default()
+                .push(candidates.len());
+            if !declaration.target.requires_parent {
+                roots.insert(declaration.file);
+            }
+            candidates.push((index, target));
+        }
+        let mut pending: Vec<_> = roots.into_iter().collect();
+        pending.sort_unstable();
+        let mut visited = FxHashSet::default();
+        while let Some(file) = pending.pop() {
+            if !visited.insert(file) {
+                continue;
+            }
+            let Some(items) = by_file.get(&file) else {
+                continue;
+            };
+            for item in items {
+                let (index, target) = candidates[*item];
+                let declaration = &self.rust_modules.declarations[index];
+                let namespace = declaration
+                    .qualified
+                    .rsplit_once("::")
+                    .map_or("", |(owner, _)| owner);
+                let owner = RustModuleOwner {
+                    file,
+                    namespace: namespace.into(),
+                    inline_depth: declaration.target.inline_depth,
+                };
+                let parents = self.rust_modules.parents.entry(target).or_default();
+                if !parents.contains(&owner) {
+                    parents.push(owner);
+                }
+                let children = self
+                    .rust_modules
+                    .children
+                    .entry(file)
+                    .or_default()
+                    .entry(declaration.qualified.clone())
+                    .or_default();
+                if !children.contains(&target) {
+                    children.push(target);
+                }
+                if incoming
+                    .get(&target)
+                    .is_some_and(|parents| parents.len() == 1)
+                {
+                    pending.push(target);
+                }
+            }
+        }
+    }
+
+    fn resolve_rust_parent_import(
+        &self,
+        anchor: &str,
+        binding: &RegisteredImport,
+        member: Option<&str>,
+        query: ImportTargetQuery<'_>,
+    ) -> Option<Uuid> {
+        let fact = &binding.fact;
+        let imported = fact.imported.as_deref()?;
+        let (file, mut prefix, mut inline_depth, remaining) =
+            if let Some(path) = fact.target_file.as_deref() {
+                (
+                    self.lookup_file_id(path)?,
+                    fact.module.as_deref().unwrap_or("").to_owned(),
+                    0,
+                    0,
+                )
+            } else {
+                let mut module = fact.module.as_deref()?;
+                let mut steps = 0;
+                while let Some(rest) = module.strip_prefix("super") {
+                    if !rest.is_empty() && !rest.starts_with("::") {
+                        break;
+                    }
+                    steps += 1;
+                    module = rest.strip_prefix("::").unwrap_or(rest);
+                }
+                if steps == 0 {
+                    return None;
+                }
+                (self.lookup_file_id(anchor)?, module.to_owned(), 0, steps)
+            };
+        let mut file = file;
+        // Physical steps have already had source inline owners subtracted by the
+        // producer. Subsequent parent proofs retain their own inline depth.
+        let relative = prefix.clone();
+        if remaining > 0 {
+            prefix.clear();
+            for _ in 0..remaining {
+                if inline_depth > 0 {
+                    prefix = prefix
+                        .rsplit_once("::")
+                        .map_or("", |(owner, _)| owner)
+                        .to_owned();
+                    inline_depth -= 1;
+                } else {
+                    let parents = self.rust_modules.parents.get(&file)?;
+                    if parents.len() != 1 {
+                        return None;
+                    }
+                    let owner = &parents[0];
+                    file = owner.file;
+                    prefix = owner.namespace.to_string();
+                    inline_depth = owner.inline_depth;
+                }
+            }
+            if !relative.is_empty() {
+                prefix = append_import_member(&prefix, Some(&relative), Some("rust"));
+                prefix = prefix.trim_start_matches("::").to_owned();
+            }
+        }
+        let name = if prefix.is_empty() {
+            imported.to_owned()
+        } else {
+            format!("{prefix}::{imported}")
+        };
+        let name = append_import_member(&name, member, Some("rust"));
+        self.resolve_rust_file_member(file, &name, query)
+    }
+
+    fn resolve_rust_file_member(
+        &self,
+        mut file: u32,
+        name: &str,
+        query: ImportTargetQuery<'_>,
+    ) -> Option<Uuid> {
+        let mut name = name.to_owned();
+        let mut visited = FxHashSet::default();
+        // Each iteration follows an indexed source module or shortens a path.
+        for _ in 0..2048 {
+            if !visited.insert((file, name.clone())) {
+                return None;
+            }
+            if let Some(ids) = self
+                .rust_modules
+                .members
+                .get(&file)
+                .and_then(|names| names.get(name.as_str()))
+            {
+                let bare = !name.contains("::");
+                if let Some(target) =
+                    self.unique_import_target(ids, ImportTargetQuery { bare, ..query })
+                {
+                    return Some(target);
+                }
+            }
+            let children = self.rust_modules.children.get(&file)?;
+            let mut offset = 0;
+            let mut selected = None;
+            while let Some(split) = name[offset..].find("::") {
+                let split = offset + split;
+                if let Some(targets) = children.get(&name[..split]) {
+                    if targets.len() != 1 {
+                        return None;
+                    }
+                    selected = Some((targets[0], split + 2));
+                    break;
+                }
+                offset = split + 2;
+            }
+            let (next, at) = selected?;
+            // Child file symbols keep their native module QName. Do not rebase
+            // declarations or derive identities from the import spelling.
+            file = next;
+            let suffix = &name[at..];
+            let module = Path::new(self.interned_files[file as usize].as_ref())
+                .file_stem()?
+                .to_str()?;
+            name = if module == "mod" {
+                name
+            } else {
+                // The full path often already matches the child's native QName;
+                // its local suffix is accepted only within this proven file.
+                let names = self.rust_modules.members.get(&file)?;
+                if names.contains_key(name.as_str()) {
+                    name
+                } else {
+                    suffix.to_owned()
+                }
+            };
+        }
+        None
+    }
+
+    fn import_target_files(&self, anchor: &str, binding: &RegisteredImport) -> SmallVec<[u32; 2]> {
+        let fact = &binding.fact;
+        let lang = binding.language.as_deref().unwrap_or("");
+        let mut paths = SmallVec::<[String; 2]>::new();
+        if let Some(file) = fact.target_file.as_deref() {
+            if file.ends_with('/') {
+                if let Some(ids) = self.import_paths.get(file) {
+                    return ids.iter().copied().collect();
+                }
+            }
+            paths.push(file.to_owned());
+        }
+        if let Some(module) = fact.module.as_deref() {
+            let parent = Path::new(anchor).parent().unwrap_or(Path::new(""));
+            if lang == "python" && module.starts_with('.') {
+                let dots = module.bytes().take_while(|b| *b == b'.').count();
+                let mut base = parent;
+                for _ in 1..dots {
+                    base = base.parent().unwrap_or(base);
+                }
+                paths.push(join_path_normalized(
+                    base,
+                    &module[dots..].replace('.', "/"),
+                ));
+            } else if module.starts_with("./")
+                || module.starts_with("../")
+                || (lang == "dart" && !module.contains(':'))
+            {
+                paths.push(join_path_normalized(parent, module));
+            }
+        }
+        let mut files = SmallVec::new();
+        for path in paths {
+            let trailing = normalize_file_key(&path);
+            if let Some(ids) = self.import_paths.get(&trailing) {
+                return ids.iter().copied().collect();
+            }
+            let mut candidates = Vec::new();
+            match lang {
+                "javascript" | "typescript" => {
+                    // A JS module spelling can select its TS source counterpart.
+                    let stem = trailing.strip_suffix(".js").unwrap_or(&trailing);
+                    for ext in [".js", ".mjs", ".ts", ".tsx", ".jsx"] {
+                        candidates.push(format!("{stem}{ext}"));
+                    }
+                    for ext in [".js", ".ts", ".tsx"] {
+                        candidates.push(format!("{trailing}/index{ext}"));
+                    }
+                }
+                "python" => {
+                    candidates.push(format!("{trailing}/__init__.py"));
+                    candidates.push(format!("{trailing}.py"));
+                }
+                "dart" => {
+                    candidates.push(format!("{trailing}.dart"));
+                }
+                "rust" => {
+                    candidates.push(format!("{trailing}.rs"));
+                    candidates.push(format!("{trailing}/mod.rs"));
+                }
+                _ => {}
+            }
+            for path in candidates {
+                if let Some(ids) = self.import_paths.get(&path) {
+                    for id in ids {
+                        if !files.contains(id) {
+                            files.push(*id);
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        files
+    }
+}
+
+fn append_import_member(prefix: &str, member: Option<&str>, language: Option<&str>) -> String {
+    let Some(member) = member.filter(|s| !s.is_empty()) else {
+        return prefix.into();
+    };
+    let separator = if matches!(language, Some("rust" | "cpp")) || prefix.contains("::") {
+        "::"
+    } else if prefix.contains('\\') {
+        "\\"
+    } else {
+        "."
+    };
+    format!("{prefix}{separator}{member}")
+}

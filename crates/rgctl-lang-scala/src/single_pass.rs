@@ -1,6 +1,7 @@
 //! Single-pass AST extraction for Scala (`ScopeStack` + `KindDispatchTable`).
 
 use crate::plugin::Plugin;
+use crate::semantics::{SourceNamespaces, declaration_name};
 use rgctl_plugin_api::*;
 use rgctl_plugin_api::{Error, Result};
 use rgctl_plugin_helpers::{
@@ -118,6 +119,8 @@ fn dispatch() -> &'static KindDispatchTable {
 struct PendingCall<'a> {
     node: Node<'a>,
     from_symbol_idx: usize,
+    object_receiver: Option<(usize, Node<'a>)>,
+    dispatch: Option<CallDispatch>,
 }
 
 enum Visit<'a> {
@@ -131,25 +134,23 @@ fn push_type_symbol(
     node: Node,
     source: &[u8],
     file_path: &str,
-    symbol_type: SymbolType,
-    kind_meta: &str,
-    scope_kind: ScopeKind,
-) -> bool {
+    namespaces: &SourceNamespaces,
+) -> Result<bool> {
+    let Some((symbol_type, kind_meta, scope_kind)) = crate::semantics::type_kind(node.kind())
+    else {
+        return Ok(false);
+    };
     let Some(name) = extract_name_from_node(node, source).ok().flatten() else {
-        return false;
+        return Ok(false);
     };
-    let owner = ctx
-        .scopes
-        .current_type()
-        .map(|t| t.qualified_prefix.clone());
-    let qn = match owner.as_deref() {
-        Some(o) => format!("{o}.{name}"),
-        None => name.clone(),
-    };
+    let (base_qn, origin) = declaration_name(ctx, &name);
+    let qn = namespaces.type_name(node, &name, base_qn)?;
     let mut sym = Symbol {
         name: name.clone(),
         symbol_type,
+        resolution_namespace: namespaces.package_namespace().map(Into::into),
         qualified_name: Some(qn.clone()),
+        qualified_name_origin: origin,
         location: node_to_location(node, file_path),
         signature: declaration_header_signature(node, source),
         return_type: None,
@@ -163,6 +164,11 @@ fn push_type_symbol(
         }),
         ..Default::default()
     };
+    sym.dispatch_kind = Some(if node.kind() == "trait_definition" {
+        DispatchTypeKind::Mixin
+    } else {
+        DispatchTypeKind::Class
+    });
     record_symbol_spans_from_source(&mut sym, node, source);
     ctx.symbols
         .push(rgctl_plugin_helpers::callable_identity::symbol(
@@ -179,7 +185,7 @@ fn push_type_symbol(
         node.end_byte(),
         true,
     );
-    true
+    Ok(true)
 }
 
 fn push_named_symbol(
@@ -189,22 +195,20 @@ fn push_named_symbol(
     file_path: &str,
     symbol_type: SymbolType,
     kind_meta: &str,
+    namespaces: &SourceNamespaces,
 ) {
     let Some(name) = extract_name_from_node(node, source).ok().flatten() else {
         return;
     };
-    let owner = ctx
-        .scopes
-        .current_type()
-        .map(|t| t.qualified_prefix.clone());
-    let qn = match owner.as_deref() {
-        Some(o) => format!("{o}.{name}"),
-        None => name.clone(),
-    };
+    let (qn, origin) = declaration_name(ctx, &name);
     let mut sym = Symbol {
         name,
         symbol_type,
+        resolution_namespace: (kind_meta != "package")
+            .then(|| namespaces.package_namespace().map(Into::into))
+            .flatten(),
         qualified_name: Some(qn),
+        qualified_name_origin: origin,
         location: node_to_location(node, file_path),
         signature: declaration_header_signature(node, source),
         return_type: None,
@@ -234,9 +238,12 @@ fn collect_scala_supertypes(node: Node, source: &[u8]) -> Vec<String> {
     let mut cursor = node.walk();
     let children: Vec<_> = node.children(&mut cursor).collect();
     for ch in children.into_iter().rev() {
-        stack.push(ch);
+        stack.push((ch, 0));
     }
-    while let Some(cur) = stack.pop() {
+    while let Some((cur, depth)) = stack.pop() {
+        if depth > AST_MAX_DEPTH {
+            continue;
+        }
         let kind = cur.kind();
         if matches!(
             kind,
@@ -246,7 +253,7 @@ fn collect_scala_supertypes(node: Node, source: &[u8]) -> Vec<String> {
         }
         if kind == "stable_type_identifier" {
             if let Ok(text) = cur.utf8_text(source) {
-                let simple = text.rsplit('.').next().unwrap_or(text).trim();
+                let simple = text.trim();
                 if !simple.is_empty() && !out.iter().any(|e| e == simple) {
                     out.push(simple.to_string());
                 }
@@ -265,7 +272,7 @@ fn collect_scala_supertypes(node: Node, source: &[u8]) -> Vec<String> {
         let mut c = cur.walk();
         let nested: Vec<_> = cur.children(&mut c).collect();
         for ch in nested.into_iter().rev() {
-            stack.push(ch);
+            stack.push((ch, depth + 1));
         }
     }
     out
@@ -287,7 +294,9 @@ pub fn extract_all_single_pass(
     let dispatch = dispatch();
 
     let mut ctx = SinglePassCtx::new(dispatch);
-    let mut lexical_targets = rgctl_plugin_api::LexicalCallTargets::new("scala");
+    let mut source_namespaces = SourceNamespaces::default();
+    let mut lexical_targets =
+        rgctl_plugin_api::LexicalCallTargets::with_semantics(&crate::semantics::SEMANTICS);
     let mut relations = Vec::new();
     let mut pending_calls: Vec<PendingCall<'_>> = Vec::new();
     let mut depth_warned = false;
@@ -320,6 +329,7 @@ pub fn extract_all_single_pass(
                 }
 
                 lexical_targets.observe(node, source);
+                source_namespaces.observe(node, source, &ctx)?;
                 let mask = rgctl_plugin_api::dispatch_lookup_tracked(dispatch, node.kind_id());
                 if mask.is_passive() {
                     for i in (0..node.child_count()).rev() {
@@ -333,83 +343,35 @@ pub fn extract_all_single_pass(
                 let mut pushed_scope = false;
 
                 match kind {
-                    "class_definition" => {
+                    "class_definition"
+                    | "object_definition"
+                    | "package_object"
+                    | "trait_definition"
+                    | "enum_definition"
+                    | "extension_definition" => {
                         pushed_scope = push_type_symbol(
                             &mut ctx,
                             node,
                             source,
                             &file_path_str,
-                            SymbolType::Class,
-                            "class",
-                            ScopeKind::Class,
-                        );
-                    }
-                    "object_definition" | "package_object" => {
-                        pushed_scope = push_type_symbol(
-                            &mut ctx,
-                            node,
-                            source,
-                            &file_path_str,
-                            SymbolType::Class,
-                            if kind == "package_object" {
-                                "package_object"
-                            } else {
-                                "object"
-                            },
-                            ScopeKind::Class,
-                        );
-                    }
-                    "trait_definition" => {
-                        pushed_scope = push_type_symbol(
-                            &mut ctx,
-                            node,
-                            source,
-                            &file_path_str,
-                            SymbolType::Interface,
-                            "trait",
-                            ScopeKind::Interface,
-                        );
-                    }
-                    "enum_definition" => {
-                        pushed_scope = push_type_symbol(
-                            &mut ctx,
-                            node,
-                            source,
-                            &file_path_str,
-                            SymbolType::Enum,
-                            "enum",
-                            ScopeKind::Enum,
-                        );
-                    }
-                    "extension_definition" => {
-                        pushed_scope = push_type_symbol(
-                            &mut ctx,
-                            node,
-                            source,
-                            &file_path_str,
-                            SymbolType::Class,
-                            "extension",
-                            ScopeKind::Class,
-                        );
+                            &source_namespaces,
+                        )?;
                     }
                     "given_definition" => {
                         if let Some(name) = extract_name_from_node(node, source).ok().flatten() {
-                            let owner = ctx
-                                .scopes
-                                .current_type()
-                                .map(|t| t.qualified_prefix.clone());
-                            let qn = match owner.as_deref() {
-                                Some(o) => format!("{o}.{name}"),
-                                None => name.clone(),
-                            };
+                            let (qn, origin) = declaration_name(&ctx, &name);
                             let mut sym = Symbol {
                                 name: name.clone(),
                                 symbol_type: SymbolType::Function,
+                                resolution_namespace: source_namespaces
+                                    .package_namespace()
+                                    .map(Into::into),
                                 qualified_name: Some(qn.clone()),
+                                qualified_name_origin: origin,
                                 location: node_to_location(node, &file_path_str),
                                 signature: declaration_header_signature(node, source),
                                 return_type: None,
-                                parameters: vec![],
+                                parameters: crate::semantics::parameters(node, source),
                                 fields: vec![],
                                 modifiers: vec![],
                                 documentation: None,
@@ -427,6 +389,10 @@ pub fn extract_all_single_pass(
                                     source,
                                     rgctl_plugin_helpers::callable_identity::Policy::Scala,
                                 ));
+                            if let Some(relation) = crate::semantics::callable_owner_relation(&ctx)
+                            {
+                                relations.push(relation);
+                            }
                             ctx.enter_scope(
                                 ScopeKind::Function,
                                 Some(name),
@@ -443,11 +409,14 @@ pub fn extract_all_single_pass(
                             let mut sym = Symbol {
                                 name: name.clone(),
                                 symbol_type: SymbolType::Function,
+                                resolution_namespace: source_namespaces
+                                    .package_namespace()
+                                    .map(Into::into),
                                 qualified_name: Some(qn.clone()),
                                 location: node_to_location(node, &file_path_str),
                                 signature: declaration_header_signature(node, source),
                                 return_type: None,
-                                parameters: vec![],
+                                parameters: crate::semantics::parameters(node, source),
                                 fields: vec![],
                                 modifiers: vec![],
                                 documentation: None,
@@ -465,6 +434,10 @@ pub fn extract_all_single_pass(
                                     source,
                                     rgctl_plugin_helpers::callable_identity::Policy::Scala,
                                 ));
+                            if let Some(relation) = crate::semantics::callable_owner_relation(&ctx)
+                            {
+                                relations.push(relation);
+                            }
                             ctx.enter_scope(
                                 ScopeKind::Function,
                                 Some(name),
@@ -484,28 +457,26 @@ pub fn extract_all_single_pass(
                             &file_path_str,
                             SymbolType::Module,
                             "package",
+                            &source_namespaces,
                         );
                     }
                     "function_definition" | "function_declaration" => {
                         if let Some(name) = extract_name_from_node(node, source).ok().flatten() {
-                            let owner = ctx
-                                .scopes
-                                .current_type()
-                                .map(|t| t.qualified_prefix.clone());
-                            let qn = match owner.as_deref() {
-                                Some(o) => format!("{o}.{name}"),
-                                None => name.clone(),
-                            };
+                            let (qn, origin) = declaration_name(&ctx, &name);
                             let loc = ((node.end_position().row - node.start_position().row) + 1)
                                 .max(1) as u32;
                             let mut sym = Symbol {
                                 name: name.clone(),
                                 symbol_type: SymbolType::Function,
+                                resolution_namespace: source_namespaces
+                                    .package_namespace()
+                                    .map(Into::into),
                                 qualified_name: Some(qn.clone()),
+                                qualified_name_origin: origin,
                                 location: node_to_location(node, &file_path_str),
                                 signature: declaration_header_signature(node, source),
                                 return_type: None,
-                                parameters: vec![],
+                                parameters: crate::semantics::parameters(node, source),
                                 fields: vec![],
                                 modifiers: vec![],
                                 documentation: None,
@@ -520,13 +491,25 @@ pub fn extract_all_single_pass(
                                 ..Default::default()
                             };
                             record_symbol_spans_from_source(&mut sym, node, source);
-                            ctx.symbols
-                                .push(rgctl_plugin_helpers::callable_identity::symbol(
-                                    sym,
-                                    node,
-                                    source,
-                                    rgctl_plugin_helpers::callable_identity::Policy::Scala,
-                                ));
+                            let mut sym = rgctl_plugin_helpers::callable_identity::symbol(
+                                sym,
+                                node,
+                                source,
+                                rgctl_plugin_helpers::callable_identity::Policy::Scala,
+                            );
+                            crate::dispatch::annotate_method(
+                                &ctx,
+                                node,
+                                source,
+                                source_namespaces.package_namespace(),
+                                &mut sym,
+                            );
+                            source_namespaces.local_identity(&ctx, &mut sym)?;
+                            ctx.symbols.push(sym);
+                            if let Some(relation) = crate::semantics::callable_owner_relation(&ctx)
+                            {
+                                relations.push(relation);
+                            }
                             ctx.enter_scope(
                                 ScopeKind::Function,
                                 Some(name),
@@ -563,11 +546,14 @@ pub fn extract_all_single_pass(
                         let mut sym = Symbol {
                             name: name.clone(),
                             symbol_type: SymbolType::Function,
+                            resolution_namespace: source_namespaces
+                                .package_namespace()
+                                .map(Into::into),
                             qualified_name: Some(qn.clone()),
                             location: node_to_location(node, &file_path_str),
                             signature: None,
                             return_type: None,
-                            parameters: vec![],
+                            parameters: crate::semantics::parameters(node, source),
                             fields: vec![],
                             modifiers: vec![],
                             documentation: None,
@@ -585,6 +571,9 @@ pub fn extract_all_single_pass(
                                 source,
                                 rgctl_plugin_helpers::callable_identity::Policy::Scala,
                             ));
+                        if let Some(relation) = crate::semantics::callable_owner_relation(&ctx) {
+                            relations.push(relation);
+                        }
                         ctx.enter_scope(
                             ScopeKind::Function,
                             Some(name),
@@ -608,6 +597,7 @@ pub fn extract_all_single_pass(
                             &file_path_str,
                             SymbolType::Variable,
                             kind,
+                            &source_namespaces,
                         );
                     }
                     "type_definition" => {
@@ -618,6 +608,7 @@ pub fn extract_all_single_pass(
                             &file_path_str,
                             SymbolType::TypeAlias,
                             "type",
+                            &source_namespaces,
                         );
                     }
                     "import_declaration" | "export_declaration" => {
@@ -635,6 +626,13 @@ pub fn extract_all_single_pass(
                             let mut sym = Symbol {
                                 name: full.clone(),
                                 symbol_type: SymbolType::Import,
+                                import_binding: crate::semantics::import_binding(node, source).map(
+                                    |mut binding| {
+                                        binding.scope_owner =
+                                            crate::semantics::import_scope_owner(&ctx);
+                                        binding
+                                    },
+                                ),
                                 qualified_name: Some(full),
                                 location: node_to_location(node, &file_path_str),
                                 signature: None,
@@ -764,12 +762,19 @@ pub fn extract_all_single_pass(
                     _ => {}
                 }
 
-                if SCALA_CALL_KINDS.contains(&kind) {
+                if SCALA_CALL_KINDS.contains(&kind) && crate::dispatch::is_call(node, source) {
                     if let Some(frame) = ctx.scopes.current_function() {
                         if let Some(idx) = frame.symbol_idx {
                             pending_calls.push(PendingCall {
                                 node,
                                 from_symbol_idx: idx,
+                                object_receiver: source_namespaces.object_receiver(node, source),
+                                dispatch: crate::dispatch::call_intent(
+                                    node,
+                                    source,
+                                    &ctx,
+                                    source_namespaces.package_namespace(),
+                                ),
                             });
                         }
                     }
@@ -827,20 +832,35 @@ pub fn extract_all_single_pass(
         }
     }
 
+    let value_visibility = lexical_targets.value_visibility();
+    let import_index = rgctl_plugin_api::ImportCallIndex::new(&ctx.symbols);
+    let import_visibility = lexical_targets.value_visibility();
+    let mut import_calls = Vec::new();
+    let call_file_index = CallFileIndex::new(file_path, &ctx.symbols);
     for pending in pending_calls {
         let identity_relation_start = relations.len();
         let Some(from_fn) = ctx.symbols.get(pending.from_symbol_idx) else {
             continue;
         };
-        push_call_relation_from(
+        push_call_relation_from_indexed(
             pending.node,
             source,
             file_path,
             &ctx.symbols,
+            &call_file_index,
             from_fn,
             "scala",
             &mut relations,
         );
+        if let Some(binding) = pending.object_receiver {
+            source_namespaces.bind_object_receiver(
+                binding,
+                pending.node,
+                source,
+                &value_visibility,
+                &mut relations[identity_relation_start..],
+            );
+        }
         rgctl_plugin_helpers::callable_identity::call(
             pending.node,
             source,
@@ -848,6 +868,33 @@ pub fn extract_all_single_pass(
             ctx.symbols.get(pending.from_symbol_idx),
             &mut relations[identity_relation_start..],
         );
+        crate::dispatch::normalize_call_location(
+            pending.node,
+            source,
+            &mut relations[identity_relation_start..],
+        );
+        if let Some(dispatch) = pending.dispatch {
+            for relation in &mut relations[identity_relation_start..] {
+                if relation.relation_type == RelationType::Calls {
+                    if dispatch.kind == DispatchKind::NamedParent {
+                        relation.explicit_generic_arity = None;
+                    }
+                    relation.to_identity_discriminator = None;
+                    relation.inferred_callable_owner = false;
+                    relation.indirect_call = false;
+                    relation.dispatch = Some(Box::new(dispatch.clone()));
+                }
+            }
+        }
+        if let Some(import_call) =
+            crate::semantics::import_call(&import_index, &import_visibility, pending.node, source)
+        {
+            for (offset, relation) in relations[identity_relation_start..].iter().enumerate() {
+                if relation.relation_type == RelationType::Calls {
+                    import_calls.push((identity_relation_start + offset, import_call.clone()));
+                }
+            }
+        }
     }
 
     rgctl_plugin_helpers::callable_identity::finish(
@@ -857,9 +904,16 @@ pub fn extract_all_single_pass(
     );
 
     lexical_targets.apply(file_path, &ctx.symbols, &mut relations);
+    for (index, import_call) in import_calls {
+        if let Some(relation) = relations.get_mut(index) {
+            if !relation.indirect_call {
+                relation.import_call = Some(Box::new(import_call));
+            }
+        }
+    }
+
     Ok(ExtractAllResult::from_parts(ctx.symbols, relations))
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

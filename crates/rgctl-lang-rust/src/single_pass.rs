@@ -114,6 +114,7 @@ fn rust_dispatch() -> &'static KindDispatchTable {
 struct PendingCall<'a> {
     node: Node<'a>,
     from_symbol_idx: usize,
+    module: Option<String>,
 }
 
 enum Visit<'a> {
@@ -141,9 +142,11 @@ pub fn extract_all_single_pass(
     let dispatch = rust_dispatch();
 
     let mut ctx = SinglePassCtx::new(dispatch);
-    let mut lexical_targets = rgctl_plugin_api::LexicalCallTargets::new("rust");
+    let mut lexical_targets =
+        rgctl_plugin_api::LexicalCallTargets::with_semantics(&crate::semantics::SEMANTICS);
     let mut relations = Vec::new();
     let mut pending_calls: Vec<PendingCall<'_>> = Vec::new();
+    let mut import_owners: Vec<(usize, usize)> = Vec::new();
     let mut depth_warned = false;
 
     let mut stack = vec![Visit::Pre(root, 0)];
@@ -232,19 +235,14 @@ pub fn extract_all_single_pass(
                             ctx.scopes.push(frame);
                             pushed_scope = true;
                         } else {
-                            let impl_ty = ctx.scopes.current_type().and_then(|f| {
-                                if f.kind == ScopeKind::Impl {
-                                    f.name.clone()
-                                } else {
-                                    None
-                                }
-                            });
-                            let sym = plugin.extract_function(
-                                node,
-                                source,
-                                &file_path_str,
-                                impl_ty.as_deref(),
-                            )?;
+                            let impl_ty = crate::semantics::impl_receiver(&ctx.scopes);
+                            let mut sym =
+                                plugin.extract_function(node, source, &file_path_str, impl_ty)?;
+                            crate::semantics::qualify_declaration(
+                                &mut sym,
+                                &ctx.scopes,
+                                module_prefix.as_deref(),
+                            );
                             let params = sym.parameters.len() as u32;
                             let loc = ((node.end_position().row - node.start_position().row) + 1)
                                 .max(1) as u32;
@@ -273,8 +271,13 @@ pub fn extract_all_single_pass(
                         }
                     }
                     "struct_item" => {
-                        let sym =
+                        let mut sym =
                             plugin.extract_type_definition(node, source, &file_path_str, false)?;
+                        crate::semantics::qualify_declaration(
+                            &mut sym,
+                            &ctx.scopes,
+                            module_prefix.as_deref(),
+                        );
                         let name = sym.name.clone();
                         let qn = sym.qualified_name.clone().unwrap_or_else(|| name.clone());
                         ctx.symbols.push(sym);
@@ -289,8 +292,13 @@ pub fn extract_all_single_pass(
                         pushed_scope = true;
                     }
                     "enum_item" => {
-                        let sym =
+                        let mut sym =
                             plugin.extract_type_definition(node, source, &file_path_str, true)?;
+                        crate::semantics::qualify_declaration(
+                            &mut sym,
+                            &ctx.scopes,
+                            module_prefix.as_deref(),
+                        );
                         let name = sym.name.clone();
                         let qn = sym.qualified_name.clone().unwrap_or_else(|| name.clone());
                         ctx.symbols.push(sym);
@@ -305,11 +313,23 @@ pub fn extract_all_single_pass(
                         pushed_scope = true;
                     }
                     "use_declaration" => {
+                        let owner = crate::semantics::lexical_owner(&ctx.scopes)
+                            .and_then(|frame| frame.symbol_idx);
+                        let start = ctx.symbols.len();
                         ctx.symbols
                             .extend(extract_use_symbols(node, source, &file_path_str));
+                        if let Some(owner) = owner {
+                            import_owners
+                                .extend((start..ctx.symbols.len()).map(|index| (index, owner)));
+                        }
                     }
                     "mod_item" => {
-                        if let Some(m) = extract_mod_symbol(node, source, &file_path_str) {
+                        if let Some(mut m) = extract_mod_symbol(node, source, &file_path_str) {
+                            crate::semantics::qualify_declaration(
+                                &mut m,
+                                &ctx.scopes,
+                                module_prefix.as_deref(),
+                            );
                             let name = m.name.clone();
                             let qn = m.qualified_name.clone().unwrap_or_else(|| name.clone());
                             ctx.symbols.push(m);
@@ -330,7 +350,10 @@ pub fn extract_all_single_pass(
                             node,
                             source,
                             &file_path_str,
-                            module_prefix.as_deref(),
+                            crate::semantics::declaration_prefix(
+                                &ctx.scopes,
+                                module_prefix.as_deref(),
+                            ),
                         ));
                         if ctx.symbols.len() > before {
                             let trait_sym = &ctx.symbols[before];
@@ -369,7 +392,13 @@ pub fn extract_all_single_pass(
                                     .and_then(|n| n.utf8_text(source).ok().map(str::to_string))
                             });
                         let name = ty.clone();
-                        let qn = ty.unwrap_or_default();
+                        let qn = crate::extract_depth::qualify_with_module(
+                            crate::semantics::declaration_prefix(
+                                &ctx.scopes,
+                                module_prefix.as_deref(),
+                            ),
+                            ty.as_deref().unwrap_or_default(),
+                        );
                         ctx.enter_scope(
                             ScopeKind::Impl,
                             name,
@@ -381,12 +410,23 @@ pub fn extract_all_single_pass(
                         pushed_scope = true;
                     }
                     "type_item" => {
-                        if let Some(t) = extract_type_item(node, source, &file_path_str) {
+                        if let Some(mut t) = extract_type_item(node, source, &file_path_str) {
+                            crate::semantics::qualify_declaration(
+                                &mut t,
+                                &ctx.scopes,
+                                module_prefix.as_deref(),
+                            );
                             ctx.symbols.push(t);
                         }
                     }
                     "macro_definition" => {
-                        if let Some(m) = extract_macro_definition(node, source, &file_path_str) {
+                        if let Some(mut m) = extract_macro_definition(node, source, &file_path_str)
+                        {
+                            crate::semantics::qualify_declaration(
+                                &mut m,
+                                &ctx.scopes,
+                                module_prefix.as_deref(),
+                            );
                             ctx.symbols.push(m);
                         }
                     }
@@ -444,6 +484,11 @@ pub fn extract_all_single_pass(
                     pending_calls.push(PendingCall {
                         node,
                         from_symbol_idx: idx,
+                        module: ctx
+                            .scopes
+                            .current_module()
+                            .map(|owner| owner.qualified_prefix.clone())
+                            .or_else(|| module_prefix.clone()),
                     });
                 }
 
@@ -511,7 +556,11 @@ pub fn extract_all_single_pass(
     }
 
     // Flush calls with the complete symbol list (forward-reference safe).
+    let dispatch = crate::dispatch::DispatchIndex::new(root, source, &mut ctx.symbols);
     let call_file_index = CallFileIndex::new(file_path, &ctx.symbols);
+    let callable_owners = crate::semantics::CallableOwners::new(&ctx.symbols);
+    let imports = ImportCallIndex::new(&ctx.symbols);
+    let visibility = lexical_targets.value_visibility();
     for pending in pending_calls {
         let identity_relation_start = relations.len();
         let Some(from_fn) = ctx.symbols.get(pending.from_symbol_idx) else {
@@ -527,11 +576,31 @@ pub fn extract_all_single_pass(
             "rust",
             &mut relations,
         );
+        crate::semantics::annotate_import_call(
+            pending.node,
+            source,
+            &imports,
+            &visibility,
+            &mut relations[identity_relation_start..],
+        );
+        callable_owners.qualify_call(
+            pending.node,
+            source,
+            from_fn,
+            pending.module.as_deref(),
+            &mut relations[identity_relation_start..],
+        );
         rgctl_plugin_helpers::callable_identity::call(
             pending.node,
             source,
             rgctl_plugin_helpers::callable_identity::Policy::Rust,
             ctx.symbols.get(pending.from_symbol_idx),
+            &mut relations[identity_relation_start..],
+        );
+        dispatch.annotate(
+            pending.node,
+            source,
+            from_fn,
             &mut relations[identity_relation_start..],
         );
     }
@@ -550,6 +619,24 @@ pub fn extract_all_single_pass(
         &mut relations,
     );
 
+    // Finalized callable discriminators distinguish source owners such as trait
+    // implementations without using declaration positions in binding identity.
+    for (index, owner) in import_owners {
+        let owner = &ctx.symbols[owner];
+        let qualified = owner.qualified_name.as_deref().unwrap_or(&owner.name);
+        let identity = match owner
+            .identity_discriminator_str()
+            .filter(|value| !value.is_empty())
+        {
+            Some(discriminator) => format!("{qualified}\u{1f}{discriminator}"),
+            None => qualified.to_owned(),
+        };
+        if let Some(binding) = &mut ctx.symbols[index].import_binding {
+            binding.scope_owner = Some(identity.into_boxed_str());
+        }
+    }
+
     lexical_targets.apply(file_path, &ctx.symbols, &mut relations);
+    crate::constructors::finish(&ctx.symbols, &mut relations);
     Ok(ExtractAllResult::from_parts(ctx.symbols, relations))
 }

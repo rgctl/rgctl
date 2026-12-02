@@ -80,6 +80,7 @@ fn swift_dispatch() -> &'static KindDispatchTable {
 struct PendingCall<'a> {
     node: Node<'a>,
     from_symbol_idx: usize,
+    lexical_owner: Option<Box<str>>,
 }
 
 enum Visit<'a> {
@@ -143,17 +144,50 @@ fn swift_attribute_name<'a>(node: Node, source: &'a [u8]) -> Option<&'a str> {
     (!name.is_empty()).then_some(name)
 }
 
+/// Swift's grammar can put the preceding binary expression inside the final
+/// call node (left() + self.right()). Only its right operand is the callee;
+/// the left call remains a separate invocation visited by the normal DFS.
+fn swift_call_target(call: Node<'_>) -> Option<Node<'_>> {
+    let mut target = call
+        .child_by_field_name("function")
+        .or_else(|| call.named_child(0))?;
+    for _ in 0..AST_MAX_DEPTH {
+        if let Some(rhs) = target.child_by_field_name("rhs") {
+            target = rhs;
+        } else {
+            return Some(target);
+        }
+    }
+    None
+}
+
+/// The pinned grammar parses reserved `defer { ... }` as a bare call with
+/// exactly one trailing closure. It executes that closure on scope exit;
+/// ordinary calls that receive closures do not prove callback execution.
+fn swift_defer_body<'tree>(call: Node<'tree>, source: &[u8]) -> Option<Node<'tree>> {
+    let mut cursor = call.walk();
+    let mut children = call
+        .named_children(&mut cursor)
+        .filter(|node| !matches!(node.kind(), "comment" | "multiline_comment"));
+    let head = children.next()?;
+    if head.kind() != "simple_identifier" || head.utf8_text(source).ok()? != "defer" {
+        return None;
+    }
+    let suffix = children.next()?;
+    if children.next().is_some() || suffix.kind() != "call_suffix" {
+        return None;
+    }
+    let mut cursor = suffix.walk();
+    let mut children = suffix
+        .named_children(&mut cursor)
+        .filter(|node| !matches!(node.kind(), "comment" | "multiline_comment"));
+    let body = children.next()?;
+    (children.next().is_none() && body.kind() == "lambda_literal").then_some(body)
+}
+
 /// Callee name for a `call_expression` — member segment, not the receiver.
 fn swift_call_callee(node: Node, source: &[u8]) -> Option<String> {
-    let nav = node.child_by_field_name("function").or_else(|| {
-        let mut c = node.walk();
-        node.children(&mut c).find(|ch| {
-            matches!(
-                ch.kind(),
-                "navigation_expression" | "member_expression" | "prefix_expression"
-            )
-        })
-    });
+    let nav = swift_call_target(node);
 
     if let Some(nav) = nav {
         // Prefer `navigation_suffix` / member segment directly (avoid LIFO DFS that
@@ -260,33 +294,60 @@ fn is_first_inheritance_specifier(parent: Node, spec: Node) -> bool {
     false
 }
 
+/// Resolve a source type through lexical namespaces, without global suffix guesses.
+fn lexical_type<'a>(
+    name: &str,
+    owner: Option<&str>,
+    types: &'a std::collections::HashMap<String, DispatchTypeKind>,
+) -> Option<&'a str> {
+    let mut scope = owner;
+    for _ in 0..AST_MAX_DEPTH {
+        if let Some(prefix) = scope {
+            let qualified = format!("{prefix}.{name}");
+            if let Some((key, _)) = types.get_key_value(&qualified) {
+                return Some(key);
+            }
+            scope = prefix.rsplit_once('.').map(|(parent, _)| parent);
+        } else {
+            return types.get_key_value(name).map(|(key, _)| key.as_str());
+        }
+    }
+    None
+}
+
+fn override_capability(
+    node: Node<'_>,
+    source: &[u8],
+    visibility: SymbolVisibility,
+) -> OverrideCapability {
+    let modifiers = node
+        .named_children(&mut node.walk())
+        .find(|child| child.kind() == "modifiers")
+        .and_then(|child| child.utf8_text(source).ok())
+        .unwrap_or("");
+    let has = |keyword: &str| modifiers.split_whitespace().any(|word| word == keyword);
+    let eligible = visibility != SymbolVisibility::Private && !has("static");
+    OverrideCapability {
+        class: eligible && has("override"),
+        interface: eligible,
+        inheritable: eligible && !has("final"),
+    }
+}
+
 fn swift_call_type_hint(
     call: Node,
     source: &[u8],
-    symbols: &[Symbol],
+    types: &std::collections::HashSet<&str>,
     from_fn: &Symbol,
     callee: &str,
 ) -> (Option<String>, Option<String>, bool) {
     let enclosing_owner = from_fn.qualified_name.as_deref().and_then(|qn| {
         let (prefix, _) = qn.rsplit_once('.')?;
-        let is_type = symbols.iter().any(|s| {
-            matches!(
-                s.symbol_type,
-                SymbolType::Class | SymbolType::Struct | SymbolType::Interface | SymbolType::Enum
-            ) && (s.qualified_name.as_deref() == Some(prefix) || s.name == prefix)
-        });
+        let is_type = types.contains(prefix);
         is_type.then(|| prefix.to_string())
     });
 
-    let nav = call.child_by_field_name("function").or_else(|| {
-        let mut c = call.walk();
-        call.children(&mut c).find(|ch| {
-            matches!(
-                ch.kind(),
-                "navigation_expression" | "member_expression" | "simple_identifier" | "identifier"
-            )
-        })
-    });
+    let nav = swift_call_target(call);
 
     let recv_text = nav.and_then(|n| {
         if matches!(n.kind(), "navigation_expression" | "member_expression") {
@@ -343,15 +404,7 @@ fn swift_call_type_hint(
                     );
                 }
             }
-            if symbols.iter().any(|s| {
-                matches!(
-                    s.symbol_type,
-                    SymbolType::Class
-                        | SymbolType::Struct
-                        | SymbolType::Interface
-                        | SymbolType::Enum
-                ) && (s.name == r || s.qualified_name.as_deref() == Some(r))
-            }) {
+            if types.contains(r) {
                 return (Some(r.to_string()), Some(format!("{r}.{callee}")), false);
             }
             (None, None, false)
@@ -514,9 +567,13 @@ pub fn extract_all_single_pass(
     let dispatch = swift_dispatch();
 
     let mut ctx = SinglePassCtx::new(dispatch);
-    let mut lexical_targets = rgctl_plugin_api::LexicalCallTargets::new("swift");
+    let mut lexical_targets =
+        rgctl_plugin_api::LexicalCallTargets::with_semantics(&crate::semantics::SEMANTICS);
     let mut relations = Vec::new();
     let mut pending_calls: Vec<PendingCall<'_>> = Vec::new();
+    let mut closure_symbols = std::collections::HashMap::new();
+    let mut parameter_origins = std::collections::HashMap::new();
+    let mut result_contexts = std::collections::HashMap::new();
     let mut depth_warned = false;
 
     let mut stack = vec![Visit::Pre(root, 0)];
@@ -643,13 +700,43 @@ pub fn extract_all_single_pass(
                             ..Default::default()
                         };
                         record_symbol_spans_from_source(&mut sym, node, source);
-                        ctx.symbols
-                            .push(rgctl_plugin_helpers::callable_identity::symbol(
-                                sym,
-                                node,
-                                source,
-                                rgctl_plugin_helpers::callable_identity::Policy::Swift,
-                            ));
+                        let mut sym = rgctl_plugin_helpers::callable_identity::symbol(
+                            sym,
+                            node,
+                            source,
+                            rgctl_plugin_helpers::callable_identity::Policy::Swift,
+                        );
+                        sym.dispatch_owner = owner.as_deref().map(Into::into);
+                        sym.override_capability = Some(
+                            if ctx.scopes.current_function().is_some()
+                                || matches!(kind, "init_declaration" | "deinit_declaration")
+                            {
+                                OverrideCapability::NONE
+                            } else {
+                                override_capability(node, source, sym.visibility)
+                            },
+                        );
+                        sym.callable_signature = Some(Box::new(
+                            crate::semantics::callable_signature(node, source, &sym),
+                        ));
+                        for parameter in node
+                            .named_children(&mut node.walk())
+                            .filter(|child| child.kind() == "parameter")
+                        {
+                            if let Some(name) = parameter
+                                .named_children(&mut parameter.walk())
+                                .filter(|child| child.kind() == "simple_identifier")
+                                .last()
+                            {
+                                if let Ok(text) = name.utf8_text(source) {
+                                    parameter_origins.insert(
+                                        (ctx.symbols.len(), text),
+                                        (name.start_byte(), name.end_byte()),
+                                    );
+                                }
+                            }
+                        }
+                        ctx.symbols.push(sym);
                         ctx.enter_scope(
                             ScopeKind::Function,
                             Some(name),
@@ -748,6 +835,23 @@ pub fn extract_all_single_pass(
                                 ..Default::default()
                             };
                             record_symbol_spans_from_source(&mut sym, node, source);
+                            for parameter in node
+                                .named_children(&mut node.walk())
+                                .filter(|child| child.kind() == "parameter")
+                            {
+                                if let Some(name) = parameter
+                                    .named_children(&mut parameter.walk())
+                                    .filter(|child| child.kind() == "simple_identifier")
+                                    .last()
+                                {
+                                    if let Ok(text) = name.utf8_text(source) {
+                                        parameter_origins.insert(
+                                            (ctx.symbols.len(), text),
+                                            (name.start_byte(), name.end_byte()),
+                                        );
+                                    }
+                                }
+                            }
                             ctx.symbols.push(sym);
                         }
                     }
@@ -787,13 +891,36 @@ pub fn extract_all_single_pass(
                             ..Default::default()
                         };
                         record_symbol_spans_from_source(&mut sym, node, source);
-                        ctx.symbols
-                            .push(rgctl_plugin_helpers::callable_identity::symbol(
-                                sym,
-                                node,
-                                source,
-                                rgctl_plugin_helpers::callable_identity::Policy::Swift,
-                            ));
+                        let mut sym = rgctl_plugin_helpers::callable_identity::symbol(
+                            sym,
+                            node,
+                            source,
+                            rgctl_plugin_helpers::callable_identity::Policy::Swift,
+                        );
+                        sym.dispatch_owner = owner.as_deref().map(Into::into);
+                        sym.override_capability =
+                            Some(override_capability(node, source, sym.visibility));
+                        sym.callable_signature = Some(Box::new(
+                            crate::semantics::callable_signature(node, source, &sym),
+                        ));
+                        for parameter in node
+                            .named_children(&mut node.walk())
+                            .filter(|child| child.kind() == "parameter")
+                        {
+                            if let Some(name) = parameter
+                                .named_children(&mut parameter.walk())
+                                .filter(|child| child.kind() == "simple_identifier")
+                                .last()
+                            {
+                                if let Ok(text) = name.utf8_text(source) {
+                                    parameter_origins.insert(
+                                        (ctx.symbols.len(), text),
+                                        (name.start_byte(), name.end_byte()),
+                                    );
+                                }
+                            }
+                        }
+                        ctx.symbols.push(sym);
                     }
                     "protocol_property_declaration" => {
                         if let Some(name) = property_decl_name(node, source)
@@ -836,6 +963,7 @@ pub fn extract_all_single_pass(
                         }
                     }
                     "lambda_literal" => {
+                        closure_symbols.insert(node.id(), ctx.symbols.len());
                         let owner = ctx
                             .scopes
                             .current_function()
@@ -872,13 +1000,33 @@ pub fn extract_all_single_pass(
                             ..Default::default()
                         };
                         record_symbol_spans_from_source(&mut sym, node, source);
-                        ctx.symbols
-                            .push(rgctl_plugin_helpers::callable_identity::symbol(
-                                sym,
-                                node,
-                                source,
-                                rgctl_plugin_helpers::callable_identity::Policy::Swift,
-                            ));
+                        let mut sym = rgctl_plugin_helpers::callable_identity::symbol(
+                            sym,
+                            node,
+                            source,
+                            rgctl_plugin_helpers::callable_identity::Policy::Swift,
+                        );
+                        sym.callable_signature = Some(Box::new(
+                            crate::semantics::callable_signature(node, source, &sym),
+                        ));
+                        for parameter in node
+                            .named_children(&mut node.walk())
+                            .filter(|child| child.kind() == "parameter")
+                        {
+                            if let Some(name) = parameter
+                                .named_children(&mut parameter.walk())
+                                .filter(|child| child.kind() == "simple_identifier")
+                                .last()
+                            {
+                                if let Ok(text) = name.utf8_text(source) {
+                                    parameter_origins.insert(
+                                        (ctx.symbols.len(), text),
+                                        (name.start_byte(), name.end_byte()),
+                                    );
+                                }
+                            }
+                        }
+                        ctx.symbols.push(sym);
                         ctx.enter_scope(
                             ScopeKind::Function,
                             Some(name),
@@ -914,6 +1062,23 @@ pub fn extract_all_single_pass(
                                 ..Default::default()
                             };
                             record_symbol_spans_from_source(&mut sym, node, source);
+                            for parameter in node
+                                .named_children(&mut node.walk())
+                                .filter(|child| child.kind() == "parameter")
+                            {
+                                if let Some(name) = parameter
+                                    .named_children(&mut parameter.walk())
+                                    .filter(|child| child.kind() == "simple_identifier")
+                                    .last()
+                                {
+                                    if let Ok(text) = name.utf8_text(source) {
+                                        parameter_origins.insert(
+                                            (ctx.symbols.len(), text),
+                                            (name.start_byte(), name.end_byte()),
+                                        );
+                                    }
+                                }
+                            }
                             ctx.symbols.push(sym);
                         }
                     }
@@ -997,15 +1162,8 @@ pub fn extract_all_single_pass(
                                     {
                                         // Raw-value backing type on an enum (`enum Code: Int`), not conformance.
                                     } else {
-                                        let target_known_protocol = ctx.symbols.iter().any(|s| {
-                                            s.symbol_type == SymbolType::Interface
-                                                && (s.name == target
-                                                    || s.qualified_name.as_deref()
-                                                        == Some(target.as_str()))
-                                        });
                                         let rel_ty = if matches!(decl_meta, "class" | "actor")
                                             && is_first_inheritance_specifier(parent, node)
-                                            && !target_known_protocol
                                         {
                                             RelationType::Extends
                                         } else {
@@ -1039,6 +1197,10 @@ pub fn extract_all_single_pass(
                             pending_calls.push(PendingCall {
                                 node,
                                 from_symbol_idx: idx,
+                                lexical_owner: ctx
+                                    .scopes
+                                    .current_type()
+                                    .map(|frame| frame.qualified_prefix.as_str().into()),
                             });
                         }
                     }
@@ -1097,6 +1259,23 @@ pub fn extract_all_single_pass(
                         }
                         "control_transfer_statement" => {
                             let text = node.utf8_text(source).unwrap_or("").trim_start();
+                            if text.starts_with("return") {
+                                if let Some(signature) = ctx
+                                    .scopes
+                                    .current_function()
+                                    .and_then(|frame| frame.symbol_idx)
+                                    .and_then(|index| ctx.symbols.get(index))
+                                    .and_then(|symbol| symbol.callable_signature.as_deref())
+                                {
+                                    if let Some(ty) = &signature.return_type {
+                                        for child in node.named_children(&mut node.walk()) {
+                                            if child.kind() == "call_expression" {
+                                                result_contexts.insert(child.id(), ty.clone());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
                             if text.starts_with("return") || text.starts_with("throw") {
                                 ctx.scopes.note_return();
                             }
@@ -1117,11 +1296,116 @@ pub fn extract_all_single_pass(
         }
     }
 
+    let dispatch_types: std::collections::HashMap<String, DispatchTypeKind> = ctx
+        .symbols
+        .iter()
+        .filter(|symbol| {
+            matches!(
+                symbol.symbol_type,
+                SymbolType::Class | SymbolType::Struct | SymbolType::Enum | SymbolType::Interface
+            )
+        })
+        .filter_map(|symbol| {
+            symbol.qualified_name.as_ref().map(|name| {
+                (
+                    name.clone(),
+                    if symbol.symbol_type == SymbolType::Interface {
+                        DispatchTypeKind::Interface
+                    } else {
+                        DispatchTypeKind::Class
+                    },
+                )
+            })
+        })
+        .collect();
+    // Resolve only source-written direct clauses. Hierarchy traversal belongs to
+    // the shared resolver, not this language adapter.
+    for relation in &mut relations {
+        if !matches!(
+            relation.relation_type,
+            RelationType::Extends | RelationType::Implements
+        ) {
+            continue;
+        }
+        let namespace = relation.from.rsplit_once('.').map(|(owner, _)| owner);
+        if let Some(target) = lexical_type(&relation.to, namespace, &dispatch_types) {
+            relation.to = target.to_owned();
+            relation.to_qualified_hint = Some(target.to_owned());
+            if dispatch_types.get(target) == Some(&DispatchTypeKind::Interface) {
+                relation.heritage_kind = Some(HeritageKind::Interface);
+                if dispatch_types.get(&relation.from) != Some(&DispatchTypeKind::Interface) {
+                    relation.relation_type = RelationType::Implements;
+                }
+            } else {
+                relation.heritage_kind = Some(HeritageKind::Class);
+            }
+        }
+    }
+    let value_visibility = lexical_targets.value_visibility();
+    let type_names: std::collections::HashSet<&str> = ctx
+        .symbols
+        .iter()
+        .filter(|symbol| {
+            matches!(
+                symbol.symbol_type,
+                SymbolType::Class | SymbolType::Struct | SymbolType::Interface | SymbolType::Enum
+            )
+        })
+        .flat_map(|symbol| {
+            std::iter::once(symbol.name.as_str()).chain(symbol.qualified_name.as_deref())
+        })
+        .collect();
+    let typed_calls =
+        crate::semantics::Calls::new(&ctx.symbols, &parameter_origins, &value_visibility);
+    let mut functions_by_name: std::collections::HashMap<&str, Vec<(usize, &Symbol)>> =
+        std::collections::HashMap::new();
+    for (index, symbol) in ctx.symbols.iter().enumerate() {
+        if symbol.symbol_type == SymbolType::Function {
+            functions_by_name
+                .entry(&symbol.name)
+                .or_default()
+                .push((index, symbol));
+        }
+    }
+    let mut private_calls = Vec::new();
     for pending in pending_calls {
         let identity_relation_start = relations.len();
         let Some(from_fn) = ctx.symbols.get(pending.from_symbol_idx) else {
             continue;
         };
+        if let Some(body) = swift_defer_body(pending.node, source) {
+            // Lambdas were indexed during the same bounded walk. Preserve their
+            // existing identity, and never emit a call to the reserved keyword.
+            let Some(target) = closure_symbols
+                .get(&body.id())
+                .and_then(|&index| ctx.symbols.get(index))
+            else {
+                continue;
+            };
+            let mut relation = Relation {
+                from: from_fn
+                    .qualified_name
+                    .as_deref()
+                    .unwrap_or(&from_fn.name)
+                    .into(),
+                to: target
+                    .qualified_name
+                    .as_deref()
+                    .unwrap_or(&target.name)
+                    .into(),
+                relation_type: RelationType::Calls,
+                location: node_to_location(pending.node, &file_path_str),
+                from_identity_discriminator: from_fn.identity_discriminator.clone(),
+                to_identity_discriminator: target.identity_discriminator.clone(),
+                language: Some(std::borrow::Cow::Borrowed("swift")),
+                lexical_callable_target: true,
+                exact_callable_resolution: true,
+                ..Default::default()
+            };
+            record_call_site_spans(&mut relation, pending.node);
+            relations.push(relation);
+            continue;
+        }
         let Some(callee) = swift_call_callee(pending.node, source) else {
             // Fallback for grammars that expose a `function` field.
             push_call_relation_from(
@@ -1140,18 +1424,13 @@ pub fn extract_all_single_pass(
             .clone()
             .unwrap_or_else(|| from_fn.name.clone());
         let (to_type_hint, to_qualified_hint, inferred_owner) =
-            swift_call_type_hint(pending.node, source, &ctx.symbols, from_fn, &callee);
-        let same_file: Vec<_> = ctx
-            .symbols
-            .iter()
-            .filter(|s| {
-                s.name == callee
-                    && s.symbol_type == SymbolType::Function
-                    && s.location.file == file_path_str
-            })
-            .collect();
-        let to = match same_file.as_slice() {
-            [only]
+            swift_call_type_hint(pending.node, source, &type_names, from_fn, &callee);
+        let same_file = functions_by_name
+            .get(callee.as_str())
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let to = match same_file {
+            [(_, only)]
                 if to_type_hint.as_deref().is_none_or(|hint_ty| {
                     let Some(qn) = only.qualified_name.as_deref() else {
                         return true;
@@ -1180,7 +1459,74 @@ pub fn extract_all_single_pass(
             inferred_callable_owner: inferred_owner,
             ..Default::default()
         };
+        let call_target = swift_call_target(pending.node);
+        let receiver = call_target
+            .filter(|node| matches!(node.kind(), "navigation_expression" | "member_expression"))
+            .and_then(|node| {
+                node.child_by_field_name("target")
+                    .or_else(|| node.named_child(0))
+            })
+            .and_then(|node| node.utf8_text(source).ok())
+            .map(str::trim);
+        if let (Some(receiver), Some(owner)) = (receiver, pending.lexical_owner.as_deref()) {
+            let kind = match receiver {
+                "super" => Some(DispatchKind::Parent),
+                "self" | "Self" => Some(DispatchKind::SelfReceiver),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                rel.dispatch = Some(Box::new(CallDispatch {
+                    kind,
+                    owner: owner.into(),
+                    selector: None,
+                }));
+            }
+        }
+        if rel.dispatch.is_none() {
+            if let Some(receiver) = call_target
+                .filter(|node| matches!(node.kind(), "navigation_expression" | "member_expression"))
+                .and_then(|node| {
+                    node.child_by_field_name("target")
+                        .or_else(|| node.named_child(0))
+                })
+            {
+                if let Some(evidence) =
+                    typed_calls.receiver_type(receiver, source, pending.from_symbol_idx)
+                {
+                    if evidence.type_parameters.is_empty() {
+                        let name = evidence
+                            .spelling
+                            .split('<')
+                            .next()
+                            .unwrap_or(&evidence.spelling)
+                            .trim_matches(['?', '!'])
+                            .trim();
+                        let owner =
+                            lexical_type(name, pending.lexical_owner.as_deref(), &dispatch_types)
+                                .unwrap_or(name);
+                        rel.dispatch = Some(Box::new(CallDispatch {
+                            kind: DispatchKind::Receiver,
+                            owner: owner.into(),
+                            selector: None,
+                        }));
+                    }
+                }
+            }
+        }
+        rel.call_signature = Some(Box::new(typed_calls.signature(
+            pending.node,
+            source,
+            pending.from_symbol_idx,
+            result_contexts.get(&pending.node.id()).cloned(),
+        )));
         record_call_site_spans(&mut rel, pending.node);
+        if let Some(target) = call_target {
+            rel.location.start_line = target.start_position().row + 1;
+            rel.location.start_column = target.start_position().column;
+            rel.call_site_start_byte = Some(target.start_byte() as u32);
+            rel.call_site_byte_len =
+                u16::try_from(pending.node.end_byte() - target.start_byte()).ok();
+        }
         relations.push(rel);
         rgctl_plugin_helpers::callable_identity::call(
             pending.node,
@@ -1189,6 +1535,20 @@ pub fn extract_all_single_pass(
             ctx.symbols.get(pending.from_symbol_idx),
             &mut relations[identity_relation_start..],
         );
+        // A private top-level declaration is file-local even if another file
+        // has the same native QName. Retain only this proven bare-call target;
+        // the lexical binding pass below can still reject value shadowing.
+        if let [(target_index, target)] = same_file {
+            if target.visibility == SymbolVisibility::Private
+                && target.qualified_name.as_deref() == Some(target.name.as_str())
+                && call_target.is_some_and(|node| node.kind() == "simple_identifier")
+            {
+                private_calls.extend(
+                    (identity_relation_start..relations.len())
+                        .map(|relation_index| (relation_index, *target_index)),
+                );
+            }
+        }
     }
 
     rgctl_plugin_helpers::callable_identity::finish(
@@ -1198,9 +1558,27 @@ pub fn extract_all_single_pass(
     );
 
     lexical_targets.apply(file_path, &ctx.symbols, &mut relations);
+    for (relation_index, target_index) in private_calls {
+        let relation = &mut relations[relation_index];
+        let target = &ctx.symbols[target_index];
+        // A winning value binding clears/retargets the original proof. Restore
+        // file locality only when that exact private declaration still wins.
+        if !relation.indirect_call
+            && relation.dispatch.is_none()
+            && relation.to_type_hint.is_none()
+            && relation
+                .to_qualified_hint
+                .as_deref()
+                .unwrap_or(&relation.to)
+                == target.qualified_name.as_deref().unwrap_or(&target.name)
+            && relation.to_identity_discriminator_str() == target.identity_discriminator_str()
+            && relation.to_identity_discriminator.is_some()
+        {
+            relation.lexical_callable_target = true;
+        }
+    }
     Ok(ExtractAllResult::from_parts(ctx.symbols, relations))
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

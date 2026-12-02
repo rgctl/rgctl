@@ -1,0 +1,348 @@
+//! cpp ownership and lexical-binding policy. Syntax-specific rules live here.
+use rgctl_plugin_api::{CallNamespace, LanguageSemantics, no_additional_bindings};
+pub(crate) static SEMANTICS: LanguageSemantics = LanguageSemantics {
+    dispatch_policy: rgctl_plugin_api::DispatchPolicy::CppLeftmost,
+    version: 5,
+    ..LanguageSemantics::new("cpp", CallNamespace::Values, true, no_additional_bindings)
+};
+
+// Import visibility is established once at the declaration during extraction;
+// call resolution uses the resulting per-file interval index, never AST parents.
+fn binding_scope(node: tree_sitter::Node<'_>) -> Option<(u32, u32)> {
+    let mut parent = node.parent();
+    while let Some(scope) = parent {
+        if matches!(
+            scope.kind(),
+            "source_file"
+                | "program"
+                | "compilation_unit"
+                | "translation_unit"
+                | "namespace_definition"
+                | "namespace_declaration"
+                | "file_scoped_namespace_declaration"
+                | "declaration_list"
+                | "field_declaration_list"
+                | "template_body"
+                | "class_body"
+                | "block"
+                | "compound_statement"
+                | "do_block"
+        ) {
+            return Some((
+                u32::try_from(node.end_byte()).ok()?,
+                u32::try_from(scope.end_byte()).ok()?,
+            ));
+        }
+        parent = scope.parent();
+    }
+    None
+}
+
+pub(crate) fn import_binding(
+    node: tree_sitter::Node<'_>,
+    source: &[u8],
+) -> Option<Box<rgctl_plugin_api::ImportBinding>> {
+    let text = node
+        .utf8_text(source)
+        .ok()?
+        .trim()
+        .trim_end_matches(';')
+        .trim();
+    let (local, target, imported) = if node.kind() == "namespace_alias_definition" {
+        let (left, right) = text.strip_prefix("namespace ")?.split_once('=')?;
+        (left.trim(), right.trim().trim_start_matches("::"), None)
+    } else {
+        let target = text.strip_prefix("using ")?.trim();
+        let target = target
+            .strip_prefix("typename ")
+            .unwrap_or(target)
+            .trim_start_matches("::");
+        if target.starts_with("namespace ") || target.starts_with("enum ") || target.contains('=') {
+            return None;
+        }
+        let (_, name) = target.rsplit_once("::")?;
+        (name.trim(), target, Some(name.trim()))
+    };
+    if local.is_empty() || target.is_empty() {
+        return None;
+    }
+    let module = if imported.is_some() {
+        target.rsplit_once("::").map(|(module, _)| module.into())
+    } else {
+        Some(target.into())
+    };
+    Some(Box::new(rgctl_plugin_api::ImportBinding {
+        local: local.into(),
+        target: target.into(),
+        module,
+        imported: imported.map(Into::into),
+        scope: binding_scope(node),
+        ..Default::default()
+    }))
+}
+
+/// Preserve the actual source callee before generic receiver inference can replace
+/// it. Both the import and lexical value lookups are indexed once per file.
+pub(crate) fn import_call(
+    index: &rgctl_plugin_api::ImportCallIndex<'_>,
+    visibility: &rgctl_plugin_api::BindingVisibility,
+    node: tree_sitter::Node<'_>,
+    source: &[u8],
+) -> Option<rgctl_plugin_api::ImportCall> {
+    let callee = node
+        .child_by_field_name("function")
+        .or_else(|| node.child_by_field_name("name"))
+        .or_else(|| node.named_child(0))?;
+    let text = callee.utf8_text(source).ok()?.trim();
+    let text = text.trim_start_matches("::");
+    let (local, member) = text
+        .split_once("::")
+        .map_or((text, None), |(local, member)| {
+            (local.trim(), Some(member.trim()))
+        });
+    let at = u32::try_from(node.start_byte()).ok()?;
+    if visibility.binding_at(local, node.start_byte()).is_some() {
+        return None;
+    }
+    index.select(local, member, at)
+}
+
+/// Stable source declaration owner for binding identity; visibility coordinates
+/// are deliberately excluded. Canonical overload facets distinguish callables.
+pub(crate) fn import_scope_owner(ctx: &rgctl_plugin_api::SinglePassCtx) -> Option<Box<str>> {
+    let frame = [
+        ctx.scopes.current_function(),
+        ctx.scopes.current_type(),
+        ctx.scopes.current_module(),
+    ]
+    .into_iter()
+    .flatten()
+    .max_by_key(|frame| frame.depth)?;
+    if frame.qualified_prefix.is_empty() {
+        return None;
+    }
+    let mut owner = frame.qualified_prefix.clone();
+    if let Some(symbol) = frame.symbol_idx.and_then(|index| ctx.symbols.get(index)) {
+        if let Some(namespace) = symbol.resolution_namespace.as_deref() {
+            if !owner
+                .strip_prefix(namespace)
+                .is_some_and(|suffix| suffix.starts_with('.'))
+            {
+                owner = format!("{namespace}.{owner}");
+            }
+        }
+        if let Some(identity) = symbol
+            .identity_discriminator_str()
+            .filter(|identity| !identity.is_empty())
+        {
+            owner.push('\u{1f}');
+            owner.push_str(identity);
+        }
+    }
+    Some(owner.into_boxed_str())
+}
+
+/// Runtime evidence travels with the existing bounded AST walk. Lexical scopes
+/// still describe declarations; captures execute in their enclosing owner,
+/// whereas a separate callable body owns its own potential runtime calls.
+#[derive(Clone, Copy)]
+pub(crate) struct ExecutionContext {
+    pub(crate) evaluated: bool,
+    pub(crate) owner: Option<usize>,
+}
+
+impl ExecutionContext {
+    pub(crate) const ROOT: Self = Self {
+        evaluated: true,
+        owner: None,
+    };
+
+    pub(crate) fn at_node(mut self, node: tree_sitter::Node<'_>, source: &[u8]) -> Self {
+        // The pinned grammar models the operator-expression form as a call
+        // with the reserved noexcept head, while specifiers have a noexcept
+        // node. Both forms have an unevaluated operand.
+        let noexcept_expression = node.kind() == "call_expression"
+            && node.child_by_field_name("function").is_some_and(|head| {
+                head.kind() == "identifier" && head.utf8_text(source).ok() == Some("noexcept")
+            });
+        if matches!(node.kind(), "sizeof_expression" | "decltype" | "noexcept")
+            || noexcept_expression
+        {
+            self.evaluated = false;
+        }
+        self
+    }
+
+    /// Reset only at an actual body. In particular, lambda capture initializers
+    /// inherit both evaluation state and owner from the enclosing expression.
+    pub(crate) fn for_child(
+        self,
+        parent: tree_sitter::Node<'_>,
+        child: tree_sitter::Node<'_>,
+        callable_owner: Option<usize>,
+    ) -> Self {
+        match parent.kind() {
+            "lambda_expression" => {
+                if parent.child_by_field_name("body") == Some(child) {
+                    Self {
+                        evaluated: true,
+                        owner: callable_owner,
+                    }
+                } else {
+                    self
+                }
+            }
+            "function_definition" => Self {
+                evaluated: self.evaluated || parent.child_by_field_name("body") == Some(child),
+                owner: callable_owner.or(self.owner),
+            },
+            "template_declaration" if callable_owner.is_some() => Self {
+                owner: callable_owner,
+                ..self
+            },
+            _ => self,
+        }
+    }
+}
+
+/// Public split extraction already has a complete declaration list. Bind AST
+/// declaration starts once rather than scanning all function ranges per call.
+pub(crate) struct FunctionOwners {
+    starts: std::collections::HashMap<usize, usize>,
+    locations: std::collections::HashMap<(usize, usize), usize>,
+}
+
+impl FunctionOwners {
+    pub(crate) fn new(symbols: &[rgctl_plugin_api::Symbol]) -> Self {
+        let mut starts = std::collections::HashMap::new();
+        let mut locations = std::collections::HashMap::new();
+        for (index, symbol) in symbols.iter().enumerate() {
+            if matches!(
+                symbol.symbol_type,
+                rgctl_plugin_api::SymbolType::Function | rgctl_plugin_api::SymbolType::Method
+            ) {
+                if let Some(start) = symbol.start_byte {
+                    starts.entry(start as usize).or_insert(index);
+                } else {
+                    // Older callers may supply source locations without the
+                    // optional byte spans. Their declaration starts are still
+                    // indexed once rather than searched at every invocation.
+                    locations
+                        .entry((symbol.location.start_line, symbol.location.start_column))
+                        .or_insert(index);
+                }
+            }
+        }
+        Self { starts, locations }
+    }
+
+    pub(crate) fn at(&self, node: tree_sitter::Node<'_>) -> Option<usize> {
+        if matches!(
+            node.kind(),
+            "function_definition" | "lambda_expression" | "template_declaration"
+        ) {
+            self.starts.get(&node.start_byte()).copied().or_else(|| {
+                let start = node.start_position();
+                self.locations.get(&(start.row + 1, start.column)).copied()
+            })
+        } else {
+            None
+        }
+    }
+}
+
+struct LambdaOwner {
+    qualified: String,
+    next: usize,
+}
+
+/// Per-file anonymous declaration state. Numeric source-symbol indices are
+/// transient lookup keys only: persisted names use canonical owner identity.
+#[derive(Default)]
+pub(crate) struct LambdaIdentities {
+    callables: Vec<Option<LambdaOwner>>,
+    other_owners: std::collections::HashMap<String, LambdaOwner>,
+}
+
+impl LambdaIdentities {
+    pub(crate) fn next(
+        &mut self,
+        owner: Option<usize>,
+        symbols: &[rgctl_plugin_api::Symbol],
+        scopes: &rgctl_plugin_api::ScopeStack,
+    ) -> (String, String) {
+        let state = if let Some((index, symbol)) =
+            owner.and_then(|index| symbols.get(index).map(|symbol| (index, symbol)))
+        {
+            if self.callables.len() <= index {
+                self.callables.resize_with(index + 1, || None);
+            }
+            self.callables[index].get_or_insert_with(|| LambdaOwner {
+                qualified: canonical_lambda_owner(symbol),
+                next: 0,
+            })
+        } else {
+            // Non-callable namespace/type initializers share that logical
+            // owner; file identity is supplied by the graph's ordinary ID salt.
+            let qualified = scopes.qualified_name_sep("", "::");
+            let qualified = qualified.trim_end_matches(':').to_owned();
+            self.other_owners
+                .entry(qualified.clone())
+                .or_insert_with(|| LambdaOwner { qualified, next: 0 })
+        };
+        let name = format!("{}{}", "$lambda$", state.next);
+        state.next += 1;
+        let qualified = if state.qualified.is_empty() {
+            name.clone()
+        } else {
+            format!("{}::{name}", state.qualified)
+        };
+        (name, qualified)
+    }
+}
+
+fn canonical_lambda_owner(symbol: &rgctl_plugin_api::Symbol) -> String {
+    let qualified = symbol.qualified_name.as_deref().unwrap_or(&symbol.name);
+    // A recursively generated owner is already escaped. Re-escaping it at every
+    // nesting level would inflate the same prefix repeatedly.
+    let mut result = if symbol.qualified_name_origin
+        == rgctl_plugin_api::QualifiedNameOrigin::Lexical
+        && symbol.name.starts_with("$lambda$")
+    {
+        qualified.to_owned()
+    } else {
+        escape_lambda_owner(qualified)
+    };
+    if let Some(identity) = symbol
+        .identity_discriminator_str()
+        .filter(|identity| !identity.is_empty())
+    {
+        result.push_str("$overload$");
+        append_hex(&mut result, identity.as_bytes());
+    }
+    result
+}
+
+/// Injective escaping keeps source operator punctuation and discriminator
+/// delimiters out of the synthesized namespace syntax. It uses no positions,
+/// source text hashes, compiler-dependent hashing, or parameter spelling.
+fn escape_lambda_owner(owner: &str) -> String {
+    let mut result = String::with_capacity(owner.len());
+    for byte in owner.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b':') {
+            result.push(char::from(byte));
+        } else {
+            result.push('$');
+            append_hex(&mut result, &[byte]);
+        }
+    }
+    result
+}
+
+fn append_hex(output: &mut String, bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for byte in bytes {
+        output.push(char::from(HEX[usize::from(byte >> 4)]));
+        output.push(char::from(HEX[usize::from(byte & 15)]));
+    }
+}

@@ -17,7 +17,7 @@
     "expression": "SkipWrapper",
     "for_cond": "SkipWrapper",
     "for_expr": "CfgStatement",
-    "for_intro": "SkipWrapper",
+    "for_intro": "AstSkeleton",
     "for_object_expr": "SkipWrapper",
     "for_tuple_expr": "SkipWrapper",
     "full_splat": "SkipWrapper",

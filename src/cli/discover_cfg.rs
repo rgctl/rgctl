@@ -240,6 +240,7 @@ pub fn preload_file_sources(
 }
 
 struct CfgWorkContext<'a> {
+    registry: Option<&'a rgctl_registry::LanguageRegistry>,
     functions: &'a [Node],
     columnar: Option<&'a ColumnarGraphMmap>,
     repo_root: &'a Path,
@@ -267,13 +268,35 @@ fn alias_uuid_for(file_path: &str, function_name: &str, code_hash: &str) -> Opti
 
 /// Analyze all repository functions in parallel with per-file streaming reads and bounded
 /// channel persistence into [`AnalysisStorage`] and [`StreamingCfgPdgArchiveWriter`].
-pub fn run_cfg_analysis_batch(
+/// Analyze using the same registry that selected each native extraction plugin.
+pub fn run_cfg_analysis_batch_with_registry(
     functions: &[Node],
     node_store: Option<&SnapshotNodeStore>,
     storage: &AnalysisStorage,
     repo_root: &Path,
     options: CfgAnalysisOptions,
     file_sources: Option<&FileSourceCache>,
+    registry: &rgctl_registry::LanguageRegistry,
+) -> CfgAnalysisBatchResult {
+    run_cfg_analysis_batch_impl(
+        functions,
+        node_store,
+        storage,
+        repo_root,
+        options,
+        file_sources,
+        Some(registry),
+    )
+}
+
+fn run_cfg_analysis_batch_impl(
+    functions: &[Node],
+    node_store: Option<&SnapshotNodeStore>,
+    storage: &AnalysisStorage,
+    repo_root: &Path,
+    options: CfgAnalysisOptions,
+    file_sources: Option<&FileSourceCache>,
+    registry: Option<&rgctl_registry::LanguageRegistry>,
 ) -> CfgAnalysisBatchResult {
     let cache = load_incremental_cache(storage, repo_root);
     let columnar = if functions.is_empty() {
@@ -426,6 +449,7 @@ pub fn run_cfg_analysis_batch(
     let timing_ref = timing_log.as_ref();
 
     let ctx = CfgWorkContext {
+        registry,
         functions,
         columnar,
         repo_root,
@@ -819,7 +843,21 @@ fn process_file_group(
             .collect();
     };
 
-    let parsed = ParsedSourceFile::parse(&group.language, source.as_bytes()).ok();
+    let semantics = ctx
+        .registry
+        .and_then(|registry| {
+            registry
+                .get_plugin_for_file_with_source(Path::new(&group.file_path), source.as_bytes())
+                .ok()
+        })
+        .and_then(|plugin| plugin.semantics());
+    let parsed = match semantics {
+        Some(semantics) => {
+            ParsedSourceFile::parse_with_semantics(&group.language, source.as_bytes(), semantics)
+        }
+        None => ParsedSourceFile::parse(&group.language, source.as_bytes()),
+    }
+    .ok();
     let file_locals: FxHashMap<(usize, String), HashMap<String, String>> = parsed
         .as_ref()
         .map(|p| {
@@ -1371,7 +1409,6 @@ fn try_full_incremental_shortcut(
         ..CfgAnalysisBatchResult::default()
     })
 }
-
 #[cfg(test)]
 mod overload_cache_tests {
     use super::*;

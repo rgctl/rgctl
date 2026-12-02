@@ -2,7 +2,9 @@
 
 use super::args::OutputFormat;
 use super::context::CliContext;
-use super::discover_cfg::{CfgAnalysisOptions, FileSourceCache, run_cfg_analysis_batch};
+use super::discover_cfg::{
+    CfgAnalysisOptions, FileSourceCache, run_cfg_analysis_batch_with_registry,
+};
 use super::discover_limits::{DiscoverLimits, check_memory_budget};
 use super::discover_output::{DiscoverArtifacts, build_discover_response};
 use super::stage_profile::{DiscoverStageReport, secs};
@@ -865,7 +867,7 @@ pub(crate) fn run_full_analysis(
         };
 
         let archive_path = CfgPdgArchive::default_path(store);
-        let batch = run_cfg_analysis_batch(
+        let batch = run_cfg_analysis_batch_with_registry(
             &functions,
             Some(cold.store()),
             &storage,
@@ -880,6 +882,7 @@ pub(crate) fn run_full_analysis(
                 archive_output: Some((archive_path.clone(), graph_digest.clone())),
             },
             file_sources.as_ref(),
+            registry.as_ref(),
         );
         let success_count = batch.success_count;
         let error_count = batch.error_count;

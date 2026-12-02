@@ -5,21 +5,28 @@
 
 mod ast_handlers;
 mod call_extraction;
+mod dispatch;
 mod error;
 mod go_call_bindings;
+mod imports;
 mod kind_dispatch;
 mod lexical_call_targets;
 mod parser_pool;
 mod registrar;
 mod scope_stack;
+mod semantics;
+mod signature;
 mod single_pass;
 
 pub use ast_handlers::{AstHandlerTable, HandlerMask};
+pub use imports::{ImportArityCallIndex, ImportCallIndex};
 pub use kind_dispatch::{KindDispatchOnce, KindDispatchTable, MAX_KIND_ID};
 pub use parser_pool::{
     parse_with_pool, set_capture_last_tree, take_last_parsed_tree, with_thread_local_parser,
 };
 pub use scope_stack::{ScopeComplexity, ScopeFrame, ScopeKind, ScopeStack};
+pub use semantics::{BindingObserver, CallNamespace, LanguageSemantics, no_additional_bindings};
+pub use signature::*;
 pub use single_pass::{
     COMPLEXITY_META_KEY, SinglePassCtx, ast_coverage_track_enabled, attach_complexity,
     complexity_from_metadata, coverage_handler_entries, coverage_tables_from_manifest,
@@ -33,12 +40,14 @@ pub use call_extraction::{
     TS_CALL_KINDS, callee_name, containing_function, containing_function_from_scope,
     infer_param_type_from_signature, infer_python_method_target, kotlin_call_callee,
     push_call_relation, push_call_relation_from, push_call_relation_from_indexed,
-    push_call_relation_scoped, ruby_call_callee, ruby_call_unresolved, walk_calls,
+    push_call_relation_from_indexed_head, push_call_relation_scoped, ruby_call_callee,
+    ruby_call_unresolved, walk_calls,
 };
 
+pub use dispatch::*;
 pub use error::{Error, Result};
-pub use go_call_bindings::GoCallBindings;
-pub use lexical_call_targets::LexicalCallTargets;
+pub use go_call_bindings::{GoBindingRole, GoCallBindings};
+pub use lexical_call_targets::{BindingVisibility, LexicalBinding, LexicalCallTargets};
 pub use registrar::ConfigFormatRegistrar;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -98,6 +107,21 @@ pub struct Symbol {
 
     /// Fully qualified name including module/namespace path
     pub qualified_name: Option<String>,
+
+    /// Language-normalized source import binding; aliases retain declaration nodes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_binding: Option<Box<ImportBinding>>,
+
+    /// Child-module file stem relative to the declaring file directory, proven
+    /// by an out-of-line declaration.
+    /// The declaring file owns this child; `.rs` versus `/mod.rs` is resolved
+    /// against extracted files. Inline or path-attributed modules leave it unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub module_target: Option<Box<ModuleTarget>>,
+
+    /// Authoritative language namespace used for resolution without renaming declarations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution_namespace: Option<Box<str>>,
 
     /// Provenance used to preserve native owners across logical-path rebasing.
     #[serde(default, skip_serializing_if = "QualifiedNameOrigin::is_native")]
@@ -170,6 +194,22 @@ pub struct Symbol {
     /// Generic type-parameter arity when non-zero.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generic_arity: Option<u8>,
+
+    /// Typed applicability facts; never part of stable declaration identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub callable_signature: Option<Box<CallableSignature>>,
+
+    /// Language-owned participation in override contracts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_capability: Option<OverrideCapability>,
+
+    /// Source type role when the storage node kind is less specific (e.g. mixin).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_kind: Option<DispatchTypeKind>,
+
+    /// Exact declaring type when the callable QName encodes a trait/interface role.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_owner: Option<Box<str>>,
 
     /// True when an earlier dynamic definition is superseded by a later redefinition in the same scope.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -326,6 +366,9 @@ impl Default for Symbol {
             name: String::new(),
             symbol_type: SymbolType::Variable,
             qualified_name: None,
+            import_binding: None,
+            module_target: None,
+            resolution_namespace: None,
             qualified_name_origin: QualifiedNameOrigin::Native,
             location: SourceLocation {
                 file: String::new(),
@@ -352,6 +395,10 @@ impl Default for Symbol {
             override_owner: None,
             parameter_identity: None,
             generic_arity: None,
+            callable_signature: None,
+            override_capability: None,
+            dispatch_kind: None,
+            dispatch_owner: None,
             superseded_definition: false,
             language: None,
             complexity: None,
@@ -497,6 +544,62 @@ pub struct Field {
     pub visibility: Option<String>,
 }
 
+/// Proven physical-file relationship of an out-of-line source module.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModuleTarget {
+    /// File stem relative to the declaring file directory; extension is unresolved.
+    pub path: Box<str>,
+    /// Inline module owners between the declaring file root and this declaration.
+    pub inline_depth: u16,
+    /// The declaring file's child-directory convention requires proof that it is
+    /// itself out of line, rather than an arbitrary standalone crate-root file.
+    pub requires_parent: bool,
+}
+
+/// A language-owned import binding. Paths retain their language spelling;
+/// shared resolution resolves them against indexed source files.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportBinding {
+    /// Name visible at the use site (alias, imported member, or module prefix).
+    pub local: Box<str>,
+    /// Original qualified symbol, type, namespace, or module URI; searchable.
+    pub target: Box<str>,
+    /// Source module specifier, e.g. ./left.js, .left, or a Go package path.
+    pub module: Option<Box<str>>,
+    /// Original imported member; None denotes a namespace/type/module prefix.
+    pub imported: Option<Box<str>>,
+    /// Callable arity selected by language import syntax, e.g. Elixir only:.
+    pub arity: Option<u16>,
+    /// Optional repository-relative declaring file known from language syntax.
+    pub target_file: Option<Box<str>>,
+    /// Lexical visibility range in source bytes; None denotes file scope.
+    pub scope: Option<(u32, u32)>,
+    /// Stable lexical declaration owner, independent of offsets and body text.
+    pub scope_owner: Option<Box<str>>,
+    /// This binding is exported under local, e.g. an ECMAScript re-export.
+    pub exported: bool,
+    /// Type-only imports cannot supply runtime call bindings.
+    pub type_only: bool,
+    /// An explicit show filter exists, even when its intersection is empty.
+    #[serde(default)]
+    pub has_show: bool,
+    /// Explicit namespace-prefix member filters.
+    pub show: Vec<Box<str>>,
+    pub hide: Vec<Box<str>>,
+}
+
+/// Source coordinates select a binding; they never enter declaration identity.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportCall {
+    /// A visible import cannot uniquely supply this member; block generic fallback.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unresolved: bool,
+    pub binding_start: u32,
+    pub local: Box<str>,
+    /// Member suffix when called through a namespace/type/module prefix.
+    pub member: Option<Box<str>>,
+}
+
 /// A relationship between symbols (calls, uses, implements, extends, etc.)
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Relation {
@@ -505,6 +608,10 @@ pub struct Relation {
 
     /// Target symbol identifier
     pub to: String,
+
+    /// Exact source import binding selected before graph resolution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_call: Option<Box<ImportCall>>,
 
     /// Relationship type
     pub relation_type: RelationType,
@@ -522,6 +629,10 @@ pub struct Relation {
     /// if the hint doesn't resolve.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to_qualified_hint: Option<String>,
+
+    /// Language-authorized exact fallback, e.g. PHP namespace-to-global function lookup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_qualified_hint: Option<Box<str>>,
 
     /// Provenance of a generated target namespace, used when rebasing cached facts.
     #[serde(default, skip_serializing_if = "QualifiedNameOrigin::is_native")]
@@ -557,6 +668,10 @@ pub struct Relation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to_identity_discriminator: Option<Box<str>>,
 
+    /// The target identity was proven by an exact lexical source binding.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub lexical_callable_target: bool,
+
     /// Conservative literal/formal argument type tuple `(int,String)` at a call site.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub argument_identity_discriminator: Option<Box<str>>,
@@ -572,6 +687,18 @@ pub struct Relation {
     /// Explicit type-argument arity at a generic call site (e.g. `foo::<A, B>()`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explicit_generic_arity: Option<u8>,
+
+    /// Source call evidence, independent of speculative target identities.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_signature: Option<Box<CallSignature>>,
+
+    /// Syntax-proven receiver or explicit parent/trait selection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch: Option<Box<CallDispatch>>,
+
+    /// Source hierarchy role, independent of the persisted relation spelling.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heritage_kind: Option<HeritageKind>,
 }
 
 /// Intern common language IDs to `'static` borrows so `Relation.language` allocates zero heap bytes.
@@ -702,6 +829,7 @@ impl Default for Relation {
         Self {
             from: String::new(),
             to: String::new(),
+            import_call: None,
             relation_type: RelationType::Calls,
             location: SourceLocation {
                 file: String::new(),
@@ -712,6 +840,7 @@ impl Default for Relation {
             },
             metadata: serde_json::Value::Null,
             to_qualified_hint: None,
+            fallback_qualified_hint: None,
             to_qualified_hint_origin: QualifiedNameOrigin::Native,
             indirect_call: false,
             to_type_hint: None,
@@ -720,10 +849,14 @@ impl Default for Relation {
             language: None,
             from_identity_discriminator: None,
             to_identity_discriminator: None,
+            lexical_callable_target: false,
             argument_identity_discriminator: None,
             exact_callable_resolution: false,
             inferred_callable_owner: false,
             explicit_generic_arity: None,
+            call_signature: None,
+            dispatch: None,
+            heritage_kind: None,
         }
     }
 }
@@ -892,6 +1025,11 @@ pub trait LanguagePlugin: Send + Sync {
 
     /// TreeSitter grammar for this language (if available)
     fn grammar(&self) -> Option<tree_sitter::Language>;
+
+    /// Executable language-owned ownership and binding rules.
+    fn semantics(&self) -> Option<&'static LanguageSemantics> {
+        None
+    }
 
     /// Plugin capabilities
     fn capabilities(&self) -> LanguageCapabilities {
@@ -1064,7 +1202,6 @@ pub enum ConfigValueType {
     /// Null
     Null,
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -10,6 +10,9 @@ impl Plugin {
 }
 
 impl LanguagePlugin for Plugin {
+    fn semantics(&self) -> Option<&'static rgctl_plugin_api::LanguageSemantics> {
+        Some(&crate::semantics::SEMANTICS)
+    }
     fn language_id(&self) -> &str {
         "sql"
     }

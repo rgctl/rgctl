@@ -453,6 +453,43 @@ pub fn qualify_in_repo(language: &str, logical_path: &Path, result: &mut Extract
         }
     }
 
+    // Owners reference actual type declarations. Rebase only exact type QName
+    // renames produced above; arbitrary namespace-prefix guesses can capture a
+    // native/imported owner or a same-named declaration in another module.
+    let renamed_types: FxHashMap<_, _> = old_names
+        .iter()
+        .zip(&result.symbols)
+        .filter(|(_, symbol)| {
+            matches!(
+                symbol.symbol_type,
+                SymbolType::Class | SymbolType::Interface | SymbolType::Struct | SymbolType::Enum
+            )
+        })
+        .filter_map(|(old, symbol)| Some((old.as_deref()?, symbol.qualified_name.as_deref()?)))
+        .map(|(old, new)| (old.to_owned(), new.to_owned()))
+        .collect();
+    if !renamed_types.is_empty() {
+        for symbol in &mut result.symbols {
+            if let Some(owner) = symbol.dispatch_owner.as_deref()
+                && let Some(renamed) = renamed_types.get(owner)
+            {
+                symbol.dispatch_owner = Some(renamed.clone().into_boxed_str());
+            }
+        }
+        for relation in &mut result.relations {
+            if let Some(dispatch) = relation.dispatch.as_mut() {
+                if let Some(renamed) = renamed_types.get(dispatch.owner.as_ref()) {
+                    dispatch.owner = renamed.clone().into_boxed_str();
+                }
+                if let Some(selector) = dispatch.selector.as_deref()
+                    && let Some(renamed) = renamed_types.get(selector)
+                {
+                    dispatch.selector = Some(renamed.clone().into_boxed_str());
+                }
+            }
+        }
+    }
+
     if !result.relations.is_empty() {
         let mut old_to_new: FxHashMap<&str, (Option<&str>, &str)> =
             FxHashMap::with_capacity_and_hasher(old_names.len(), Default::default());
@@ -827,7 +864,6 @@ fn resolve_lexical_target(
     }
     None
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

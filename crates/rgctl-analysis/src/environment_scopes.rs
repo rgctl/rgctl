@@ -9,6 +9,7 @@ struct Context {
     function_scope: (OperandSpan, bool),
     block_scope: (OperandSpan, bool),
     static_field: bool,
+    capture_barrier: Option<Uuid>,
 }
 struct ScopeEvent {
     at: u32,
@@ -16,7 +17,12 @@ struct ScopeEvent {
     depth: usize,
     context: usize,
 }
-pub(super) struct EnvironmentScopes {
+pub(super) struct EnvironmentScopes<'source> {
+    pub(super) native_bindings: Vec<rgctl_plugin_api::LexicalBinding<'source>>,
+    pub(super) native_visibility: Option<rgctl_plugin_api::BindingVisibility<'source>>,
+    definition_owners: HashMap<OperandSpan, Uuid>,
+    literal_definitions: HashSet<OperandSpan>,
+    capture_barriers: HashMap<Uuid, Option<Uuid>>,
     events: Vec<ScopeEvent>,
     contexts: Vec<Context>,
     exact: HashMap<usize, usize>,
@@ -25,15 +31,17 @@ pub(super) struct EnvironmentScopes {
     pub(super) limited: bool,
     python: bool,
 }
-impl EnvironmentScopes {
+impl<'source> EnvironmentScopes<'source> {
     pub(super) fn build(
         root: Node<'_>,
-        source: &[u8],
+        source: &'source [u8],
         language: &str,
         ids: &HashMap<OperandSpan, Uuid>,
         module: Uuid,
         limits: EnvironmentLimits,
+        semantics: Option<&'static rgctl_plugin_api::LanguageSemantics>,
     ) -> Result<Self> {
+        let mut native = semantics.map(rgctl_plugin_api::LexicalCallTargets::with_semantics);
         let root_span = span(root)?;
         let default = Context {
             owner: module,
@@ -42,6 +50,7 @@ impl EnvironmentScopes {
             function_scope: (root_span, false),
             block_scope: (root_span, false),
             static_field: false,
+            capture_barrier: None,
         };
         let package = environment_children(root)
             .find(|n| n.kind() == "package_declaration")
@@ -53,6 +62,11 @@ impl EnvironmentScopes {
             .unwrap_or("")
             .to_owned();
         let mut result = Self {
+            native_bindings: Vec::new(),
+            native_visibility: None,
+            definition_owners: HashMap::new(),
+            literal_definitions: HashSet::new(),
+            capture_barriers: HashMap::new(),
             events: Vec::new(),
             contexts: vec![default],
             exact: HashMap::new(),
@@ -72,14 +86,29 @@ impl EnvironmentScopes {
                 break;
             }
             visited += 1;
+            if let Some(bindings) = native.as_mut() {
+                bindings.observe(node, source);
+            }
             let at = span(node)?;
             let before_context = result.contexts[before];
             let mut context = before_context;
             if node.parent().is_some()
                 && let Some(&owner) = ids.get(&at)
             {
+                result.definition_owners.insert(at, before_context.owner);
+                if crate::language_profile::native_callable_literal(language, node.kind()) {
+                    result.literal_definitions.insert(at);
+                }
                 context.owner = owner;
                 context.static_field = false;
+                if node.kind() == "function_item"
+                    && semantics.is_some_and(|rules| !rules.function_items_capture)
+                {
+                    context.capture_barrier = Some(owner);
+                }
+                result
+                    .capture_barriers
+                    .insert(owner, context.capture_barrier);
             }
             if is_class(node.kind()) {
                 context.function_scope = (at, true);
@@ -117,7 +146,9 @@ impl EnvironmentScopes {
             } else if ids.contains_key(&at) && node.parent().is_some() {
                 context.function_scope = (at, false);
                 context.block_scope = (at, false);
-            } else if is_block(node.kind()) {
+            } else if is_block(node.kind())
+                || semantics.is_some_and(|rules| (rules.lexical_scope)(node.kind()))
+            {
                 context.block_scope = (at, false);
             }
             if language == "java"
@@ -162,6 +193,7 @@ impl EnvironmentScopes {
             {
                 result.exact.insert(node.id(), context_index);
             }
+            let base = stack.len();
             for child in environment_children(node) {
                 if stack.len() + visited >= limits.max_nodes {
                     result.limited = true;
@@ -169,10 +201,32 @@ impl EnvironmentScopes {
                 }
                 stack.push((child, context_index, depth + 1));
             }
+            stack[base..].reverse();
             if result.limited {
                 break;
             }
         }
+        if let Some(native) = native.as_ref() {
+            result.native_visibility = Some(native.value_visibility());
+            for binding in native.binding_facts() {
+                if result.native_bindings.len() >= limits.max_declarations {
+                    result.limited = true;
+                    break;
+                }
+                result.native_bindings.push(binding);
+            }
+        }
+        result.native_bindings.sort_by_key(|binding| {
+            (
+                binding.identifier,
+                binding.declaration,
+                binding.visibility,
+                binding.name,
+                binding.function,
+                binding.callable,
+                binding.function_declaration,
+            )
+        });
         result.events.sort_by_key(|e| {
             (
                 e.at,
@@ -204,6 +258,27 @@ impl EnvironmentScopes {
         node.parent()
             .map(|parent| self.for_node(parent))
             .unwrap_or(self.contexts[0])
+    }
+    pub(super) fn named_definition_owner(&self, at: OperandSpan) -> Option<Uuid> {
+        (!self.literal_definitions.contains(&at))
+            .then(|| self.definition_owners.get(&at).copied())
+            .flatten()
+    }
+    pub(super) fn can_capture(
+        &self,
+        reader: Uuid,
+        declaration: &Declaration,
+        module: Uuid,
+    ) -> bool {
+        let Some(Some(barrier)) = self.capture_barriers.get(&reader) else {
+            return true;
+        };
+        declaration.function_declaration
+            || declaration.owner == module
+            || self.capture_barriers.get(&declaration.owner) == Some(&Some(*barrier))
+    }
+    pub(super) fn owner_at(&self, byte: u32) -> Uuid {
+        self.at(byte).owner
     }
     pub(super) fn owner(&self, node: Node<'_>) -> Uuid {
         self.for_node(node).owner

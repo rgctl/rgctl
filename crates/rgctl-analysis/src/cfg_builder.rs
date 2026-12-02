@@ -355,6 +355,8 @@ pub struct ParsedSourceFile {
     locations: HashMap<String, FunctionLocation>,
     /// All locations for a bare name (overloads).
     locations_by_name: HashMap<String, Vec<FunctionLocation>>,
+    /// The exact native adapter selected by the caller's existing registry.
+    semantics: Option<&'static rgctl_plugin_api::LanguageSemantics>,
 }
 
 impl ParsedSourceFile {
@@ -365,7 +367,33 @@ impl ParsedSourceFile {
             tree,
             locations: index.by_name_first,
             locations_by_name: index.by_name,
+            semantics: None,
         })
+    }
+
+    /// Parse with the language adapter already selected for native extraction.
+    /// This does not create or consult a second language registry.
+    pub fn parse_with_semantics(
+        language: &str,
+        source: &[u8],
+        semantics: &'static rgctl_plugin_api::LanguageSemantics,
+    ) -> Result<Self> {
+        Ok(Self::parse(language, source)?.with_semantics(semantics))
+    }
+
+    /// Attach the selected native adapter to an already cached source tree.
+    /// The adapter must describe the same language used to parse this file.
+    pub fn with_semantics(
+        mut self,
+        semantics: &'static rgctl_plugin_api::LanguageSemantics,
+    ) -> Self {
+        self.semantics = Some(semantics);
+        self
+    }
+
+    /// Borrow the adapter selected for this immutable source revision.
+    pub fn semantics(&self) -> Option<&'static rgctl_plugin_api::LanguageSemantics> {
+        self.semantics
     }
 
     /// Lower module/package initialization using this cached native tree.
@@ -5931,7 +5959,6 @@ fn case_label_constant(label: Node, source: &[u8]) -> Option<String> {
         Some(rest.to_string())
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
