@@ -759,3 +759,295 @@ class Child extends Grand { public static function finish(): int { return 9; } }
     );
     inheritance_overrides(&built.edges, child, &[grand]);
 }
+
+mod receiver_binding_contract {
+    use super::*;
+
+    fn inventory(built: &AcceptanceGraph, expected: &[(&str, &str)]) {
+        let actual: BTreeSet<_> = built
+            .nodes
+            .iter()
+            .filter(|node| node.node_type == NodeType::Function)
+            .map(|node| {
+                (
+                    node.file_path
+                        .as_deref()
+                        .unwrap()
+                        .trim_start_matches("/repo/")
+                        .to_owned(),
+                    node.qualified_name.as_deref().unwrap().to_owned(),
+                )
+            })
+            .collect();
+        let expected: BTreeSet<_> = expected
+            .iter()
+            .map(|(file, name)| (file.to_string(), name.to_string()))
+            .collect();
+        assert_eq!(
+            actual, expected,
+            "retain exactly the source callable inventory"
+        );
+        assert_eq!(
+            built
+                .nodes
+                .iter()
+                .filter(|node| node.node_type == NodeType::Function)
+                .count(),
+            expected.len(),
+            "no duplicate or phantom callable declarations"
+        );
+    }
+
+    fn site(
+        built: &AcceptanceGraph,
+        file: &str,
+        source: &str,
+        invocation: &str,
+        caller: &str,
+        expected: &[&str],
+    ) {
+        assert_eq!(source.matches(invocation).count(), 1);
+        let start = source.find(invocation).unwrap();
+        let end = start + invocation.len();
+        let facts = call_facts_for_span(built, file, start, end);
+        assert_eq!(
+            facts.len(),
+            1,
+            "retain original complete native invocation {invocation}: {facts:#?}"
+        );
+        assert_eq!(
+            facts[0].from,
+            function(&built.nodes, caller)
+                .qualified_name
+                .as_deref()
+                .unwrap()
+        );
+        let (nodes, edges) = graph_from_call_spans(built, file, &[(start, end)]);
+        exact_calls(&nodes, &edges, caller, expected);
+    }
+
+    #[test]
+    fn unknown_member_does_not_capture_the_only_same_file_free_function() {
+        let source = r#"<?php
+function convert() { return 'free'; }
+function run($value) { return $value->convert(); }
+"#;
+        let built = graph_with_facts(&[("unknown.php", source)]);
+        inventory(
+            &built,
+            &[("unknown.php", "convert"), ("unknown.php", "run")],
+        );
+        exact_calls(&built.nodes, &built.edges, "run", &[]);
+        exact_calls(&built.nodes, &built.edges, "convert", &[]);
+        site(
+            &built,
+            "unknown.php",
+            source,
+            "$value->convert()",
+            "run",
+            &[],
+        );
+    }
+
+    #[test]
+    fn external_receiver_does_not_capture_the_only_cross_file_free_function() {
+        // Vendor's valid Formatter API is supplied by an external dependency.
+        let source = r#"<?php
+function run(\Vendor\Formatter $value) { return $value->convert(); }
+"#;
+        let built = graph_with_facts(&[
+            ("external.php", source),
+            ("decoy.php", "<?php function convert() { return 'free'; }"),
+        ]);
+        inventory(&built, &[("external.php", "run"), ("decoy.php", "convert")]);
+        exact_calls(&built.nodes, &built.edges, "run", &[]);
+        exact_calls(&built.nodes, &built.edges, "convert", &[]);
+        site(
+            &built,
+            "external.php",
+            source,
+            "$value->convert()",
+            "run",
+            &[],
+        );
+    }
+
+    #[test]
+    fn standard_member_does_not_capture_the_only_foreign_function() {
+        let source = r#"<?php
+function run(\DateTimeImmutable $value) { return $value->format('c'); }
+"#;
+        let built = graph_with_facts(&[
+            ("standard.php", source),
+            ("decoy.c", "int format(void) { return 1; }"),
+        ]);
+        inventory(
+            &built,
+            &[("standard.php", "run"), ("decoy.c", "decoy::format")],
+        );
+        exact_calls(&built.nodes, &built.edges, "run", &[]);
+        exact_calls(&built.nodes, &built.edges, "decoy::format", &[]);
+        site(
+            &built,
+            "standard.php",
+            source,
+            "$value->format('c')",
+            "run",
+            &[],
+        );
+    }
+
+    #[test]
+    fn unknown_member_does_not_capture_the_only_unrelated_class_method() {
+        let source = r#"<?php
+class Unrelated { public function convert() { return 'unrelated'; } }
+function run($value) { return $value->convert(); }
+"#;
+        let built = graph_with_facts(&[("unrelated.php", source)]);
+        inventory(
+            &built,
+            &[
+                ("unrelated.php", "Unrelated.convert"),
+                ("unrelated.php", "run"),
+            ],
+        );
+        exact_calls(&built.nodes, &built.edges, "run", &[]);
+        exact_calls(&built.nodes, &built.edges, "Unrelated.convert", &[]);
+        site(
+            &built,
+            "unrelated.php",
+            source,
+            "$value->convert()",
+            "run",
+            &[],
+        );
+    }
+
+    #[test]
+    fn concrete_self_and_explicit_static_receivers_keep_proven_targets() {
+        let source = r#"<?php
+class Selected {
+    public function convert() { return 'selected'; }
+    public function local() { return $this->convert(); }
+    public static function finish() { return 'static'; }
+    public static function selfCall() { return self::finish(); }
+}
+class Unrelated {
+    public function convert() { return 'decoy'; }
+    public static function finish() { return 'decoy'; }
+}
+function run(Selected $value) { return $value->convert(); }
+function explicitCall() { return Selected::finish(); }
+"#;
+        let built = graph_with_facts(&[("proven.php", source)]);
+        inventory(
+            &built,
+            &[
+                ("proven.php", "Selected.convert"),
+                ("proven.php", "Selected.local"),
+                ("proven.php", "Selected.finish"),
+                ("proven.php", "Selected.selfCall"),
+                ("proven.php", "Unrelated.convert"),
+                ("proven.php", "Unrelated.finish"),
+                ("proven.php", "run"),
+                ("proven.php", "explicitCall"),
+            ],
+        );
+        for (caller, invocation, target) in [
+            ("Selected.local", "$this->convert()", "Selected.convert"),
+            ("Selected.selfCall", "self::finish()", "Selected.finish"),
+            ("run", "$value->convert()", "Selected.convert"),
+            ("explicitCall", "Selected::finish()", "Selected.finish"),
+        ] {
+            exact_calls(&built.nodes, &built.edges, caller, &[target]);
+            site(&built, "proven.php", source, invocation, caller, &[target]);
+        }
+        for caller in [
+            "Selected.convert",
+            "Selected.finish",
+            "Unrelated.convert",
+            "Unrelated.finish",
+        ] {
+            exact_calls(&built.nodes, &built.edges, caller, &[]);
+        }
+    }
+
+    #[test]
+    fn interface_contract_and_genuine_free_namespace_calls_remain_resolved() {
+        let source = r#"<?php
+namespace Contracts {
+    interface Converter { public function convert(): string; }
+}
+namespace Tools {
+    function convert(): string { return 'free'; }
+}
+namespace App {
+    class Implementation implements \Contracts\Converter {
+        public function convert(): string { return 'concrete'; }
+    }
+    class Unrelated { public function convert(): string { return 'decoy'; } }
+    function run(\Contracts\Converter $value): string { return $value->convert(); }
+    function helper(): string { return 'local'; }
+    function freeCalls(): string { return helper( ) . \Tools\convert(); }
+}
+"#;
+        let built = graph_with_facts(&[("contracts.php", source)]);
+        inventory(
+            &built,
+            &[
+                ("contracts.php", "Contracts\\Converter.convert"),
+                ("contracts.php", "Tools\\convert"),
+                ("contracts.php", "App\\Implementation.convert"),
+                ("contracts.php", "App\\Unrelated.convert"),
+                ("contracts.php", "App\\run"),
+                ("contracts.php", "App\\helper"),
+                ("contracts.php", "App\\freeCalls"),
+            ],
+        );
+        exact_calls(
+            &built.nodes,
+            &built.edges,
+            "App\\run",
+            &["Contracts\\Converter.convert"],
+        );
+        site(
+            &built,
+            "contracts.php",
+            source,
+            "$value->convert()",
+            "App\\run",
+            &["Contracts\\Converter.convert"],
+        );
+        exact_calls(
+            &built.nodes,
+            &built.edges,
+            "App\\freeCalls",
+            &["App\\helper", "Tools\\convert"],
+        );
+        site(
+            &built,
+            "contracts.php",
+            source,
+            "helper( )",
+            "App\\freeCalls",
+            &["App\\helper"],
+        );
+        site(
+            &built,
+            "contracts.php",
+            source,
+            "\\Tools\\convert()",
+            "App\\freeCalls",
+            &["Tools\\convert"],
+        );
+        for caller in [
+            "Contracts\\Converter.convert",
+            "Tools\\convert",
+            "App\\Implementation.convert",
+            "App\\Unrelated.convert",
+            "App\\helper",
+        ] {
+            exact_calls(&built.nodes, &built.edges, caller, &[]);
+        }
+    }
+}

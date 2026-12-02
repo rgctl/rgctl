@@ -685,3 +685,247 @@ end
         exact_calls(nodes, &result.edges, caller, &targets);
     }
 }
+
+mod receiver_binding_contract {
+    use super::*;
+
+    fn inventory(built: &AcceptanceGraph, expected: &[&Node]) {
+        let actual: Vec<_> = built
+            .nodes
+            .iter()
+            .filter(|node| node.node_type == NodeType::Function)
+            .map(|node| {
+                assert!(
+                    node.start_byte.is_some() && node.end_byte.is_some(),
+                    "a missing module must not manufacture a callable: {node:#?}"
+                );
+                node.id
+            })
+            .collect();
+        let ids: BTreeSet<_> = actual.iter().copied().collect();
+        assert_eq!(actual.len(), ids.len(), "duplicate callable declarations");
+        assert_eq!(
+            ids,
+            expected.iter().map(|node| node.id).collect(),
+            "retain exactly the actual source callable declarations"
+        );
+    }
+
+    fn site(
+        built: &AcceptanceGraph,
+        file: &str,
+        source: &str,
+        call: &str,
+        caller: &Node,
+        expected: &[&Node],
+    ) {
+        assert_eq!(source.matches(call).count(), 1, "unique invocation");
+        let start = source.find(call).unwrap();
+        let facts = call_facts_for_span(built, file, start, start + call.len());
+        assert_eq!(
+            facts.len(),
+            1,
+            "retain the actual invocation's native fact: {facts:#?}"
+        );
+        assert_eq!(
+            facts[0].from,
+            caller.qualified_name.as_deref().unwrap(),
+            "native call belongs to its written caller"
+        );
+        let (nodes, edges) = graph_from_call_spans(built, file, &[(start, start + call.len())]);
+        exact_calls(&nodes, &edges, caller, expected);
+    }
+
+    #[test]
+    fn dynamic_module_call_does_not_capture_a_same_file_function() {
+        // `module` is a runtime module atom, not an OO object receiver.
+        let source = "defmodule Client do\n  def convert(value), do: value\n  def run(module, value), do: module.convert(value)\nend\n";
+        let built = graph_with_facts(&[("lib/client.ex", source)]);
+        let caller = function(&built.nodes, "Client.run");
+        inventory(&built, &[caller, function(&built.nodes, "Client.convert")]);
+        site(
+            &built,
+            "lib/client.ex",
+            source,
+            "module.convert(value)",
+            caller,
+            &[],
+        );
+        exact_calls(&built.nodes, &built.edges, caller, &[]);
+    }
+
+    #[test]
+    fn missing_remote_module_does_not_capture_a_cross_file_function() {
+        // Vendor.Codec is a valid external dependency absent from this graph.
+        let source =
+            "defmodule Client do\n  def run(value), do: Vendor.Codec.convert(value)\nend\n";
+        let built = graph_with_facts(&[
+            ("lib/client.ex", source),
+            (
+                "lib/decoy.ex",
+                "defmodule Decoy do\n  def convert(value), do: value\nend\n",
+            ),
+        ]);
+        let caller = function(&built.nodes, "Client.run");
+        inventory(&built, &[caller, function(&built.nodes, "Decoy.convert")]);
+        site(
+            &built,
+            "lib/client.ex",
+            source,
+            "Vendor.Codec.convert(value)",
+            caller,
+            &[],
+        );
+        exact_calls(&built.nodes, &built.edges, caller, &[]);
+    }
+
+    #[test]
+    fn dynamic_module_call_does_not_capture_a_foreign_function() {
+        let source =
+            "defmodule Client do\n  def run(module, value), do: module.convert(value)\nend\n";
+        let built = graph_with_facts(&[
+            ("lib/client.ex", source),
+            ("decoy.c", "int convert(int value) { return value; }\n"),
+        ]);
+        let caller = function(&built.nodes, "Client.run");
+        let decoys: Vec<_> = built
+            .nodes
+            .iter()
+            .filter(|node| node.node_type == NodeType::Function && node.name.as_str() == "convert")
+            .collect();
+        assert_eq!(decoys.len(), 1, "one actual foreign decoy");
+        inventory(&built, &[caller, decoys[0]]);
+        site(
+            &built,
+            "lib/client.ex",
+            source,
+            "module.convert(value)",
+            caller,
+            &[],
+        );
+        exact_calls(&built.nodes, &built.edges, caller, &[]);
+    }
+
+    #[test]
+    fn map_and_struct_callable_fields_do_not_execute_a_named_function() {
+        // Accessing a function-valued field and invoking it uses `.()`;
+        // `record.convert(value)` would instead be a remote module invocation.
+        for (file, source, qualified) in [
+            (
+                "lib/map.ex",
+                "defmodule MapClient do\n  def convert(value), do: value\n  def run(%{convert: _} = record, value), do: record.convert.(value)\nend\n",
+                "MapClient",
+            ),
+            (
+                "lib/record.ex",
+                "defmodule Record do\n  defstruct [:convert]\nend\ndefmodule StructClient do\n  def convert(value), do: value\n  def run(%Record{} = record, value), do: record.convert.(value)\nend\n",
+                "StructClient",
+            ),
+        ] {
+            let built = graph_with_facts(&[(file, source)]);
+            let caller = function(&built.nodes, &format!("{qualified}.run"));
+            inventory(
+                &built,
+                &[
+                    caller,
+                    function(&built.nodes, &format!("{qualified}.convert")),
+                ],
+            );
+            site(&built, file, source, "record.convert.(value)", caller, &[]);
+            exact_calls(&built.nodes, &built.edges, caller, &[]);
+        }
+    }
+
+    #[test]
+    fn static_module_alias_and_local_calls_keep_exact_arity_targets() {
+        let source = r#"defmodule Codec do
+  def convert(value), do: value
+  def convert(value, extra), do: {value, extra}
+end
+defmodule Decoy do
+  def convert(value), do: value
+end
+defmodule Client do
+  alias Codec, as: Chosen
+  def convert(value), do: value
+  def aliased(value), do: Chosen.convert(value)
+  def qualified(value), do: Codec.convert(value, value)
+  def local(value), do: convert(value)
+end
+"#;
+        let built = graph_with_facts(&[("lib/static.ex", source)]);
+        let one = definition(&built.nodes, "Codec.convert", source, "def convert(value),");
+        let two = definition(
+            &built.nodes,
+            "Codec.convert",
+            source,
+            "def convert(value, extra),",
+        );
+        let local = function(&built.nodes, "Client.convert");
+        let aliased = function(&built.nodes, "Client.aliased");
+        let qualified = function(&built.nodes, "Client.qualified");
+        let local_caller = function(&built.nodes, "Client.local");
+        inventory(
+            &built,
+            &[
+                one,
+                two,
+                local,
+                aliased,
+                qualified,
+                local_caller,
+                function(&built.nodes, "Decoy.convert"),
+            ],
+        );
+        for (caller, call, target) in [
+            (aliased, "Chosen.convert(value)", one),
+            (qualified, "Codec.convert(value, value)", two),
+            (local_caller, "convert(value)", local),
+        ] {
+            // The local spelling also occurs inside the qualified call; derive
+            // its unique written site from the complete declaration instead.
+            if caller.id == local_caller.id {
+                let marker = "def local(value), do: convert(value)";
+                let start = source.find(marker).unwrap() + marker.find(call).unwrap();
+                let facts = call_facts_for_span(&built, "lib/static.ex", start, start + call.len());
+                assert_eq!(facts.len(), 1, "retain local call evidence");
+                assert_eq!(facts[0].from, "Client.local");
+                let (nodes, edges) =
+                    graph_from_call_spans(&built, "lib/static.ex", &[(start, start + call.len())]);
+                exact_calls(&nodes, &edges, caller, &[target]);
+            } else {
+                site(&built, "lib/static.ex", source, call, caller, &[target]);
+            }
+            exact_calls(&built.nodes, &built.edges, caller, &[target]);
+        }
+    }
+
+    #[test]
+    fn remote_capture_creation_does_not_execute_known_or_dynamic_modules() {
+        let source = "defmodule Codec do\n  def convert(value), do: value\nend\ndefmodule Client do\n  def known(), do: &Codec.convert/1\n  def dynamic(module), do: &module.convert/1\n  def actual(value), do: Codec.convert(value)\nend\n";
+        let built = graph_with_facts(&[("lib/capture.ex", source)]);
+        let target = function(&built.nodes, "Codec.convert");
+        let known = function(&built.nodes, "Client.known");
+        let dynamic = function(&built.nodes, "Client.dynamic");
+        let actual = function(&built.nodes, "Client.actual");
+        inventory(&built, &[target, known, dynamic, actual]);
+        for (caller, capture) in [(known, "&Codec.convert/1"), (dynamic, "&module.convert/1")] {
+            let start = source.find(capture).unwrap();
+            assert!(
+                call_facts_in_span(&built, "lib/capture.ex", start, start + capture.len())
+                    .is_empty(),
+                "capture creation is a reference, not execution"
+            );
+            exact_calls(&built.nodes, &built.edges, caller, &[]);
+        }
+        site(
+            &built,
+            "lib/capture.ex",
+            source,
+            "Codec.convert(value)",
+            actual,
+            &[target],
+        );
+        exact_calls(&built.nodes, &built.edges, actual, &[target]);
+    }
+}

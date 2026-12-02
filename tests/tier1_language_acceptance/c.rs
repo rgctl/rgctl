@@ -327,3 +327,160 @@ int dispatch(struct Operations *ops) { return selected(ops)->finish(); }
         );
     }
 }
+
+mod receiver_binding_contract {
+    use super::*;
+
+    // C has no OO method dispatch. These contracts cover calls through struct
+    // function-pointer members whose stored values are supplied by the caller.
+    fn callable_inventory(g: &AcceptanceGraph, expected: &[(&str, &str)]) {
+        let actual: Vec<_> = g
+            .nodes
+            .iter()
+            .filter(|n| n.node_type == NodeType::Function)
+            .collect();
+        assert_eq!(actual.len(), expected.len(), "phantom callable: {actual:?}");
+        for &(file, name) in expected {
+            function(&g.nodes, file, name);
+        }
+    }
+
+    fn native_site(
+        g: &AcceptanceGraph,
+        file: &str,
+        source: &str,
+        invocation: &str,
+        caller: &Node,
+        targets: &[&Node],
+    ) {
+        assert_eq!(source.matches(invocation).count(), 1);
+        let start = source.find(invocation).unwrap();
+        let facts = call_facts_for_span(g, file, start, start + invocation.len());
+        assert_eq!(facts.len(), 1, "missing native {invocation}: {facts:#?}");
+        assert_eq!(facts[0].to, "convert", "selector evidence was lost");
+        let (_, edges) = graph_from_call_sites(g, file, &[start]);
+        exact_calls(&edges, caller, targets);
+    }
+
+    #[test]
+    fn unknown_arrow_and_dot_members_ignore_one_same_file_free_function() {
+        let source = r#"
+struct Operations { int (*convert)(int); };
+int convert(int value) { return value + 1; }
+int arrow(struct Operations *ops) { return ops->convert(1); }
+int dot(struct Operations ops) { return ops.convert(2); }
+int direct(void) { return convert(3); }
+"#;
+        let g = graph_with_facts(&[("member.c", source)]);
+        callable_inventory(
+            &g,
+            &[
+                ("member.c", "convert"),
+                ("member.c", "arrow"),
+                ("member.c", "dot"),
+                ("member.c", "direct"),
+            ],
+        );
+        let convert = function(&g.nodes, "member.c", "convert");
+        exact_calls(&g.edges, convert, &[]);
+        for (name, invocation) in [("arrow", "ops->convert(1)"), ("dot", "ops.convert(2)")] {
+            let caller = function(&g.nodes, "member.c", name);
+            exact_calls(&g.edges, caller, &[]);
+            native_site(&g, "member.c", source, invocation, caller, &[]);
+        }
+        let direct = function(&g.nodes, "member.c", "direct");
+        exact_calls(&g.edges, direct, &[convert]);
+        native_site(&g, "member.c", source, "convert(3)", direct, &[convert]);
+    }
+
+    #[test]
+    fn unknown_dot_member_ignores_one_cross_translation_unit_free_function() {
+        let source = r#"
+struct Operations { int (*convert)(int); };
+int dispatch(struct Operations ops) { return ops.convert(1); }
+"#;
+        let g = graph_with_facts(&[
+            ("consumer.c", source),
+            (
+                "unrelated.c",
+                "int convert(int value) { return value + 1; }",
+            ),
+        ]);
+        callable_inventory(
+            &g,
+            &[("consumer.c", "dispatch"), ("unrelated.c", "convert")],
+        );
+        let dispatch = function(&g.nodes, "consumer.c", "dispatch");
+        exact_calls(&g.edges, dispatch, &[]);
+        exact_calls(&g.edges, function(&g.nodes, "unrelated.c", "convert"), &[]);
+        native_site(&g, "consumer.c", source, "ops.convert(1)", dispatch, &[]);
+    }
+
+    #[test]
+    fn unknown_arrow_member_ignores_one_foreign_language_free_function() {
+        let source = r#"
+struct Operations { int (*convert)(int); };
+int dispatch(struct Operations *ops) { return ops->convert(1); }
+"#;
+        let g = graph_with_facts(&[
+            ("consumer.c", source),
+            (
+                "unrelated.py",
+                "def convert(value):\n    return value + 1\n",
+            ),
+        ]);
+        callable_inventory(
+            &g,
+            &[("consumer.c", "dispatch"), ("unrelated.py", "convert")],
+        );
+        let dispatch = function(&g.nodes, "consumer.c", "dispatch");
+        exact_calls(&g.edges, dispatch, &[]);
+        exact_calls(&g.edges, function(&g.nodes, "unrelated.py", "convert"), &[]);
+        native_site(&g, "consumer.c", source, "ops->convert(1)", dispatch, &[]);
+    }
+
+    #[test]
+    fn direct_function_designators_survive_an_unresolved_member_in_the_same_caller() {
+        let source = r#"
+struct Operations { int (*convert)(int); };
+int convert(int value) { return value + 1; }
+int dispatch(struct Operations *ops) {
+    return ops->convert(1) + convert(2) + (convert)(3) + (&convert)(4) + (*convert)(5);
+}
+"#;
+        let g = graph_with_facts(&[("designators.c", source)]);
+        callable_inventory(
+            &g,
+            &[("designators.c", "convert"), ("designators.c", "dispatch")],
+        );
+        let convert = function(&g.nodes, "designators.c", "convert");
+        let dispatch = function(&g.nodes, "designators.c", "dispatch");
+        exact_calls(&g.edges, convert, &[]);
+        exact_calls(&g.edges, dispatch, &[convert]);
+        native_site(
+            &g,
+            "designators.c",
+            source,
+            "ops->convert(1)",
+            dispatch,
+            &[],
+        );
+        // These are function designators with a source-visible declaration, not
+        // guesses about the runtime destination of an initialized pointer slot.
+        for invocation in [
+            "convert(2)",
+            "(convert)(3)",
+            "(&convert)(4)",
+            "(*convert)(5)",
+        ] {
+            native_site(
+                &g,
+                "designators.c",
+                source,
+                invocation,
+                dispatch,
+                &[convert],
+            );
+        }
+    }
+}

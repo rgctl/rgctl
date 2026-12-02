@@ -424,3 +424,317 @@ fn repeated_locals_ids_survive_body_trivia_and_unrelated_block_edits() {
     // Inserting an earlier matching unnamed locals block is deliberately excluded:
     // source occurrences have an owner-local ordinal identity, not a value identity.
 }
+
+mod receiver_binding_contract {
+    use super::*;
+    use rgctl_plugin_api::RelationType;
+
+    // HCL has traversals and host-provided functions, not OO methods or
+    // Terraform user-defined function declarations. Same-language callable
+    // collisions are N/A: the closest native declarations are block namespaces.
+    // Resource/local traversal References are not emitted by the current native
+    // surface; these cases cover their non-call boundary, not reference support.
+    const TRAVERSALS: &str = r#"
+variable "selected" {
+  default = "input"
+}
+data "null_data_source" "selected" {
+  inputs = { value = "data" }
+}
+resource "null_resource" "selected" {}
+locals {
+  selected = "local"
+}
+output "observed" {
+  value = {
+    input = var.selected
+    data = data.null_data_source.selected.outputs
+    resource = null_resource.selected.id
+    local = local.selected
+  }
+}
+"#;
+
+    fn inventory(graph: &AcceptanceGraph, expected: &[&str]) {
+        let actual: BTreeSet<_> = graph
+            .nodes
+            .iter()
+            .filter(|node| node.node_type != NodeType::File)
+            .map(|node| node.name.as_str())
+            .collect();
+        assert_eq!(
+            actual,
+            expected.iter().copied().collect(),
+            "source declarations must survive without phantom builtin/traversal nodes"
+        );
+        assert_eq!(
+            graph
+                .nodes
+                .iter()
+                .filter(|node| node.node_type != NodeType::File)
+                .count(),
+            expected.len()
+        );
+        for file in graph
+            .extractions
+            .iter()
+            .filter(|file| file.path.extension().is_some_and(|ext| ext == "tf"))
+        {
+            assert!(
+                file.symbols.iter().all(|symbol| !matches!(
+                    symbol.symbol_type,
+                    rgctl_plugin_api::SymbolType::Function | rgctl_plugin_api::SymbolType::Method
+                )),
+                "Terraform blocks must not become invented callable declarations"
+            );
+        }
+    }
+
+    fn traversal_contract(files: &[(&str, &str)], expected: &[&str]) {
+        let graph = graph_with_facts(files);
+        inventory(&graph, expected);
+        let source = &graph
+            .extractions
+            .iter()
+            .find(|file| file.path.ends_with("main.tf"))
+            .unwrap();
+        let native_refs: BTreeSet<_> = source
+            .relations
+            .iter()
+            .filter(|relation| relation.relation_type == RelationType::References)
+            .map(|relation| relation.to.as_str())
+            .collect();
+        assert_eq!(
+            native_refs,
+            BTreeSet::from(["variable.selected", "data.null_data_source.selected"])
+        );
+        assert!(
+            source
+                .relations
+                .iter()
+                .all(|relation| relation.relation_type != RelationType::Calls),
+            "dotted value traversals are not invocation evidence"
+        );
+        let owner = declaration(&graph.nodes, "output.observed");
+        let refs: BTreeSet<_> = graph
+            .edges
+            .iter()
+            .filter(|edge| edge.from == owner.id && edge.edge_type == EdgeType::References)
+            .map(|edge| edge.to)
+            .collect();
+        assert_eq!(
+            refs,
+            BTreeSet::from([
+                declaration(&graph.nodes, "variable.selected").id,
+                declaration(&graph.nodes, "data.null_data_source.selected").id,
+            ]),
+            "namespace references must keep their exact declarations despite selected decoys"
+        );
+        let calls: BTreeSet<_> = graph
+            .edges
+            .iter()
+            .filter(|edge| edge.edge_type == EdgeType::Calls)
+            .map(|edge| (edge.from, edge.to))
+            .collect();
+        assert!(
+            calls.is_empty(),
+            "traversals captured unrelated declarations: {calls:?}"
+        );
+    }
+
+    const TRAVERSAL_DECLARATIONS: &[&str] = &[
+        "variable.selected",
+        "data.null_data_source.selected",
+        "resource.null_resource.selected",
+        "locals",
+        "output.observed",
+        "selected",
+    ];
+
+    #[test]
+    fn dotted_traversals_do_not_call_same_file_block_decoys() {
+        let source = format!("{TRAVERSALS}\noutput \"selected\" {{\n  value = \"decoy\"\n}}\n");
+        let mut expected = TRAVERSAL_DECLARATIONS[..5].to_vec();
+        expected.push("output.selected");
+        traversal_contract(&[("main.tf", &source)], &expected);
+    }
+
+    #[test]
+    fn dotted_traversals_do_not_call_cross_file_block_decoys() {
+        let mut expected = TRAVERSAL_DECLARATIONS[..5].to_vec();
+        expected.push("output.selected");
+        traversal_contract(
+            &[
+                ("main.tf", TRAVERSALS),
+                (
+                    "decoy.tf",
+                    "output \"selected\" {\n  value = \"decoy\"\n}\n",
+                ),
+            ],
+            &expected,
+        );
+    }
+
+    #[test]
+    fn dotted_traversals_do_not_call_foreign_function_decoys() {
+        traversal_contract(
+            &[
+                ("main.tf", TRAVERSALS),
+                ("decoy.c", "int selected(void) { return 0; }\n"),
+            ],
+            TRAVERSAL_DECLARATIONS,
+        );
+    }
+
+    fn builtin_contract(files: &[(&str, &str)], expected: &[&str]) {
+        let graph = graph_with_facts(files);
+        inventory(&graph, expected);
+        let source = files[0].1;
+        let site = source.find("merge(").unwrap();
+        let facts = call_facts_at(&graph, "main.tf", site);
+        assert_eq!(
+            facts.len(),
+            1,
+            "host builtin call must retain native evidence"
+        );
+        assert_eq!(facts[0].to, "merge");
+        let owner = declaration(&graph.nodes, "output.observed");
+        assert_eq!(facts[0].from, owner.qualified_name.as_deref().unwrap());
+        assert_eq!(
+            native_call_span(&graph.extractions[0], facts[0]),
+            Some((site, site + "merge({}, {})".len()))
+        );
+        let all_native_calls: Vec<_> = graph.extractions[0]
+            .relations
+            .iter()
+            .filter(|relation| relation.relation_type == RelationType::Calls)
+            .collect();
+        assert_eq!(all_native_calls.len(), 1);
+        let calls: BTreeSet<_> = graph
+            .edges
+            .iter()
+            .filter(|edge| edge.edge_type == EdgeType::Calls)
+            .map(|edge| (edge.from, edge.to))
+            .collect();
+        assert!(
+            calls.is_empty(),
+            "external builtin has no in-graph callee: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn builtin_call_evidence_does_not_invent_a_host_declaration() {
+        builtin_contract(
+            &[(
+                "main.tf",
+                "output \"observed\" {\n  value = merge({}, {})\n}\n",
+            )],
+            &["output.observed"],
+        );
+    }
+
+    #[test]
+    fn builtin_call_does_not_capture_a_foreign_function_with_the_same_name() {
+        builtin_contract(
+            &[
+                (
+                    "main.tf",
+                    "output \"observed\" {\n  value = merge({}, {})\n}\n",
+                ),
+                ("decoy.c", "int merge(void) { return 0; }\n"),
+            ],
+            &["output.observed", "merge"],
+        );
+    }
+
+    #[test]
+    fn declared_namespace_references_retain_exact_targets_among_homonyms() {
+        let source = r#"
+variable "selected" {
+  default = "input"
+}
+data "null_data_source" "selected" {
+  inputs = { value = "data" }
+}
+module "selected" {
+  source = "./child"
+}
+output "selected" {
+  value = [var.selected, data.null_data_source.selected.outputs, module.selected.value]
+}
+"#;
+        let graph = graph_with_facts(&[
+            ("main.tf", source),
+            ("decoy.c", "int selected(void) { return 0; }\n"),
+        ]);
+        inventory(
+            &graph,
+            &[
+                "variable.selected",
+                "data.null_data_source.selected",
+                "module.selected",
+                "output.selected",
+                "selected",
+            ],
+        );
+        let owner = declaration(&graph.nodes, "output.selected");
+        let expected_names = BTreeSet::from([
+            "variable.selected",
+            "data.null_data_source.selected",
+            "module.selected",
+        ]);
+        let native: BTreeSet<_> = graph.extractions[0]
+            .relations
+            .iter()
+            .filter(|relation| relation.relation_type == RelationType::References)
+            .map(|relation| relation.to.as_str())
+            .collect();
+        assert_eq!(native, expected_names);
+        for (text, target) in [
+            ("var.selected", "variable.selected"),
+            (
+                "data.null_data_source.selected",
+                "data.null_data_source.selected",
+            ),
+            ("module.selected", "module.selected"),
+        ] {
+            let site = source.find(text).unwrap();
+            let facts: Vec<_> = graph.extractions[0]
+                .relations
+                .iter()
+                .filter(|relation| {
+                    relation.relation_type == RelationType::References
+                        && native_call_span(&graph.extractions[0], relation)
+                            == Some((site, site + text.len()))
+                })
+                .collect();
+            assert_eq!(
+                facts.len(),
+                1,
+                "missing exact traversal evidence for {text}"
+            );
+            assert_eq!(facts[0].to, target);
+            assert_eq!(facts[0].from, owner.qualified_name.as_deref().unwrap());
+        }
+        let expected: BTreeSet<_> = expected_names
+            .iter()
+            .map(|name| declaration(&graph.nodes, name).id)
+            .collect();
+        let actual: BTreeSet<_> = graph
+            .edges
+            .iter()
+            .filter(|edge| edge.from == owner.id && edge.edge_type == EdgeType::References)
+            .map(|edge| edge.to)
+            .collect();
+        assert_eq!(actual, expected);
+        assert!(
+            graph
+                .edges
+                .iter()
+                .all(|edge| edge.edge_type != EdgeType::Calls)
+        );
+        // A positive Calls target is N/A: Terraform builtins are supplied by the
+        // host, and their declarations are absent. Exact real References above
+        // guard against "fixing" false calls by dropping all source relations.
+    }
+}

@@ -437,3 +437,245 @@ fn numeric_final_expression_in_a_function_body_is_valid_puppet() {
         &[named(&nodes, NodeType::Function, "demo::constant")],
     );
 }
+
+mod receiver_binding_contract {
+    use super::*;
+
+    // Puppet dot syntax supplies the first argument to a named function:
+    // `$value.convert()` is `convert($value)`, not an OO method lookup.
+    // Namespace identity and language boundaries still constrain that lookup.
+    fn functions_are(nodes: &[Node], expected: &[&str]) {
+        let actual: BTreeSet<_> = nodes
+            .iter()
+            .filter(|node| node.node_type == NodeType::Function)
+            .map(|node| node.name.as_str())
+            .collect();
+        assert_eq!(actual, expected.iter().copied().collect());
+        assert_eq!(
+            nodes
+                .iter()
+                .filter(|node| node.node_type == NodeType::Function)
+                .count(),
+            expected.len(),
+            "only source function declarations may materialize: {nodes:#?}"
+        );
+    }
+
+    fn call_at(
+        built: &AcceptanceGraph,
+        file: &str,
+        source: &str,
+        expression: &str,
+        target: &str,
+        caller: &Node,
+        expected: &[&Node],
+    ) {
+        let site = source.find(expression).expect("unique call expression");
+        let facts = call_facts_at(built, file, site);
+        assert_eq!(
+            facts.len(),
+            1,
+            "retain named function call evidence: {facts:#?}"
+        );
+        assert_eq!(facts[0].to, target);
+        assert_eq!(facts[0].from, caller.qualified_name.as_deref().unwrap());
+        let (nodes, edges) = graph_from_call_sites(built, file, &[site]);
+        exact_calls(&nodes, &edges, caller, expected);
+    }
+
+    #[test]
+    fn unresolved_qualified_function_rejects_one_same_file_namespace_decoy() {
+        // vendor::convert is provided by an external module absent from this graph.
+        let file = "functions/namespace_collision.pp";
+        let source = "function unrelated::convert(String $value) >> String { $value }\nfunction app::run(String $value) >> String { vendor::convert($value) }\n";
+        let built = graph_with_facts(&[(file, source)]);
+        functions_are(&built.nodes, &["unrelated::convert", "app::run"]);
+        let run = named(&built.nodes, NodeType::Function, "app::run");
+        exact_calls(&built.nodes, &built.edges, run, &[]);
+        call_at(
+            &built,
+            file,
+            source,
+            "vendor::convert($value)",
+            "vendor::convert",
+            run,
+            &[],
+        );
+    }
+
+    #[test]
+    fn unresolved_namespaced_chain_rejects_one_cross_file_namespace_decoy() {
+        let file = "functions/cross_file.pp";
+        let source = "function app::run(String $value) >> String { $value.vendor::convert() }\n";
+        let built = graph_with_facts(&[
+            (file, source),
+            (
+                "functions/unrelated.pp",
+                "function unrelated::convert(String $value) >> String { $value }\n",
+            ),
+        ]);
+        functions_are(&built.nodes, &["app::run", "unrelated::convert"]);
+        let run = named(&built.nodes, NodeType::Function, "app::run");
+        exact_calls(&built.nodes, &built.edges, run, &[]);
+        call_at(
+            &built,
+            file,
+            source,
+            "$value.vendor::convert()",
+            "vendor::convert",
+            run,
+            &[],
+        );
+    }
+
+    #[test]
+    fn unresolved_chained_function_rejects_one_foreign_language_decoy() {
+        // An external Puppet function named convert is assumed available; the C
+        // declaration is not an implementation of that Puppet function.
+        let file = "functions/foreign.pp";
+        let source = "function app::run(String $value) >> String { $value.convert() }\n";
+        let built = graph_with_facts(&[
+            (file, source),
+            (
+                "native/convert.c",
+                "int convert(int value) { return value; }\n",
+            ),
+        ]);
+        functions_are(&built.nodes, &["app::run", "convert"]);
+        let run = named(&built.nodes, NodeType::Function, "app::run");
+        exact_calls(&built.nodes, &built.edges, run, &[]);
+        call_at(
+            &built,
+            file,
+            source,
+            "$value.convert()",
+            "convert",
+            run,
+            &[],
+        );
+    }
+
+    #[test]
+    fn chained_and_ordinary_calls_select_the_real_global_puppet_function() {
+        let file = "functions/global.pp";
+        let source = "function convert(String $value) >> String { $value }\nfunction unrelated::convert(String $value) >> String { $value }\nfunction app::chained(String $value) >> String { $value.convert() }\nfunction app::ordinary(String $value) >> String { convert($value) }\n";
+        let built = graph_with_facts(&[(file, source)]);
+        functions_are(
+            &built.nodes,
+            &[
+                "convert",
+                "unrelated::convert",
+                "app::chained",
+                "app::ordinary",
+            ],
+        );
+        let selected = named(&built.nodes, NodeType::Function, "convert");
+        for (caller, expression) in [
+            ("app::chained", "$value.convert()"),
+            ("app::ordinary", "convert($value)"),
+        ] {
+            let run = named(&built.nodes, NodeType::Function, caller);
+            exact_calls(&built.nodes, &built.edges, run, &[selected]);
+            call_at(
+                &built,
+                file,
+                source,
+                expression,
+                "convert",
+                run,
+                &[selected],
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_and_chained_qualified_calls_select_the_exact_puppet_namespace() {
+        let file = "functions/qualified.pp";
+        let source = "function app::chained(String $value) >> String { $value.selected::convert() }\nfunction app::ordinary(String $value) >> String { selected::convert($value) }\n";
+        let built = graph_with_facts(&[
+            (file, source),
+            (
+                "functions/selected.pp",
+                "function selected::convert(String $value) >> String { $value }\n",
+            ),
+            (
+                "functions/unrelated.pp",
+                "function unrelated::convert(String $value) >> String { $value }\n",
+            ),
+        ]);
+        functions_are(
+            &built.nodes,
+            &[
+                "selected::convert",
+                "unrelated::convert",
+                "app::chained",
+                "app::ordinary",
+            ],
+        );
+        let selected = named(&built.nodes, NodeType::Function, "selected::convert");
+        for (caller, expression) in [
+            ("app::chained", "$value.selected::convert()"),
+            ("app::ordinary", "selected::convert($value)"),
+        ] {
+            let run = named(&built.nodes, NodeType::Function, caller);
+            exact_calls(&built.nodes, &built.edges, run, &[selected]);
+            call_at(
+                &built,
+                file,
+                source,
+                expression,
+                "selected::convert",
+                run,
+                &[selected],
+            );
+        }
+    }
+
+    #[test]
+    fn resource_references_and_fact_traversals_do_not_invoke_matching_functions() {
+        let file = "manifests/reference_collision.pp";
+        let source = "function os() >> String { $value = 'decoy'\n $value }\nclass profile::references {\n package { 'shared': ensure => installed }\n $selected = Package['shared']\n $family = $facts['os']\n}\n";
+        let built = graph_with_facts(&[(file, source)]);
+        // Class bodies legitimately have a parallel callable CFG host.
+        functions_are(&built.nodes, &["os", "profile::references"]);
+        let owner = named(&built.nodes, NodeType::PuppetClass, "profile::references");
+        let package = named(&built.nodes, NodeType::PuppetResource, "package[shared]");
+        assert_eq!(
+            built
+                .nodes
+                .iter()
+                .filter(|node| node.node_type == NodeType::PuppetResource)
+                .count(),
+            1
+        );
+        exact_calls(&built.nodes, &built.edges, owner, &[]);
+        assert!(
+            !built
+                .edges
+                .iter()
+                .any(|edge| edge.edge_type == EdgeType::Calls)
+        );
+        assert!(
+            built
+                .edges
+                .iter()
+                .any(|edge| edge.edge_type == EdgeType::References
+                    && edge.from == owner.id
+                    && edge.to == package.id)
+        );
+        let native = &built.extractions[0].relations;
+        assert!(
+            !native
+                .iter()
+                .any(|relation| relation.relation_type == rgctl_plugin_api::RelationType::Calls)
+        );
+        assert!(native.iter().any(|relation| relation.relation_type
+            == rgctl_plugin_api::RelationType::References
+            && relation.to == "package[shared]"));
+        assert!(
+            native
+                .iter()
+                .any(|relation| relation.relation_type == rgctl_plugin_api::RelationType::UsesFact)
+        );
+    }
+}

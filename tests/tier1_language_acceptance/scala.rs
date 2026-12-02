@@ -917,3 +917,228 @@ final class Reversed extends Right with Left {
         );
     }
 }
+
+mod receiver_binding_contract {
+    use super::*;
+
+    // Inventory every callable, including abstract source contracts. No external
+    // dependency's missing declaration may be synthesized by a member call.
+    fn inventory(built: &AcceptanceGraph, declarations: &[(&str, &str, &str)]) {
+        let expected: BTreeSet<_> = declarations
+            .iter()
+            .map(|(file, source, declaration)| {
+                let start = source.find(declaration).expect("source declaration");
+                (file.to_string(), start as u32)
+            })
+            .collect();
+        let actual: BTreeSet<_> = built
+            .nodes
+            .iter()
+            .filter(|node| node.node_type == NodeType::Function)
+            .map(|node| {
+                let path = node.file_path.as_deref().expect("callable source file");
+                let file = declarations
+                    .iter()
+                    .find(|(file, _, _)| path.ends_with(file))
+                    .map(|(file, _, _)| *file)
+                    .expect("no callable outside actual fixture declarations");
+                (
+                    file.to_owned(),
+                    node.start_byte.expect("source callable span"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            actual, expected,
+            "actual callable inventory: {:#?}",
+            built.nodes
+        );
+        assert_eq!(
+            built
+                .nodes
+                .iter()
+                .filter(|node| node.node_type == NodeType::Function)
+                .count(),
+            expected.len(),
+            "no duplicate or phantom callable nodes"
+        );
+    }
+
+    fn site(
+        built: &AcceptanceGraph,
+        file: &str,
+        source: &str,
+        invocation: &str,
+        caller: &Node,
+        allowed: &[&Node],
+    ) {
+        assert_eq!(source.matches(invocation).count(), 1);
+        let start = source.find(invocation).unwrap();
+        let facts = call_facts_at(built, file, start);
+        assert_eq!(facts.len(), 1, "native member call evidence: {facts:#?}");
+        let extraction = built
+            .extractions
+            .iter()
+            .find(|item| item.path.ends_with(file))
+            .unwrap();
+        assert_eq!(
+            native_call_span(extraction, facts[0]),
+            Some((start, start + invocation.len())),
+            "preserve the original invocation's exact native span"
+        );
+        let (nodes, edges) = graph_from_call_sites(built, file, &[start]);
+        exact_calls(&nodes, &edges, caller, allowed);
+        exact_calls(&built.nodes, &built.edges, caller, allowed);
+    }
+
+    #[test]
+    fn external_receiver_does_not_capture_same_file_object_member() {
+        // vendor.Remote is a dependency with a real finish(): Int member.
+        // Local is an ordinary object, never an implicit conversion/enrichment.
+        let file = "External.scala";
+        let source = "object Local { def finish(): Int = 1 }\nobject Client { def run(remote: vendor.Remote): Int = remote.finish() }\n";
+        let built = graph_with_facts(&[(file, source)]);
+        inventory(
+            &built,
+            &[(file, source, "def finish"), (file, source, "def run")],
+        );
+        site(
+            &built,
+            file,
+            source,
+            "remote.finish()",
+            method(&built.nodes, "Client.run"),
+            &[],
+        );
+    }
+
+    #[test]
+    fn external_receiver_does_not_capture_cross_file_object_member() {
+        let file = "client/Client.scala";
+        let source = "package client\nobject Client { def run(remote: vendor.Remote): Int = remote.finish() }\n";
+        let decoy_file = "unrelated/Local.scala";
+        let decoy = "package unrelated\nobject Local { def finish(): Int = 1 }\n";
+        let built = graph_with_facts(&[(file, source), (decoy_file, decoy)]);
+        inventory(
+            &built,
+            &[(file, source, "def run"), (decoy_file, decoy, "def finish")],
+        );
+        site(
+            &built,
+            file,
+            source,
+            "remote.finish()",
+            import_source_function(&built.nodes, file, "run"),
+            &[],
+        );
+    }
+
+    #[test]
+    fn external_receiver_does_not_capture_foreign_language_function() {
+        let file = "Client.scala";
+        let source = "object Client { def run(remote: vendor.Remote): Int = remote.finish() }\n";
+        let foreign = "def finish():\n    return 1\n";
+        let built = graph_with_facts(&[(file, source), ("decoy.py", foreign)]);
+        inventory(
+            &built,
+            &[
+                (file, source, "def run"),
+                ("decoy.py", foreign, "def finish"),
+            ],
+        );
+        site(
+            &built,
+            file,
+            source,
+            "remote.finish()",
+            method(&built.nodes, "Client.run"),
+            &[],
+        );
+    }
+
+    #[test]
+    fn standard_library_receiver_does_not_capture_unrelated_object_member() {
+        // java.util.List.size() is a real standard-library instance method.
+        let file = "Standard.scala";
+        let source = "object Local { def size(): Int = 1 }\nobject Client { def run(values: java.util.List[Int]): Int = values.size() }\n";
+        let built = graph_with_facts(&[(file, source)]);
+        inventory(
+            &built,
+            &[(file, source, "def size"), (file, source, "def run")],
+        );
+        site(
+            &built,
+            file,
+            source,
+            "values.size()",
+            method(&built.nodes, "Client.run"),
+            &[],
+        );
+    }
+
+    #[test]
+    fn concrete_receiver_and_true_object_calls_keep_exact_source_targets() {
+        let file = "Concrete.scala";
+        let source = "final class Worker { def finish(): Int = 1 }\nobject Local { def finish(): Int = 2 }\nobject Client {\n  def member(worker: Worker): Int = worker.finish()\n  def qualified(): Int = Local.finish()\n}\n";
+        let built = graph_with_facts(&[(file, source)]);
+        inventory(
+            &built,
+            &[
+                (file, source, "def finish(): Int = 1"),
+                (file, source, "def finish(): Int = 2"),
+                (file, source, "def member"),
+                (file, source, "def qualified"),
+            ],
+        );
+        site(
+            &built,
+            file,
+            source,
+            "worker.finish()",
+            method(&built.nodes, "Client.member"),
+            &[method(&built.nodes, "Worker.finish")],
+        );
+        site(
+            &built,
+            file,
+            source,
+            "Local.finish()",
+            method(&built.nodes, "Client.qualified"),
+            &[method(&built.nodes, "Local.finish")],
+        );
+    }
+
+    #[test]
+    fn trait_and_generic_receivers_keep_static_contract_without_runtime_fanout() {
+        let file = "Contracts.scala";
+        let source = "trait Contract { def finish(): Int }\nfinal class Worker extends Contract { override def finish(): Int = 1 }\nobject Local { def finish(): Int = 2 }\nobject Client {\n  def ordinary(value: Contract): Int = value.finish()\n  def generic[T <: Contract](item: T): Int = item.finish()\n}\n";
+        let built = graph_with_facts(&[(file, source)]);
+        inventory(
+            &built,
+            &[
+                (file, source, "def finish(): Int }"),
+                (file, source, "override def finish(): Int = 1"),
+                (file, source, "def finish(): Int = 2"),
+                (file, source, "def ordinary"),
+                (file, source, "def generic"),
+            ],
+        );
+        let contract = method(&built.nodes, "Contract.finish");
+        site(
+            &built,
+            file,
+            source,
+            "value.finish()",
+            method(&built.nodes, "Client.ordinary"),
+            &[contract],
+        );
+        site(
+            &built,
+            file,
+            source,
+            "item.finish()",
+            method(&built.nodes, "Client.generic"),
+            &[contract],
+        );
+    }
+}

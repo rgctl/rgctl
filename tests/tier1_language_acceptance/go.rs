@@ -1217,3 +1217,176 @@ func Invoke(reader Reader) int { return reader.Read(7) }
         &[declaration],
     );
 }
+
+mod receiver_binding_contract {
+    use super::*;
+
+    // io.Closer really declares Close() error. Its standard-library source is
+    // deliberately outside these graphs; a same-spelled local declaration is
+    // not evidence for the receiver's target.
+    const EXTERNAL_RECEIVER: &str = r#"package consumer
+import "io"
+func Invoke(value io.Closer) error { return value.Close() }
+"#;
+
+    fn inventory(nodes: &[Node], expected: &[&str]) {
+        let mut actual: Vec<_> = nodes
+            .iter()
+            .filter(|node| node.node_type == NodeType::Function)
+            .map(|node| node.name.as_str())
+            .collect();
+        let mut expected = expected.to_vec();
+        actual.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(
+            actual, expected,
+            "only original callable declarations exist"
+        );
+    }
+
+    fn unresolved(built: &AcceptanceGraph, source: &str) {
+        let caller = function(&built.nodes, "Invoke", None);
+        inheritance_site(
+            built,
+            "consumer/run.go",
+            source,
+            "value.Close()",
+            caller,
+            &[],
+        );
+        exact_calls(&built.edges, caller, &[]);
+        inventory(&built.nodes, &["Invoke", "Close"]);
+    }
+
+    #[test]
+    fn external_receiver_does_not_call_same_file_free_function() {
+        let source = format!("{EXTERNAL_RECEIVER}func Close() error {{ return nil }}\n");
+        let built = graph_with_facts(&[("consumer/run.go", &source)]);
+        let _decoy = function(&built.nodes, "Close", None);
+        unresolved(&built, &source);
+    }
+
+    #[test]
+    fn external_receiver_does_not_call_unrelated_package_function() {
+        let built = graph_with_facts(&[
+            ("consumer/run.go", EXTERNAL_RECEIVER),
+            (
+                "unrelated/close.go",
+                "package unrelated\nfunc Close() error { return nil }\n",
+            ),
+        ]);
+        let _decoy = function(&built.nodes, "Close", Some("unrelated."));
+        unresolved(&built, EXTERNAL_RECEIVER);
+    }
+
+    #[test]
+    fn external_receiver_does_not_call_foreign_language_function() {
+        let built = graph_with_facts(&[
+            ("consumer/run.go", EXTERNAL_RECEIVER),
+            ("native/close.c", "void Close(void) {}\n"),
+        ]);
+        let decoy = function(&built.nodes, "Close", None);
+        assert!(decoy.file_path.as_deref().unwrap().ends_with("close.c"));
+        unresolved(&built, EXTERNAL_RECEIVER);
+    }
+
+    #[test]
+    fn concrete_receiver_and_free_call_keep_their_distinct_declarations() {
+        let file = "ordinary_concrete.go";
+        let source = r#"package demo
+type Worker struct {}
+func (Worker) Close() error { return nil }
+func Close() error { return nil }
+func Method(value Worker) error { return value.Close() }
+func Free() error { return Close() }
+"#;
+        let built = graph_with_facts(&[(file, source)]);
+        inventory(&built.nodes, &["Close", "Close", "Method", "Free"]);
+        let method = inheritance_declaration(
+            &built.nodes,
+            file,
+            source,
+            "func (Worker) Close() error { return nil }",
+            "func (Worker) Close",
+        );
+        let free = inheritance_declaration(
+            &built.nodes,
+            file,
+            source,
+            "func Close() error { return nil }",
+            "func Close",
+        );
+        assert_ne!(method.id, free.id);
+        for (name, invocation, target) in [
+            ("Method", "value.Close()", method),
+            ("Free", "Close()", free),
+        ] {
+            let caller = function(&built.nodes, name, None);
+            // Close() also occurs in declarations and the selector. Select the
+            // actual free invocation by its unique return statement instead.
+            if name == "Free" {
+                let site = source.find("return Close()").unwrap() + "return ".len();
+                assert_eq!(call_facts_at(&built, file, site).len(), 1);
+                let (_, edges) = graph_from_call_sites(&built, file, &[site]);
+                exact_calls(&edges, caller, &[target]);
+            } else {
+                inheritance_site(&built, file, source, invocation, caller, &[target]);
+            }
+            exact_calls(&built.edges, caller, &[target]);
+        }
+    }
+
+    #[test]
+    fn interface_receiver_keeps_contract_without_implementation_or_free_fanout() {
+        let file = "ordinary_interface.go";
+        let source = r#"package demo
+type Closer interface { Close() error }
+type Worker struct {}
+func (Worker) Close() error { return nil }
+func Close() error { return nil }
+var _ Closer = Worker{}
+func Invoke(value Closer) error { return value.Close() }
+"#;
+        let built = graph_with_facts(&[(file, source)]);
+        inventory(&built.nodes, &["Close", "Close", "Close", "Invoke"]);
+        let contract = inheritance_declaration(
+            &built.nodes,
+            file,
+            source,
+            "type Closer interface { Close() error }",
+            "Close() error",
+        );
+        let caller = function(&built.nodes, "Invoke", None);
+        inheritance_site(&built, file, source, "value.Close()", caller, &[contract]);
+        exact_calls(&built.edges, caller, &[contract]);
+    }
+
+    #[test]
+    fn explicit_package_call_keeps_imported_target_and_local_free_call() {
+        let source = r#"package consumer
+import chosen "example.test/app/service"
+func Close() error { return nil }
+func Qualified() error { return chosen.Close() }
+func Free() error { return Close() }
+"#;
+        let native = graph_with_facts(&[("consumer/run.go", source)]);
+        let site = source.find("chosen.Close()").unwrap();
+        assert_eq!(call_facts_at(&native, "consumer/run.go", site).len(), 1);
+        let (nodes, edges) = module_graph(
+            &[
+                ("consumer/run.go", source),
+                (
+                    "service/close.go",
+                    "package service\nfunc Close() error { return nil }\n",
+                ),
+            ],
+            "module example.test/app\n\ngo 1.20\n",
+        );
+        inventory(&nodes, &["Close", "Close", "Qualified", "Free"]);
+        let imported = function(&nodes, "Close", Some("service."));
+        let local = function(&nodes, "Close", Some("consumer."));
+        assert_ne!(imported.id, local.id);
+        exact_calls(&edges, function(&nodes, "Qualified", None), &[imported]);
+        exact_calls(&edges, function(&nodes, "Free", None), &[local]);
+    }
+}

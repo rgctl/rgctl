@@ -662,3 +662,225 @@ CREATE FUNCTION outer_cast() RETURNS TEXT LANGUAGE sql AS $$ SELECT cast_scope.p
         exact_calls(&built.nodes, &built.edges, caller, &[target]);
     }
 }
+
+mod receiver_binding_contract {
+    use super::*;
+
+    fn inventory(built: &AcceptanceGraph, expected: &[&Node]) {
+        let actual: BTreeSet<_> = built
+            .nodes
+            .iter()
+            .filter(|node| node.node_type == NodeType::Function)
+            .map(|node| node.id)
+            .collect();
+        assert_eq!(
+            actual,
+            expected.iter().map(|node| node.id).collect(),
+            "retain exactly the source callable declarations, without external stubs"
+        );
+    }
+
+    fn invocation(
+        built: &AcceptanceGraph,
+        file: &str,
+        source: &str,
+        spelling: &str,
+        native_name: &str,
+        caller: &Node,
+        targets: &[&Node],
+    ) {
+        assert_eq!(source.matches(spelling).count(), 1);
+        let at = source.find(spelling).unwrap()
+            + if spelling.starts_with("SELECT ") {
+                "SELECT ".len()
+            } else {
+                0
+            };
+        let facts = call_facts_at(built, file, at);
+        assert_eq!(
+            facts.len(),
+            1,
+            "retain the original SQL invocation evidence"
+        );
+        assert_eq!(facts[0].from, caller.qualified_name.as_deref().unwrap());
+        assert_eq!(
+            facts[0].to, native_name,
+            "retain schema and identifier case"
+        );
+        let (nodes, edges) = graph_from_call_sites(built, file, &[at]);
+        exact_calls(&nodes, &edges, caller, targets);
+        exact_calls(&built.nodes, &built.edges, caller, targets);
+    }
+
+    #[test]
+    fn missing_schema_routine_does_not_bind_one_same_file_other_schema_routine() {
+        // external_api.finish is supplied by a dependency outside this graph.
+        let file = "missing_schema.sql";
+        let source = r#"
+CREATE SCHEMA unrelated;
+CREATE FUNCTION unrelated.finish() RETURNS INTEGER LANGUAGE sql AS $$ SELECT 1; $$;
+CREATE FUNCTION run() RETURNS INTEGER LANGUAGE sql AS $$ SELECT external_api.finish(); $$;
+"#;
+        let built = graph_with_facts(&[(file, source)]);
+        let decoy = signature_source(
+            &built.nodes,
+            file,
+            source,
+            "CREATE FUNCTION unrelated.finish",
+        );
+        let caller = signature_source(&built.nodes, file, source, "CREATE FUNCTION run");
+        inventory(&built, &[decoy, caller]);
+        invocation(
+            &built,
+            file,
+            source,
+            "external_api.finish()",
+            "external_api.finish",
+            caller,
+            &[],
+        );
+    }
+
+    #[test]
+    fn missing_schema_routine_does_not_bind_one_cross_file_sql_routine() {
+        let file = "external_caller.sql";
+        let source = "CREATE FUNCTION run() RETURNS INTEGER LANGUAGE sql AS $$ SELECT external_api.finish(); $$;";
+        let other = "CREATE SCHEMA unrelated; CREATE FUNCTION unrelated.finish() RETURNS INTEGER LANGUAGE sql AS $$ SELECT 1; $$;";
+        let built = graph_with_facts(&[(file, source), ("unrelated.sql", other)]);
+        let caller = signature_source(&built.nodes, file, source, "CREATE FUNCTION run");
+        let decoy = signature_source(
+            &built.nodes,
+            "unrelated.sql",
+            other,
+            "CREATE FUNCTION unrelated.finish",
+        );
+        inventory(&built, &[caller, decoy]);
+        invocation(
+            &built,
+            file,
+            source,
+            "external_api.finish()",
+            "external_api.finish",
+            caller,
+            &[],
+        );
+    }
+
+    #[test]
+    fn missing_schema_routine_does_not_bind_one_foreign_c_function() {
+        let file = "foreign_caller.sql";
+        let source = "CREATE FUNCTION run() RETURNS INTEGER LANGUAGE sql AS $$ SELECT external_api.finish(); $$;";
+        let built = graph_with_facts(&[
+            (file, source),
+            ("foreign_decoy.c", "int finish(void) { return 1; }"),
+        ]);
+        let caller = signature_source(&built.nodes, file, source, "CREATE FUNCTION run");
+        let decoys: Vec<_> = built
+            .nodes
+            .iter()
+            .filter(|node| {
+                node.node_type == NodeType::Function
+                    && node.qualified_name.as_deref() == Some("foreign_decoy::finish")
+            })
+            .collect();
+        assert_eq!(decoys.len(), 1, "retain the real foreign callable");
+        inventory(&built, &[caller, decoys[0]]);
+        invocation(
+            &built,
+            file,
+            source,
+            "external_api.finish()",
+            "external_api.finish",
+            caller,
+            &[],
+        );
+    }
+
+    #[test]
+    fn alias_cte_and_column_qualification_remain_non_call_references() {
+        let file = "relation_references.sql";
+        let source = r#"
+CREATE TABLE ledger (finish INTEGER);
+CREATE FUNCTION finish() RETURNS INTEGER LANGUAGE sql AS $$ SELECT 1; $$;
+CREATE FUNCTION report() RETURNS INTEGER LANGUAGE sql AS $$
+    WITH finish AS (SELECT item.finish FROM ledger AS item)
+    SELECT finish.finish FROM finish;
+$$;
+"#;
+        let built = graph_with_facts(&[(file, source)]);
+        let decoy = signature_source(&built.nodes, file, source, "CREATE FUNCTION finish");
+        let caller = signature_source(&built.nodes, file, source, "CREATE FUNCTION report");
+        inventory(&built, &[decoy, caller]);
+        declaration(&built.nodes, source, NodeType::Table, "CREATE TABLE ledger");
+        declaration(&built.nodes, source, NodeType::Variable, "finish INTEGER");
+        for spelling in ["item.finish", "finish.finish", "FROM ledger", "FROM finish"] {
+            assert_eq!(source.matches(spelling).count(), 1);
+            assert!(
+                call_facts_at(&built, file, source.find(spelling).unwrap()).is_empty(),
+                "a relation/column reference is not a native invocation: {spelling}"
+            );
+        }
+        assert!(
+            built
+                .extractions
+                .iter()
+                .flat_map(|file| &file.relations)
+                .all(|fact| fact.relation_type != rgctl_plugin_api::RelationType::Calls),
+            "non-call SQL syntax manufactured invocation evidence"
+        );
+        exact_calls(&built.nodes, &built.edges, caller, &[]);
+    }
+
+    #[test]
+    fn explicit_schema_folded_quoted_and_local_calls_keep_exact_targets() {
+        let file = "proven_schema.sql";
+        let source = r#"
+CREATE SCHEMA api;
+CREATE SCHEMA unrelated;
+CREATE FUNCTION api.finish() RETURNS INTEGER LANGUAGE sql AS $$ SELECT 1; $$;
+CREATE FUNCTION unrelated.finish() RETURNS INTEGER LANGUAGE sql AS $$ SELECT 2; $$;
+CREATE FUNCTION api."Finish"() RETURNS INTEGER LANGUAGE sql AS $$ SELECT 3; $$;
+CREATE FUNCTION local_value() RETURNS INTEGER LANGUAGE sql AS $$ SELECT 4; $$;
+CREATE FUNCTION folded() RETURNS INTEGER LANGUAGE sql AS $$ SELECT API.FINISH(); $$;
+CREATE FUNCTION quoted() RETURNS INTEGER LANGUAGE sql AS $$ SELECT api."Finish"(); $$;
+CREATE FUNCTION local_call() RETURNS INTEGER LANGUAGE sql AS $$ SELECT local_value(); $$;
+"#;
+        let built = graph_with_facts(&[(file, source)]);
+        let prefixes = [
+            "CREATE FUNCTION api.finish",
+            "CREATE FUNCTION unrelated.finish",
+            "CREATE FUNCTION api.\"Finish\"",
+            "CREATE FUNCTION local_value",
+            "CREATE FUNCTION folded",
+            "CREATE FUNCTION quoted",
+            "CREATE FUNCTION local_call",
+        ];
+        let declarations: Vec<_> = prefixes
+            .iter()
+            .map(|prefix| signature_source(&built.nodes, file, source, prefix))
+            .collect();
+        inventory(&built, &declarations);
+        for (caller, spelling, name, target) in [
+            (
+                declarations[4],
+                "API.FINISH()",
+                "api.finish",
+                declarations[0],
+            ),
+            (
+                declarations[5],
+                "SELECT api.\"Finish\"()",
+                "api.\"Finish\"",
+                declarations[2],
+            ),
+            (
+                declarations[6],
+                "SELECT local_value()",
+                "local_value",
+                declarations[3],
+            ),
+        ] {
+            invocation(&built, file, source, spelling, name, caller, &[target]);
+        }
+    }
+}

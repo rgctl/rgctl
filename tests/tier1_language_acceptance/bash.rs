@@ -211,3 +211,148 @@ fn function_keyword_and_parenthesized_declarations_preserve_spans_and_calls() {
     );
     assert_ne!(alternate.id, function(&nodes, "usual").id);
 }
+
+mod receiver_binding_contract {
+    use super::*;
+
+    // Bash has no OO receiver/member calls. These contracts cover the nearest
+    // applicable distinction: a command word is an executable/function name,
+    // never a selector whose basename can bind an unrelated function.
+    fn inventory(built: &AcceptanceGraph, expected: &[(&str, &str)]) {
+        let mut actual: Vec<_> = built
+            .nodes
+            .iter()
+            .filter(|node| node.node_type == NodeType::Function)
+            .map(|node| {
+                assert!(node.start_byte.is_some(), "phantom callable: {node:#?}");
+                let path = node.file_path.as_ref().expect("source callable path");
+                let file = Path::new(path.as_str())
+                    .file_name()
+                    .unwrap()
+                    .to_str()
+                    .unwrap();
+                (file.to_owned(), node.name.to_string())
+            })
+            .collect();
+        actual.sort();
+        let mut expected: Vec<_> = expected
+            .iter()
+            .map(|(file, name)| ((*file).to_owned(), (*name).to_owned()))
+            .collect();
+        expected.sort();
+        assert_eq!(actual, expected, "full callable inventory");
+    }
+
+    fn calls(built: &AcceptanceGraph, caller: &str, expected: &[&str]) {
+        let caller = function(&built.nodes, caller);
+        let actual: BTreeSet<_> = built
+            .edges
+            .iter()
+            .filter(|edge| edge.edge_type == EdgeType::Calls && edge.from == caller.id)
+            .map(|edge| edge.to)
+            .collect();
+        let expected: BTreeSet<_> = expected
+            .iter()
+            .map(|name| function(&built.nodes, name).id)
+            .collect();
+        assert_eq!(actual, expected, "full Calls targets from {}", caller.name);
+    }
+
+    fn native_command(built: &AcceptanceGraph, file: &str, source: &str, command: &str) {
+        let start = source.find(command).expect("unique command source");
+        assert_eq!(source.matches(command).count(), 1);
+        let facts = call_facts_at(built, file, start);
+        assert_eq!(facts.len(), 1, "preserve original native command evidence");
+        let extraction = built
+            .extractions
+            .iter()
+            .find(|extraction| extraction.path.ends_with(file))
+            .unwrap();
+        let (actual_start, end) = native_call_span(extraction, facts[0]).unwrap();
+        assert_eq!(
+            &source[actual_start..end],
+            command,
+            "exact native command span"
+        );
+    }
+
+    #[test]
+    fn explicit_external_path_does_not_capture_local_basename() {
+        let source = "helper() { :; }\nrun() { /opt/vendor/bin/helper; }\ndirect() { helper; }\n";
+        let built = graph_with_facts(&[("local.sh", source)]);
+        inventory(
+            &built,
+            &[
+                ("local.sh", "helper"),
+                ("local.sh", "run"),
+                ("local.sh", "direct"),
+            ],
+        );
+        native_command(&built, "local.sh", source, "/opt/vendor/bin/helper");
+        calls(&built, "run", &[]);
+        calls(&built, "direct", &["helper"]);
+        calls(&built, "helper", &[]);
+    }
+
+    #[test]
+    fn explicit_path_does_not_capture_other_shell_file_basename() {
+        let source = "run() { ./bin/helper; }\n";
+        let built =
+            graph_with_facts(&[("caller.sh", source), ("unrelated.sh", "helper() { :; }\n")]);
+        inventory(&built, &[("caller.sh", "run"), ("unrelated.sh", "helper")]);
+        native_command(&built, "caller.sh", source, "./bin/helper");
+        calls(&built, "run", &[]);
+        calls(&built, "helper", &[]);
+    }
+
+    #[test]
+    fn explicit_path_does_not_capture_foreign_language_basename() {
+        let source = "run() { ./bin/helper; }\n";
+        let built = graph_with_facts(&[
+            ("caller.sh", source),
+            ("foreign.py", "def helper():\n    pass\n"),
+        ]);
+        inventory(&built, &[("caller.sh", "run"), ("foreign.py", "helper")]);
+        native_command(&built, "caller.sh", source, "./bin/helper");
+        calls(&built, "run", &[]);
+        calls(&built, "helper", &[]);
+    }
+
+    #[test]
+    fn dotted_executable_name_is_not_a_member_selector() {
+        let source = "helper() { :; }\nrun() { vendor.helper; }\n";
+        let built = graph_with_facts(&[("dotted.sh", source)]);
+        inventory(&built, &[("dotted.sh", "helper"), ("dotted.sh", "run")]);
+        native_command(&built, "dotted.sh", source, "vendor.helper");
+        calls(&built, "run", &[]);
+        calls(&built, "helper", &[]);
+    }
+
+    #[test]
+    fn command_prefix_bypasses_function_but_direct_call_retains_it() {
+        let source = "helper() { :; }\nrun() { command helper; }\ndirect() { helper; }\n";
+        let built = graph_with_facts(&[("bypass.sh", source)]);
+        inventory(
+            &built,
+            &[
+                ("bypass.sh", "helper"),
+                ("bypass.sh", "run"),
+                ("bypass.sh", "direct"),
+            ],
+        );
+        native_command(&built, "bypass.sh", source, "command helper");
+        calls(&built, "run", &[]);
+        calls(&built, "direct", &["helper"]);
+        calls(&built, "helper", &[]);
+    }
+
+    #[test]
+    fn unknown_expanded_command_does_not_invent_function_target() {
+        let source = "helper() { :; }\nrun() { $1; }\n";
+        let built = graph_with_facts(&[("dynamic.sh", source)]);
+        inventory(&built, &[("dynamic.sh", "helper"), ("dynamic.sh", "run")]);
+        native_command(&built, "dynamic.sh", source, "$1");
+        calls(&built, "run", &[]);
+        calls(&built, "helper", &[]);
+    }
+}

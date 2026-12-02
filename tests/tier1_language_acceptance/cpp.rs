@@ -598,3 +598,168 @@ mod execution;
 
 #[path = "cpp_lambda_identity.rs"]
 mod lambda_identity;
+
+mod receiver_binding_contract {
+    use super::*;
+
+    fn declaration_inventory(graph: &AcceptanceGraph, expected: &[&str]) {
+        let callables: Vec<_> = graph
+            .nodes
+            .iter()
+            .filter(|node| node.node_type == NodeType::Function)
+            .collect();
+        let names: BTreeSet<_> = callables
+            .iter()
+            .map(|node| node.qualified_name.as_deref().unwrap_or(node.name.as_str()))
+            .collect();
+        assert_eq!(names, expected.iter().copied().collect());
+        assert_eq!(callables.len(), expected.len(), "no phantom callable nodes");
+        assert!(callables.iter().all(|node| node.start_byte.is_some()));
+    }
+
+    fn site_targets(
+        graph: &AcceptanceGraph,
+        file: &str,
+        source: &str,
+        text: &str,
+        caller: &str,
+        expected: &[&str],
+    ) {
+        assert_eq!(source.matches(text).count(), 1, "unique invocation");
+        let prefix = if text.starts_with("return ") {
+            "return ".len()
+        } else {
+            0
+        };
+        let start = source.find(text).unwrap() + prefix;
+        let invocation = &text[prefix..];
+        let facts = call_facts_at(graph, file, start);
+        assert_eq!(
+            facts.len(),
+            1,
+            "member invocation retains native call evidence"
+        );
+        let extraction = graph
+            .extractions
+            .iter()
+            .find(|extraction| extraction.path.ends_with(file))
+            .unwrap();
+        assert_eq!(
+            native_call_span(extraction, facts[0]),
+            Some((start, start + invocation.len())),
+            "native evidence identifies the actual source invocation"
+        );
+        let targets: Vec<_> = expected
+            .iter()
+            .map(|name| function(&graph.nodes, name))
+            .collect();
+        exact_calls(
+            &graph.nodes,
+            &graph.edges,
+            function(&graph.nodes, caller),
+            &targets,
+        );
+        let (nodes, edges) = graph_from_call_sites(graph, file, &[start]);
+        let targets: Vec<_> = expected.iter().map(|name| function(&nodes, name)).collect();
+        exact_calls(&nodes, &edges, function(&nodes, caller), &targets);
+    }
+
+    #[test]
+    fn standard_receiver_does_not_capture_same_file_free_function() {
+        // The standard library declaration is valid but outside this source graph.
+        let file = "src/standard_receiver.cpp";
+        let source = "#include <vector>\nint size() { return 1; }\nint run(const std::vector<int>& values) { return values.size(); }\n";
+        let graph = graph_with_facts(&[(file, source)]);
+        declaration_inventory(&graph, &["size", "run"]);
+        site_targets(&graph, file, source, "values.size()", "run", &[]);
+    }
+
+    #[test]
+    fn external_receiver_does_not_capture_same_file_unrelated_method() {
+        // vendor.hpp supplies Vendor::Client::flush; its source is omitted.
+        let file = "src/external_receiver.cpp";
+        let source = "#include \"vendor.hpp\"\nstruct Decoy { int flush() { return 1; } };\nint run(Vendor::Client& client) { return client.flush(); }\n";
+        let graph = graph_with_facts(&[(file, source)]);
+        declaration_inventory(&graph, &["Decoy::flush", "run"]);
+        site_targets(&graph, file, source, "client.flush()", "run", &[]);
+    }
+
+    #[test]
+    fn external_arrow_receiver_does_not_capture_cross_file_callable() {
+        let file = "src/external_arrow.cpp";
+        let source = "#include \"vendor.hpp\"\nint run(Vendor::Client* client) { return client->flush(); }\n";
+        // Each graph has exactly one eligible homonym: ambiguity must not hide
+        // an incorrect selector-only fallback.
+        for (decoy, declaration) in [
+            ("int flush() { return 1; }\n", "flush"),
+            (
+                "struct Decoy { int flush() { return 1; } };\n",
+                "Decoy::flush",
+            ),
+        ] {
+            let graph = graph_with_facts(&[(file, source), ("src/decoy.cpp", decoy)]);
+            declaration_inventory(&graph, &["run", declaration]);
+            site_targets(&graph, file, source, "client->flush()", "run", &[]);
+        }
+    }
+
+    #[test]
+    fn external_receiver_does_not_capture_foreign_language_function() {
+        let file = "src/external_foreign.cpp";
+        let source =
+            "#include \"vendor.hpp\"\nint run(Vendor::Client& client) { return client.flush(); }\n";
+        let graph = graph_with_facts(&[
+            (file, source),
+            ("src/decoy.c", "int flush(void) { return 1; }\n"),
+        ]);
+        declaration_inventory(&graph, &["run", "decoy::flush"]);
+        site_targets(&graph, file, source, "client.flush()", "run", &[]);
+    }
+
+    #[test]
+    fn dependent_receiver_does_not_capture_unrelated_free_function() {
+        // This valid template requires flush only when instantiated. Nothing in
+        // its source proves a particular receiver class or method declaration.
+        let file = "src/dependent_receiver.cpp";
+        let source = "int flush() { return 1; }\ntemplate<typename T> int run(T& value) { return value.flush(); }\n";
+        let graph = graph_with_facts(&[(file, source)]);
+        declaration_inventory(&graph, &["flush", "run"]);
+        site_targets(&graph, file, source, "value.flush()", "run", &[]);
+    }
+
+    #[test]
+    fn proven_dot_arrow_free_and_qualified_calls_retain_exact_targets() {
+        let file = "src/proven_receivers.cpp";
+        let source = r#"struct Known { int flush() { return 1; } };
+struct Decoy { int flush() { return 2; } };
+int flush() { return 3; }
+namespace Utility { int flush() { return 4; } }
+int dot(Known& value) { return value.flush(); }
+int arrow(Known* value) { return value->flush(); }
+int free_call() { return flush(); }
+int qualified_call() { return Utility::flush(); }
+"#;
+        let graph = graph_with_facts(&[(file, source)]);
+        declaration_inventory(
+            &graph,
+            &[
+                "Known::flush",
+                "Decoy::flush",
+                "flush",
+                "Utility::flush",
+                "dot",
+                "arrow",
+                "free_call",
+                "qualified_call",
+            ],
+        );
+        for (text, caller, target) in [
+            ("value.flush()", "dot", "Known::flush"),
+            ("value->flush()", "arrow", "Known::flush"),
+            ("return flush()", "free_call", "flush"),
+            ("Utility::flush()", "qualified_call", "Utility::flush"),
+        ] {
+            site_targets(&graph, file, source, text, caller, &[target]);
+        }
+    }
+}

@@ -912,3 +912,299 @@ fn prove_inheritance_site(
     );
     prove_site(graph, file, source, site, expected);
 }
+
+mod receiver_binding_contract {
+    use super::*;
+
+    fn inventory(built: &AcceptanceGraph, expected: &[&str]) {
+        let functions: Vec<_> = built
+            .nodes
+            .iter()
+            .filter(|node| node.node_type == NodeType::Function)
+            .map(|node| {
+                node.qualified_name
+                    .as_deref()
+                    .expect("source callable identity")
+            })
+            .collect();
+        assert_eq!(
+            functions.len(),
+            expected.len(),
+            "no missing or phantom callable: {functions:?}"
+        );
+        assert_eq!(
+            functions.into_iter().collect::<BTreeSet<_>>(),
+            expected.iter().copied().collect()
+        );
+    }
+
+    fn site(
+        built: &AcceptanceGraph,
+        file: &str,
+        source: &str,
+        invocation: &str,
+        caller: &str,
+        targets: &[&str],
+    ) {
+        let caller = function(&built.nodes, caller);
+        let (start, end) = caller
+            .start_byte
+            .zip(caller.end_byte)
+            .expect("source caller span");
+        let body = &source[start as usize..end as usize];
+        assert_eq!(body.matches(invocation).count(), 1);
+        let at = start as usize + body.find(invocation).unwrap();
+        let facts = call_facts_for_span(built, file, at, at + invocation.len());
+        assert_eq!(
+            facts.len(),
+            1,
+            "retain native invocation {invocation}: {facts:#?}"
+        );
+        assert_eq!(facts[0].from, caller.qualified_name.as_deref().unwrap());
+        let (nodes, edges) = graph_from_call_sites(built, file, &[at]);
+        let targets: Vec<_> = targets
+            .iter()
+            .map(|target| function(&nodes, target))
+            .collect();
+        exact_calls(
+            &nodes,
+            &edges,
+            function(&nodes, caller.qualified_name.as_deref().unwrap()),
+            &targets,
+        );
+    }
+
+    #[test]
+    fn standard_receiver_does_not_bind_the_only_same_file_free_function() {
+        let source = r#"
+func lowercased() -> String { return "decoy" }
+func render(_ text: String) -> String { return text.lowercased() }
+"#;
+        let built = graph_with_facts(&[("Standard.swift", source)]);
+        inventory(&built, &["lowercased", "render"]);
+        site(
+            &built,
+            "Standard.swift",
+            source,
+            "text.lowercased()",
+            "render",
+            &[],
+        );
+        for caller in ["render", "lowercased"] {
+            exact_calls(
+                &built.nodes,
+                &built.edges,
+                function(&built.nodes, caller),
+                &[],
+            );
+        }
+    }
+
+    #[test]
+    fn external_receiver_does_not_bind_the_only_cross_file_free_function() {
+        // TransportKit supplies RemoteChannel.flush(); its declarations are absent.
+        let source = r#"
+import TransportKit
+func send(_ channel: RemoteChannel) { channel.flush() }
+"#;
+        let built =
+            graph_with_facts(&[("Send.swift", source), ("Decoy.swift", "func flush() {}\n")]);
+        inventory(&built, &["send", "flush"]);
+        site(&built, "Send.swift", source, "channel.flush()", "send", &[]);
+        for caller in ["send", "flush"] {
+            exact_calls(
+                &built.nodes,
+                &built.edges,
+                function(&built.nodes, caller),
+                &[],
+            );
+        }
+    }
+
+    #[test]
+    fn standard_receiver_does_not_bind_the_only_foreign_callable() {
+        let source = "func render(_ text: String) -> String { return text.lowercased() }\n";
+        let built = graph_with_facts(&[
+            ("Standard.swift", source),
+            ("decoy.py", "def lowercased():\n    return 'decoy'\n"),
+        ]);
+        inventory(&built, &["render", "decoy.lowercased"]);
+        site(
+            &built,
+            "Standard.swift",
+            source,
+            "text.lowercased()",
+            "render",
+            &[],
+        );
+        for caller in ["render", "decoy.lowercased"] {
+            exact_calls(
+                &built.nodes,
+                &built.edges,
+                function(&built.nodes, caller),
+                &[],
+            );
+        }
+    }
+
+    #[test]
+    fn external_receiver_does_not_bind_an_unrelated_type_method() {
+        let source = r#"
+import TransportKit
+struct Unrelated { func flush() {} }
+func send(_ channel: RemoteChannel) {
+    let selected = channel
+    selected.flush()
+}
+"#;
+        let built = graph_with_facts(&[("External.swift", source)]);
+        inventory(&built, &["Unrelated.flush", "send"]);
+        site(
+            &built,
+            "External.swift",
+            source,
+            "selected.flush()",
+            "send",
+            &[],
+        );
+        for caller in ["send", "Unrelated.flush"] {
+            exact_calls(
+                &built.nodes,
+                &built.edges,
+                function(&built.nodes, caller),
+                &[],
+            );
+        }
+    }
+
+    #[test]
+    fn concrete_receiver_and_actual_free_and_static_calls_keep_exact_targets() {
+        let source = r#"
+struct Worker { func finish() -> Int { return 1 } }
+struct Unrelated { func finish() -> Int { return 2 } }
+func finish() -> Int { return 3 }
+struct Utility { static func finish() -> Int { return 4 } }
+func concrete(_ worker: Worker) -> Int { return worker.finish() }
+func free() -> Int { return finish() }
+func qualified() -> Int { return Utility.finish() }
+"#;
+        let built = graph_with_facts(&[("Concrete.swift", source)]);
+        inventory(
+            &built,
+            &[
+                "Worker.finish",
+                "Unrelated.finish",
+                "finish",
+                "Utility.finish",
+                "concrete",
+                "free",
+                "qualified",
+            ],
+        );
+        for (caller, invocation, target) in [
+            ("concrete", "worker.finish()", "Worker.finish"),
+            ("free", "finish()", "finish"),
+            ("qualified", "Utility.finish()", "Utility.finish"),
+        ] {
+            site(
+                &built,
+                "Concrete.swift",
+                source,
+                invocation,
+                caller,
+                &[target],
+            );
+            exact_calls(
+                &built.nodes,
+                &built.edges,
+                function(&built.nodes, caller),
+                &[function(&built.nodes, target)],
+            );
+        }
+        for caller in [
+            "Worker.finish",
+            "Unrelated.finish",
+            "finish",
+            "Utility.finish",
+        ] {
+            exact_calls(
+                &built.nodes,
+                &built.edges,
+                function(&built.nodes, caller),
+                &[],
+            );
+        }
+    }
+
+    #[test]
+    fn protocol_and_generic_receivers_use_source_contract_without_runtime_fanout() {
+        // run is a requirement: keep its declaration, not all conformer bodies.
+        // stamp is extension-only: the protocol's extension is the static contract.
+        let source = r#"
+protocol Runner { func run() -> Int }
+extension Runner { func stamp() -> Int { return 7 } }
+struct Worker: Runner { func run() -> Int { return 1 } }
+struct Alternate: Runner { func run() -> Int { return 2 } }
+struct Unrelated {
+    func run() -> Int { return 3 }
+    func stamp() -> Int { return 4 }
+}
+func existential(_ runner: Runner) -> Int { return runner.run() }
+func generic<T: Runner>(_ value: T) -> Int { return value.run() }
+func extensionCall(_ runner: Runner) -> Int { return runner.stamp() }
+func genericExtension<T: Runner>(_ value: T) -> Int { return value.stamp() }
+"#;
+        let built = graph_with_facts(&[("Contracts.swift", source)]);
+        inventory(
+            &built,
+            &[
+                "Runner.run",
+                "Runner.stamp",
+                "Worker.run",
+                "Alternate.run",
+                "Unrelated.run",
+                "Unrelated.stamp",
+                "existential",
+                "generic",
+                "extensionCall",
+                "genericExtension",
+            ],
+        );
+        for (caller, invocation, target) in [
+            ("existential", "runner.run()", "Runner.run"),
+            ("generic", "value.run()", "Runner.run"),
+            ("extensionCall", "runner.stamp()", "Runner.stamp"),
+            ("genericExtension", "value.stamp()", "Runner.stamp"),
+        ] {
+            site(
+                &built,
+                "Contracts.swift",
+                source,
+                invocation,
+                caller,
+                &[target],
+            );
+            exact_calls(
+                &built.nodes,
+                &built.edges,
+                function(&built.nodes, caller),
+                &[function(&built.nodes, target)],
+            );
+        }
+        for caller in [
+            "Runner.run",
+            "Runner.stamp",
+            "Worker.run",
+            "Alternate.run",
+            "Unrelated.run",
+            "Unrelated.stamp",
+        ] {
+            exact_calls(
+                &built.nodes,
+                &built.edges,
+                function(&built.nodes, caller),
+                &[],
+            );
+        }
+    }
+}

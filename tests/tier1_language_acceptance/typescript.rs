@@ -533,3 +533,230 @@ fn parameter_shadowing_blocks_import_usage_only_in_its_function() {
 
 #[path = "typescript_overrides.rs"]
 mod overrides;
+
+mod receiver_binding_contract {
+    use super::*;
+
+    fn inventory(built: &AcceptanceGraph, expected: usize) {
+        let native = built
+            .extractions
+            .iter()
+            .flat_map(|extraction| &extraction.symbols)
+            .filter(|symbol| symbol.symbol_type == rgctl_plugin_api::SymbolType::Function)
+            .count();
+        assert_eq!(
+            native, expected,
+            "retain actual source callable declarations"
+        );
+        assert_eq!(
+            built
+                .nodes
+                .iter()
+                .filter(|node| node.node_type == NodeType::Function)
+                .count(),
+            expected,
+            "do not invent callable nodes for unresolved receiver members"
+        );
+    }
+
+    fn site(
+        built: &AcceptanceGraph,
+        file: &str,
+        source: &str,
+        invocation: &str,
+        caller: &Node,
+        targets: &[&Node],
+    ) {
+        assert_eq!(source.matches(invocation).count(), 1);
+        let start = source.find(invocation).unwrap();
+        let facts = call_facts_at(built, file, start);
+        assert_eq!(facts.len(), 1, "retain one original receiver invocation");
+        assert_eq!(facts[0].from, caller.qualified_name.as_deref().unwrap());
+        let (_, edges) = graph_from_call_sites(built, file, &[start]);
+        exact_callees(&built.nodes, &edges, caller, targets);
+    }
+
+    fn declared<'a>(built: &'a AcceptanceGraph, suffix: &str) -> &'a Node {
+        let found: Vec<_> = built
+            .nodes
+            .iter()
+            .filter(|node| {
+                node.node_type == NodeType::Function
+                    && node
+                        .qualified_name
+                        .as_deref()
+                        .is_some_and(|name| name.ends_with(suffix.trim_start_matches('.')))
+            })
+            .collect();
+        assert_eq!(found.len(), 1, "unique source callable {suffix}: {found:?}");
+        found[0]
+    }
+
+    #[test]
+    fn any_receiver_does_not_capture_a_same_file_free_function() {
+        let source = r#"
+function inspect(): number { return 1; }
+function run(value: any): number { return value.inspect(); }
+"#;
+        let built = graph_with_facts(&[("any_local.ts", source)]);
+        inventory(&built, 2);
+        named(&built.nodes, NodeType::Function, "inspect");
+        let run = named(&built.nodes, NodeType::Function, "run");
+        site(&built, "any_local.ts", source, "value.inspect()", run, &[]);
+        exact_callees(&built.nodes, &built.edges, run, &[]);
+    }
+
+    #[test]
+    fn external_receiver_does_not_capture_a_cross_file_free_function() {
+        // The valid vendor type and its member declaration are outside this graph.
+        let source = r#"
+import type { Client } from 'vendor';
+export function run(value: Client): number { return value.inspect(); }
+"#;
+        let built = graph_with_facts(&[
+            ("external.ts", source),
+            (
+                "unrelated.ts",
+                "export function inspect(): number { return 1; }",
+            ),
+        ]);
+        inventory(&built, 2);
+        named(&built.nodes, NodeType::Function, "inspect");
+        let run = named(&built.nodes, NodeType::Function, "run");
+        site(&built, "external.ts", source, "value.inspect()", run, &[]);
+        exact_callees(&built.nodes, &built.edges, run, &[]);
+    }
+
+    #[test]
+    fn any_receiver_does_not_capture_a_unique_foreign_function() {
+        let source = "export function run(value: any): number { return value.inspect(); }";
+        let built = graph_with_facts(&[
+            ("foreign_receiver.ts", source),
+            ("unrelated.py", "def inspect():\n    return 1\n"),
+        ]);
+        inventory(&built, 2);
+        named(&built.nodes, NodeType::Function, "inspect");
+        let run = named(&built.nodes, NodeType::Function, "run");
+        site(
+            &built,
+            "foreign_receiver.ts",
+            source,
+            "value.inspect()",
+            run,
+            &[],
+        );
+        exact_callees(&built.nodes, &built.edges, run, &[]);
+    }
+
+    #[test]
+    fn any_receiver_does_not_capture_an_unrelated_class_method() {
+        let source = r#"
+class Decoy { inspect(): number { return 1; } }
+function run(value: any): number { return value.inspect(); }
+"#;
+        let built = graph_with_facts(&[("unrelated_method.ts", source)]);
+        inventory(&built, 2);
+        declared(&built, ".Decoy.inspect");
+        let run = named(&built.nodes, NodeType::Function, "run");
+        site(
+            &built,
+            "unrelated_method.ts",
+            source,
+            "value.inspect()",
+            run,
+            &[],
+        );
+        exact_callees(&built.nodes, &built.edges, run, &[]);
+    }
+
+    #[test]
+    fn concrete_receiver_and_real_free_and_qualified_calls_keep_exact_targets() {
+        let source = r#"
+class Client { inspect(): number { return 1; } }
+class Decoy { inspect(): number { return 2; } }
+function inspect(): number { return 3; }
+namespace Tools { export function inspect(): number { return 4; } }
+function run(value: Client): number {
+    return value.inspect() + inspect() + Tools.inspect();
+}
+"#;
+        let built = graph_with_facts(&[("proven.ts", source)]);
+        inventory(&built, 5);
+        let concrete = declared(&built, ".Client.inspect");
+        declared(&built, ".Decoy.inspect");
+        let qualified = declared(&built, ".Tools.inspect");
+        let free_start = source
+            .find("function inspect(): number { return 3; }")
+            .unwrap() as u32;
+        let free: Vec<_> = built
+            .nodes
+            .iter()
+            .filter(|node| {
+                node.node_type == NodeType::Function && node.start_byte == Some(free_start)
+            })
+            .collect();
+        assert_eq!(free.len(), 1, "retain the actual free function declaration");
+        let free = free[0];
+        let run = named(&built.nodes, NodeType::Function, "run");
+        site(
+            &built,
+            "proven.ts",
+            source,
+            "value.inspect()",
+            run,
+            &[concrete],
+        );
+        site(
+            &built,
+            "proven.ts",
+            source,
+            "inspect() + Tools",
+            run,
+            &[free],
+        );
+        site(
+            &built,
+            "proven.ts",
+            source,
+            "Tools.inspect()",
+            run,
+            &[qualified],
+        );
+        exact_callees(
+            &built.nodes,
+            &built.edges,
+            run,
+            &[concrete, free, qualified],
+        );
+    }
+
+    #[test]
+    fn constrained_generic_receiver_calls_its_interface_contract_only() {
+        let source = r#"
+interface Inspectable { inspect(): number; }
+class First implements Inspectable { inspect(): number { return 1; } }
+class Second implements Inspectable { inspect(): number { return 2; } }
+function throughInterface(value: Inspectable): number { return value.inspect(); }
+function throughGeneric<T extends Inspectable>(value: T): number { return value.inspect(); }
+"#;
+        let built = graph_with_facts(&[("generic_receiver.ts", source)]);
+        inventory(&built, 5);
+        let contract = declared(&built, ".Inspectable.inspect");
+        declared(&built, ".First.inspect");
+        declared(&built, ".Second.inspect");
+        for (name, marker) in [
+            ("throughInterface", "function throughInterface"),
+            ("throughGeneric", "function throughGeneric"),
+        ] {
+            let caller = named(&built.nodes, NodeType::Function, name);
+            let start = source.find(marker).unwrap();
+            let invocation = start + source[start..].find("value.inspect()").unwrap();
+            let facts = call_facts_at(&built, "generic_receiver.ts", invocation);
+            assert_eq!(facts.len(), 1, "retain the original {name} invocation");
+            assert_eq!(facts[0].from, caller.qualified_name.as_deref().unwrap());
+            let (_, edges) = graph_from_call_sites(&built, "generic_receiver.ts", &[invocation]);
+            exact_callees(&built.nodes, &edges, caller, &[contract]);
+            exact_callees(&built.nodes, &built.edges, caller, &[contract]);
+        }
+    }
+}

@@ -1442,3 +1442,232 @@ class Invoke {
     }
     exact_calls(nodes, &built.edges, caller, &[parent, child, contract]);
 }
+
+mod receiver_binding_contract {
+    use super::*;
+
+    fn inventory(nodes: &[Node], expected: &[&Node]) {
+        let actual: BTreeSet<_> = nodes
+            .iter()
+            .filter(|node| node.node_type == NodeType::Function)
+            .map(|node| node.id)
+            .collect();
+        let expected: BTreeSet<_> = expected.iter().map(|node| node.id).collect();
+        assert_eq!(actual, expected, "retain only actual callable declarations");
+    }
+
+    fn site(
+        built: &AcceptanceGraph,
+        file: &str,
+        source: &str,
+        call: &str,
+        caller: &Node,
+        expected: &[&Node],
+    ) {
+        assert_eq!(source.matches(call).count(), 1, "unique written invocation");
+        let start = source.find(call).unwrap();
+        let facts = call_facts_at(built, file, start);
+        assert_eq!(facts.len(), 1, "retain original native receiver call");
+        assert_eq!(facts[0].from, caller.qualified_name.as_deref().unwrap());
+        let extraction = built
+            .extractions
+            .iter()
+            .find(|extraction| extraction.path.ends_with(file))
+            .unwrap();
+        assert_eq!(
+            native_call_span(extraction, facts[0]),
+            Some((start, start + call.len())),
+            "preserve exact original invocation span"
+        );
+        let (nodes, edges) = graph_from_call_sites(built, file, &[start]);
+        let original: BTreeSet<_> = built
+            .nodes
+            .iter()
+            .filter(|node| node.node_type == NodeType::Function)
+            .map(|node| node.id)
+            .collect();
+        let selected: BTreeSet<_> = nodes
+            .iter()
+            .filter(|node| node.node_type == NodeType::Function)
+            .map(|node| node.id)
+            .collect();
+        assert_eq!(
+            selected, original,
+            "source-site projection retains declarations"
+        );
+        exact_calls(&nodes, &edges, caller, expected);
+    }
+
+    #[test]
+    fn standard_receiver_does_not_capture_same_file_static_method() {
+        // StringBuilder.Clear is a valid standard-library method. Its source is
+        // outside this graph; the enclosing class's homonym is unrelated.
+        let source = r#"
+class Runner {
+    static void Clear() {}
+    static void Run(System.Text.StringBuilder receiver) { receiver.Clear(); }
+}
+"#;
+        let built = graph_with_facts(&[("SameFile.cs", source)]);
+        let caller = method(&built.nodes, "Runner.Run");
+        inventory(
+            &built.nodes,
+            &[caller, method(&built.nodes, "Runner.Clear")],
+        );
+        site(
+            &built,
+            "SameFile.cs",
+            source,
+            "receiver.Clear()",
+            caller,
+            &[],
+        );
+        exact_calls(&built.nodes, &built.edges, caller, &[]);
+    }
+
+    #[test]
+    fn standard_receiver_does_not_capture_cross_file_method() {
+        let source = r#"
+class Runner {
+    static void Run(System.Text.StringBuilder receiver) { receiver.Clear(); }
+}
+"#;
+        let built = graph_with_facts(&[
+            ("External.cs", source),
+            ("Decoy.cs", "class Decoy { public void Clear() {} }"),
+        ]);
+        let caller = method(&built.nodes, "Runner.Run");
+        inventory(&built.nodes, &[caller, method(&built.nodes, "Decoy.Clear")]);
+        site(
+            &built,
+            "External.cs",
+            source,
+            "receiver.Clear()",
+            caller,
+            &[],
+        );
+        exact_calls(&built.nodes, &built.edges, caller, &[]);
+    }
+
+    #[test]
+    fn standard_receiver_does_not_capture_foreign_function() {
+        let source = r#"
+class Runner {
+    static void Run(System.Text.StringBuilder receiver) { receiver.Clear(); }
+}
+"#;
+        let built =
+            graph_with_facts(&[("Foreign.cs", source), ("decoy.c", "void Clear(void) {}\n")]);
+        let caller = method(&built.nodes, "Runner.Run");
+        let decoy = import_source_function(&built.nodes, "decoy.c", "Clear");
+        inventory(&built.nodes, &[caller, decoy]);
+        site(
+            &built,
+            "Foreign.cs",
+            source,
+            "receiver.Clear()",
+            caller,
+            &[],
+        );
+        exact_calls(&built.nodes, &built.edges, caller, &[]);
+    }
+
+    #[test]
+    fn proven_concrete_receiver_and_explicit_static_call_keep_distinct_targets() {
+        let source = r#"
+sealed class Worker { public void Finish() {} }
+static class Tools { public static void Finish() {} }
+class Runner {
+    static void Run(Worker receiver) { receiver.Finish(); Tools.Finish(); }
+}
+"#;
+        let built = graph_with_facts(&[("Concrete.cs", source)]);
+        let caller = method(&built.nodes, "Runner.Run");
+        let concrete = method(&built.nodes, "Worker.Finish");
+        let qualified = method(&built.nodes, "Tools.Finish");
+        inventory(&built.nodes, &[caller, concrete, qualified]);
+        site(
+            &built,
+            "Concrete.cs",
+            source,
+            "receiver.Finish()",
+            caller,
+            &[concrete],
+        );
+        site(
+            &built,
+            "Concrete.cs",
+            source,
+            "Tools.Finish()",
+            caller,
+            &[qualified],
+        );
+        exact_calls(&built.nodes, &built.edges, caller, &[concrete, qualified]);
+    }
+
+    #[test]
+    fn interface_receiver_keeps_source_contract_without_implementation_fanout() {
+        let source = r#"
+interface IWorker { void Finish(); }
+sealed class Worker : IWorker { public void Finish() {} }
+class Decoy { public void Finish() {} }
+class Runner {
+    static void Run(IWorker receiver) { receiver.Finish(); }
+}
+"#;
+        let built = graph_with_facts(&[("Interface.cs", source)]);
+        let caller = method(&built.nodes, "Runner.Run");
+        let contract = method(&built.nodes, "IWorker.Finish");
+        inventory(
+            &built.nodes,
+            &[
+                caller,
+                contract,
+                method(&built.nodes, "Worker.Finish"),
+                method(&built.nodes, "Decoy.Finish"),
+            ],
+        );
+        site(
+            &built,
+            "Interface.cs",
+            source,
+            "receiver.Finish()",
+            caller,
+            &[contract],
+        );
+        exact_calls(&built.nodes, &built.edges, caller, &[contract]);
+    }
+
+    #[test]
+    fn constrained_generic_receiver_keeps_interface_source_contract() {
+        let source = r#"
+interface IWorker { void Finish(); }
+sealed class Worker : IWorker { public void Finish() {} }
+class Decoy { public void Finish() {} }
+class Runner {
+    static void Run<T>(T receiver) where T : IWorker { receiver.Finish(); }
+}
+"#;
+        let built = graph_with_facts(&[("Constrained.cs", source)]);
+        let caller = method(&built.nodes, "Runner.Run");
+        let contract = method(&built.nodes, "IWorker.Finish");
+        inventory(
+            &built.nodes,
+            &[
+                caller,
+                contract,
+                method(&built.nodes, "Worker.Finish"),
+                method(&built.nodes, "Decoy.Finish"),
+            ],
+        );
+        site(
+            &built,
+            "Constrained.cs",
+            source,
+            "receiver.Finish()",
+            caller,
+            &[contract],
+        );
+        exact_calls(&built.nodes, &built.edges, caller, &[contract]);
+    }
+}

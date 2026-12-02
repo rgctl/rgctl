@@ -1090,3 +1090,286 @@ class Child extends Grand { int value() { return 9; } }
 
 #[path = "groovy_execution.rs"]
 mod execution;
+
+mod receiver_binding_contract {
+    use super::*;
+
+    fn inventory(built: &AcceptanceGraph, functions: &[&str]) {
+        let actual: Vec<_> = built
+            .nodes
+            .iter()
+            .filter(|node| node.node_type == NodeType::Function)
+            .map(|node| {
+                node.qualified_name
+                    .as_deref()
+                    .expect("source callable name")
+            })
+            .collect();
+        assert_eq!(
+            actual.len(),
+            functions.len(),
+            "no phantom callable declarations: {actual:#?}"
+        );
+        assert_eq!(
+            actual.into_iter().collect::<BTreeSet<_>>(),
+            functions.iter().copied().collect()
+        );
+    }
+
+    fn site(
+        built: &AcceptanceGraph,
+        file: &str,
+        source: &str,
+        invocation: &str,
+        caller: &str,
+        expected: &[&str],
+    ) {
+        assert_eq!(
+            source.matches(invocation).count(),
+            1,
+            "unique exact native invocation"
+        );
+        let start = source.find(invocation).unwrap();
+        let facts = call_facts_for_span(built, file, start, start + invocation.len());
+        assert_eq!(
+            facts.len(),
+            1,
+            "preserve native receiver call evidence at {invocation}: {facts:#?}"
+        );
+        assert_eq!(facts[0].from, caller, "native callable owner");
+        let (nodes, edges) =
+            graph_from_call_spans(built, file, &[(start, start + invocation.len())]);
+        exact_calls(&nodes, &edges, caller, expected);
+    }
+
+    #[test]
+    fn dynamic_receiver_does_not_capture_a_single_same_file_script_or_class_callable() {
+        // Each fixture has exactly one eligible selector decoy. A script method
+        // and the caller's own method are separate collision environments.
+        for (source, caller, declarations) in [
+            (
+                r#"
+def deliver() { return 1; }
+def invoke(def target) { return target.deliver(); }
+"#,
+                "invoke",
+                vec!["deliver", "invoke"],
+            ),
+            (
+                r#"
+class LocalCaller {
+    int deliver() { return 1; }
+    Object invoke(def target) { return target.deliver(); }
+}
+"#,
+                "LocalCaller.invoke",
+                vec!["LocalCaller.deliver", "LocalCaller.invoke"],
+            ),
+        ] {
+            let file = "DynamicLocal.groovy";
+            let built = graph_with_facts(&[(file, source)]);
+            site(&built, file, source, "target.deliver()", caller, &[]);
+            inventory(&built, &declarations);
+            exact_calls(&built.nodes, &built.edges, caller, &[]);
+        }
+    }
+
+    #[test]
+    fn external_receiver_does_not_capture_a_single_cross_file_method() {
+        // java.io.Writer.flush is a valid JDK API; its source is deliberately
+        // absent. This does not make the unrelated local method its declaration.
+        let file = "ExternalCaller.groovy";
+        let source = r#"
+class ExternalCaller {
+    void invoke(java.io.Writer target) { target.flush(); }
+}
+"#;
+        let built = graph_with_facts(&[
+            (file, source),
+            (
+                "other/Unrelated.groovy",
+                "package other;\nclass Unrelated { void flush() {} }\n",
+            ),
+        ]);
+        site(
+            &built,
+            file,
+            source,
+            "target.flush()",
+            "ExternalCaller.invoke",
+            &[],
+        );
+        inventory(&built, &["ExternalCaller.invoke", "other.Unrelated.flush"]);
+        exact_calls(&built.nodes, &built.edges, "ExternalCaller.invoke", &[]);
+    }
+
+    #[test]
+    fn dynamic_receiver_does_not_capture_a_single_foreign_language_function() {
+        let file = "ForeignCollision.groovy";
+        let source =
+            "class ForeignCaller { Object invoke(def target) { return target.deliver(); } }\n";
+        let built = graph_with_facts(&[
+            (file, source),
+            ("decoy.c", "int deliver(void) { return 1; }\n"),
+        ]);
+        site(
+            &built,
+            file,
+            source,
+            "target.deliver()",
+            "ForeignCaller.invoke",
+            &[],
+        );
+        inventory(&built, &["ForeignCaller.invoke", "deliver"]);
+        exact_calls(&built.nodes, &built.edges, "ForeignCaller.invoke", &[]);
+    }
+
+    #[test]
+    fn concrete_and_explicit_self_receivers_keep_their_source_targets_among_decoys() {
+        let file = "ConcreteProof.groovy";
+        let source = r#"
+@groovy.transform.CompileStatic
+class Concrete {
+    int deliver() { return 1; }
+    int invoke(Concrete target) { return target.deliver(); }
+    int own() { return this.deliver(); }
+}
+class Unrelated { int deliver() { return 2; } }
+"#;
+        let built = graph_with_facts(&[(file, source)]);
+        site(
+            &built,
+            file,
+            source,
+            "target.deliver()",
+            "Concrete.invoke",
+            &["Concrete.deliver"],
+        );
+        site(
+            &built,
+            file,
+            source,
+            "this.deliver()",
+            "Concrete.own",
+            &["Concrete.deliver"],
+        );
+        inventory(
+            &built,
+            &[
+                "Concrete.deliver",
+                "Concrete.invoke",
+                "Concrete.own",
+                "Unrelated.deliver",
+            ],
+        );
+        for caller in ["Concrete.invoke", "Concrete.own"] {
+            exact_calls(&built.nodes, &built.edges, caller, &["Concrete.deliver"]);
+        }
+    }
+
+    #[test]
+    fn interface_and_generic_owner_receivers_keep_exact_declaration_contracts() {
+        let file = "SourceContracts.groovy";
+        let source = r#"
+interface Delivery { int deliver(); }
+class DeliveryImpl implements Delivery { int deliver() { return 1; } }
+class DeliveryDecoy { int deliver() { return 2; } }
+class GenericBox<T> { T echo(T value) { return value; } }
+class EchoDecoy { String echo(String value) { return value; } }
+@groovy.transform.CompileStatic
+class ContractCaller {
+    int contract(Delivery target) { return target.deliver(); }
+    String generic(GenericBox<String> target) { return target.echo("ok"); }
+}
+"#;
+        let built = graph_with_facts(&[(file, source)]);
+        site(
+            &built,
+            file,
+            source,
+            "target.deliver()",
+            "ContractCaller.contract",
+            &["Delivery.deliver"],
+        );
+        site(
+            &built,
+            file,
+            source,
+            "target.echo(\"ok\")",
+            "ContractCaller.generic",
+            &["GenericBox.echo"],
+        );
+        inventory(
+            &built,
+            &[
+                "Delivery.deliver",
+                "DeliveryImpl.deliver",
+                "DeliveryDecoy.deliver",
+                "GenericBox.echo",
+                "EchoDecoy.echo",
+                "ContractCaller.contract",
+                "ContractCaller.generic",
+            ],
+        );
+        exact_calls(
+            &built.nodes,
+            &built.edges,
+            "ContractCaller.contract",
+            &["Delivery.deliver"],
+        );
+        exact_calls(
+            &built.nodes,
+            &built.edges,
+            "ContractCaller.generic",
+            &["GenericBox.echo"],
+        );
+    }
+
+    #[test]
+    fn script_methods_and_explicit_static_calls_still_resolve() {
+        let file = "ScriptCalls.groovy";
+        let source = r#"
+def finish() { return 1; }
+def invoke() { return finish(); }
+def qualified() { return StaticOwner.finish(); }
+class StaticOwner { static int finish() { return 2; } }
+class Decoy { static int finish() { return 3; } }
+"#;
+        let built = graph_with_facts(&[(file, source)]);
+        // The unqualified invocation is selected by its full source context so
+        // the suffix of StaticOwner.finish() cannot satisfy the evidence check.
+        let marker = "return finish();";
+        let start = source.find(marker).unwrap() + "return ".len();
+        let facts = call_facts_for_span(&built, file, start, start + "finish()".len());
+        assert_eq!(facts.len(), 1, "retain genuine script method invocation");
+        assert_eq!(facts[0].from, "invoke");
+        let (nodes, edges) =
+            graph_from_call_spans(&built, file, &[(start, start + "finish()".len())]);
+        exact_calls(&nodes, &edges, "invoke", &["finish"]);
+        site(
+            &built,
+            file,
+            source,
+            "StaticOwner.finish()",
+            "qualified",
+            &["StaticOwner.finish"],
+        );
+        inventory(
+            &built,
+            &[
+                "finish",
+                "invoke",
+                "qualified",
+                "StaticOwner.finish",
+                "Decoy.finish",
+            ],
+        );
+        exact_calls(&built.nodes, &built.edges, "invoke", &["finish"]);
+        exact_calls(
+            &built.nodes,
+            &built.edges,
+            "qualified",
+            &["StaticOwner.finish"],
+        );
+    }
+}

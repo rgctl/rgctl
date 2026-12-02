@@ -947,3 +947,239 @@ class VariableArray {
         exact_calls(&built.nodes, &built.edges, caller, &[target]);
     }
 }
+
+mod receiver_binding_contract {
+    use super::*;
+
+    fn inventory(built: &AcceptanceGraph, expected: &[&str]) {
+        let actual: std::collections::BTreeSet<_> = built
+            .nodes
+            .iter()
+            .filter(|node| node.node_type == NodeType::Function)
+            .map(|node| node.qualified_name.as_deref().unwrap_or(node.name.as_str()))
+            .collect();
+        assert_eq!(
+            actual,
+            expected.iter().copied().collect(),
+            "preserve source declarations without inventing external receiver methods"
+        );
+        assert_eq!(
+            built
+                .nodes
+                .iter()
+                .filter(|node| node.node_type == NodeType::Function)
+                .count(),
+            expected.len(),
+            "do not hide duplicate callable nodes behind qualified-name set equality"
+        );
+    }
+
+    fn site(
+        built: &AcceptanceGraph,
+        file: &str,
+        source: &str,
+        invocation: &str,
+        caller: &Node,
+        expected: &[&Node],
+    ) {
+        assert_eq!(source.matches(invocation).count(), 1);
+        let start = source.find(invocation).unwrap();
+        let span = (start, start + invocation.len());
+        let facts = call_facts_for_span(built, file, span.0, span.1);
+        assert_eq!(facts.len(), 1, "retain native invocation {invocation}");
+        assert_eq!(
+            facts[0].from,
+            caller
+                .qualified_name
+                .as_deref()
+                .unwrap_or(caller.name.as_str()),
+            "retain original native caller"
+        );
+        let (nodes, edges) = graph_from_call_spans(built, file, &[span]);
+        exact_calls(&nodes, &edges, caller, expected);
+    }
+
+    fn unresolved_string_receivers(files: &[(&str, &str)], decoy: &str) {
+        let built = graph_with_facts(files);
+        let (file, source) = files[0];
+        let decoys: Vec<_> = built
+            .nodes
+            .iter()
+            .filter(|node| {
+                node.node_type == NodeType::Function
+                    && node.qualified_name.as_deref().unwrap_or(node.name.as_str()) == decoy
+            })
+            .collect();
+        assert_eq!(decoys.len(), 1, "one exact source decoy {decoy}");
+        let decoy = decoys[0];
+        inventory(
+            &built,
+            &[
+                "Runner.ordinary",
+                "Runner.parenthesized",
+                decoy
+                    .qualified_name
+                    .as_deref()
+                    .unwrap_or(decoy.name.as_str()),
+            ],
+        );
+        // java.lang.String supplies length(); its dependency declarations are
+        // intentionally absent. Each graph contains exactly one length decoy.
+        for (owner, invocation) in [
+            ("Runner.ordinary", "text.length()"),
+            ("Runner.parenthesized", "(text).length()"),
+        ] {
+            let caller = function(&built.nodes, owner);
+            site(&built, file, source, invocation, caller, &[]);
+            exact_calls(&built.nodes, &built.edges, caller, &[]);
+        }
+    }
+
+    #[test]
+    fn external_string_receiver_does_not_call_same_file_static_helper() {
+        unresolved_string_receivers(
+            &[(
+                "Runner.java",
+                r#"
+class Runner {
+    static int length() { return 7; }
+    int ordinary(String text) { return text.length(); }
+    int parenthesized(String text) { return (text).length(); }
+}
+"#,
+            )],
+            "Runner.length",
+        );
+    }
+
+    #[test]
+    fn external_string_receiver_does_not_call_unrelated_same_file_method() {
+        unresolved_string_receivers(
+            &[(
+                "Runner.java",
+                r#"
+class Other { int length() { return 7; } }
+class Runner {
+    int ordinary(String text) { return text.length(); }
+    int parenthesized(String text) { return (text).length(); }
+}
+"#,
+            )],
+            "Other.length",
+        );
+    }
+
+    #[test]
+    fn external_string_receiver_does_not_call_cross_file_static_helper() {
+        unresolved_string_receivers(
+            &[
+                (
+                    "Runner.java",
+                    r#"
+class Runner {
+    int ordinary(String text) { return text.length(); }
+    int parenthesized(String text) { return (text).length(); }
+}
+"#,
+                ),
+                (
+                    "Other.java",
+                    "class Other { static int length() { return 7; } }",
+                ),
+            ],
+            "Other.length",
+        );
+    }
+
+    #[test]
+    fn external_string_receiver_does_not_call_foreign_c_function() {
+        unresolved_string_receivers(
+            &[
+                (
+                    "Runner.java",
+                    r#"
+class Runner {
+    int ordinary(String text) { return text.length(); }
+    int parenthesized(String text) { return (text).length(); }
+}
+"#,
+                ),
+                ("other.c", "int length(void) { return 7; }"),
+            ],
+            "length",
+        );
+    }
+
+    #[test]
+    fn proven_concrete_receiver_and_real_static_calls_keep_exact_targets() {
+        let file = "Concrete.java";
+        let source = r#"
+class Concrete { int length() { return 1; } }
+class Helpers { static int length() { return 2; } }
+class Runner {
+    int concrete(Concrete receiver) { return receiver.length(); }
+    int qualified() { return Helpers.length(); }
+    static int local(int ignored) { return 3; }
+    int bare() { return local(1); }
+}
+"#;
+        let built = graph_with_facts(&[(file, source)]);
+        inventory(
+            &built,
+            &[
+                "Concrete.length",
+                "Helpers.length",
+                "Runner.concrete",
+                "Runner.qualified",
+                "Runner.local",
+                "Runner.bare",
+            ],
+        );
+        for (owner, invocation, target) in [
+            ("Runner.concrete", "receiver.length()", "Concrete.length"),
+            ("Runner.qualified", "Helpers.length()", "Helpers.length"),
+            ("Runner.bare", "local(1)", "Runner.local"),
+        ] {
+            let caller = function(&built.nodes, owner);
+            let target = function(&built.nodes, target);
+            site(&built, file, source, invocation, caller, &[target]);
+            exact_calls(&built.nodes, &built.edges, caller, &[target]);
+        }
+    }
+
+    #[test]
+    fn interface_and_bounded_generic_receivers_keep_source_contract_only() {
+        let file = "Contract.java";
+        let source = r#"
+interface Contract { int length(); }
+class First implements Contract { public int length() { return 1; } }
+class Second implements Contract { public int length() { return 2; } }
+class Helpers { static int length() { return 3; } }
+class Runner {
+    int contract(Contract receiver) { return receiver.length(); }
+    <T extends Contract> int bounded(T value) { return value.length(); }
+}
+"#;
+        let built = graph_with_facts(&[(file, source)]);
+        inventory(
+            &built,
+            &[
+                "Contract.length",
+                "First.length",
+                "Second.length",
+                "Helpers.length",
+                "Runner.contract",
+                "Runner.bounded",
+            ],
+        );
+        let contract = function(&built.nodes, "Contract.length");
+        for (owner, invocation) in [
+            ("Runner.contract", "receiver.length()"),
+            ("Runner.bounded", "value.length()"),
+        ] {
+            let caller = function(&built.nodes, owner);
+            site(&built, file, source, invocation, caller, &[contract]);
+            exact_calls(&built.nodes, &built.edges, caller, &[contract]);
+        }
+    }
+}

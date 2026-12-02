@@ -541,3 +541,226 @@ def restored():
         binding,
     );
 }
+
+mod receiver_binding_contract {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    fn inventory(built: &AcceptanceGraph, expected: &[&Node], classes: &[&str]) {
+        let actual: BTreeSet<_> = built
+            .nodes
+            .iter()
+            .filter(|node| node.node_type == NodeType::Function)
+            .map(|node| node.id)
+            .collect();
+        assert_eq!(
+            actual,
+            expected.iter().map(|node| node.id).collect(),
+            "retain exactly the source callable declarations; no external/phantom callee"
+        );
+        let actual_classes: BTreeSet<_> = built
+            .nodes
+            .iter()
+            .filter(|node| node.node_type == NodeType::Class)
+            .map(|node| node.name.as_str())
+            .collect();
+        assert_eq!(actual_classes, classes.iter().copied().collect());
+    }
+
+    fn targets(edges: &[Edge], caller: &Node, expected: &[&Node]) {
+        let actual: BTreeSet<_> = edges
+            .iter()
+            .filter(|edge| edge.edge_type == EdgeType::Calls && edge.from == caller.id)
+            .map(|edge| edge.to)
+            .collect();
+        assert_eq!(
+            actual,
+            expected.iter().map(|node| node.id).collect(),
+            "receiver binding must have exactly the source-supported targets"
+        );
+    }
+
+    fn site(
+        built: &AcceptanceGraph,
+        file: &str,
+        source: &str,
+        invocation: &str,
+        caller: &Node,
+        expected: &[&Node],
+    ) {
+        assert_eq!(source.matches(invocation).count(), 1);
+        let at = source.find(invocation).unwrap();
+        let facts = call_facts_at(built, file, at);
+        assert_eq!(
+            facts.len(),
+            1,
+            "retain the native receiver/free-call evidence: {facts:#?}"
+        );
+        assert_eq!(facts[0].from, caller.qualified_name.as_deref().unwrap());
+        assert_eq!(
+            facts[0].to.rsplit('.').next(),
+            Some("convert"),
+            "retain the written selector, allowing a canonical qualified target"
+        );
+        let (nodes, edges) = graph_from_call_sites(built, file, &[at]);
+        let original: BTreeSet<_> = built.nodes.iter().map(|node| node.id).collect();
+        assert_eq!(
+            nodes.iter().map(|node| node.id).collect::<BTreeSet<_>>(),
+            original,
+            "selecting call evidence must preserve the declaration inventory"
+        );
+        targets(&edges, caller, expected);
+    }
+
+    #[test]
+    fn unknown_receiver_does_not_capture_same_file_free_function() {
+        let source = "def convert(value):\n    return value\n\ndef run(value):\n    return value.convert(1)\n";
+        let built = graph_with_facts(&[("receiver_same.py", source)]);
+        let run = function(&built.nodes, "run", "receiver_same");
+        let decoy = function(&built.nodes, "convert", "receiver_same");
+        inventory(&built, &[run, decoy], &[]);
+        site(
+            &built,
+            "receiver_same.py",
+            source,
+            "value.convert(1)",
+            run,
+            &[],
+        );
+        targets(&built.edges, run, &[]);
+    }
+
+    #[test]
+    fn unknown_receiver_does_not_capture_other_module_free_function() {
+        let source = "def run(value):\n    return value.convert(1)\n";
+        let built = graph_with_facts(&[
+            ("receiver_cross.py", source),
+            ("unrelated.py", "def convert(value):\n    return value\n"),
+        ]);
+        let run = function(&built.nodes, "run", "receiver_cross");
+        let decoy = function(&built.nodes, "convert", "unrelated");
+        inventory(&built, &[run, decoy], &[]);
+        site(
+            &built,
+            "receiver_cross.py",
+            source,
+            "value.convert(1)",
+            run,
+            &[],
+        );
+        targets(&built.edges, run, &[]);
+    }
+
+    #[test]
+    fn unknown_receiver_does_not_capture_foreign_callable() {
+        let source = "def run(value):\n    return value.convert(1)\n";
+        let built = graph_with_facts(&[
+            ("receiver_foreign.py", source),
+            ("foreign.c", "int convert(int value) { return value; }\n"),
+        ]);
+        let run = function(&built.nodes, "run", "receiver_foreign");
+        let decoys: Vec<_> = built
+            .nodes
+            .iter()
+            .filter(|node| {
+                node.node_type == NodeType::Function
+                    && node.name.as_str() == "convert"
+                    && node
+                        .file_path
+                        .as_deref()
+                        .is_some_and(|path| path.ends_with("foreign.c"))
+            })
+            .collect();
+        assert_eq!(decoys.len(), 1, "retain the genuine foreign declaration");
+        inventory(&built, &[run, decoys[0]], &[]);
+        site(
+            &built,
+            "receiver_foreign.py",
+            source,
+            "value.convert(1)",
+            run,
+            &[],
+        );
+        targets(&built.edges, run, &[]);
+    }
+
+    #[test]
+    fn dynamic_parameter_does_not_infer_the_only_matching_class() {
+        // An unannotated value can come from any external class. One method
+        // with this spelling in the repository supplies no receiver proof.
+        let source = "class Unrelated:\n    def convert(self, value):\n        return value\n\ndef run(value):\n    return value.convert(1)\n";
+        let built = graph_with_facts(&[("receiver_dynamic.py", source)]);
+        let run = function(&built.nodes, "run", "receiver_dynamic");
+        let decoy = function(&built.nodes, "convert", "Unrelated");
+        inventory(&built, &[run, decoy], &["Unrelated"]);
+        site(
+            &built,
+            "receiver_dynamic.py",
+            source,
+            "value.convert(1)",
+            run,
+            &[],
+        );
+        targets(&built.edges, run, &[]);
+    }
+
+    #[test]
+    fn self_receiver_and_bare_free_call_keep_distinct_exact_targets() {
+        let source = "def convert(value):\n    return value\n\nclass Converter:\n    def convert(self, value):\n        return value\n\n    def run(self):\n        result = self.convert(1)\n        return convert(result)\n";
+        let built = graph_with_facts(&[("receiver_self.py", source)]);
+        let run = function(&built.nodes, "run", "Converter");
+        let method = function(&built.nodes, "convert", "Converter");
+        let free: Vec<_> = built
+            .nodes
+            .iter()
+            .filter(|node| {
+                node.node_type == NodeType::Function
+                    && node.name.as_str() == "convert"
+                    && node.id != method.id
+            })
+            .collect();
+        assert_eq!(free.len(), 1);
+        inventory(&built, &[run, method, free[0]], &["Converter"]);
+        site(
+            &built,
+            "receiver_self.py",
+            source,
+            "self.convert(1)",
+            run,
+            &[method],
+        );
+        site(
+            &built,
+            "receiver_self.py",
+            source,
+            "convert(result)",
+            run,
+            &[free[0]],
+        );
+        targets(&built.edges, run, &[method, free[0]]);
+    }
+
+    #[test]
+    fn constructed_field_receiver_keeps_only_its_concrete_method() {
+        let source = "class Converter:\n    def convert(self, value):\n        return value\n\nclass Unrelated:\n    def convert(self, value):\n        return value\n\nclass Holder:\n    def __init__(self):\n        self.value = Converter()\n\n    def run(self):\n        return self.value.convert(1)\n";
+        let built = graph_with_facts(&[("receiver_field.py", source)]);
+        let run = function(&built.nodes, "run", "Holder");
+        let init = function(&built.nodes, "__init__", "Holder");
+        let method = function(&built.nodes, "convert", "Converter");
+        let decoy = function(&built.nodes, "convert", "Unrelated");
+        inventory(
+            &built,
+            &[run, init, method, decoy],
+            &["Converter", "Unrelated", "Holder"],
+        );
+        site(
+            &built,
+            "receiver_field.py",
+            source,
+            "self.value.convert(1)",
+            run,
+            &[method],
+        );
+        targets(&built.edges, run, &[method]);
+    }
+}

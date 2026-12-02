@@ -416,3 +416,213 @@ end
     let restored = source_call_site(source, "function run(", "return helper()", "helper");
     assert_source_call(&graph, file, restored, run, &[global], false);
 }
+
+mod receiver_binding_contract {
+    use super::*;
+
+    fn inventory(graph: &AcceptanceGraph, expected: &[&str]) {
+        let mut actual: Vec<_> = graph
+            .nodes
+            .iter()
+            .filter(|node| matches!(node.node_type, NodeType::Function))
+            .map(|node| node.name.as_str())
+            .collect();
+        let mut expected = expected.to_vec();
+        actual.sort_unstable();
+        expected.sort_unstable();
+        assert_eq!(
+            actual, expected,
+            "member calls must preserve declarations without phantom callees"
+        );
+    }
+
+    // Assert source evidence and graph destinations, without prescribing how the
+    // implementation marks uncertainty or represents a proven member binding.
+    fn call(
+        graph: &AcceptanceGraph,
+        file: &str,
+        source: &str,
+        invocation: &str,
+        caller: &Node,
+        targets: &[&Node],
+    ) {
+        let owner = format!("function {}(", caller.name);
+        let site = source_call_site(source, &owner, invocation, invocation);
+        let facts = call_facts_at(graph, file, site);
+        assert_eq!(
+            facts.len(),
+            1,
+            "native evidence for {invocation}: {facts:#?}"
+        );
+        assert_eq!(
+            facts[0].from,
+            caller
+                .qualified_name
+                .as_deref()
+                .unwrap_or(caller.name.as_str())
+        );
+        let extraction = graph
+            .extractions
+            .iter()
+            .find(|extraction| extraction.path.ends_with(file))
+            .expect("source extraction");
+        assert_eq!(
+            native_call_span(extraction, facts[0]),
+            Some((site, site + invocation.len()))
+        );
+        let (nodes, edges) = graph_from_call_sites(graph, file, &[site]);
+        exact_calls(&nodes, &edges, caller, targets);
+        assert!(
+            edges
+                .iter()
+                .filter(|edge| edge.edge_type == EdgeType::Calls)
+                .all(|edge| edge.from == caller.id)
+        );
+    }
+
+    fn unresolved_pair(graph: &AcceptanceGraph, file: &str, source: &str) {
+        for (name, invocation) in [
+            ("colon_call", "receiver:finish()"),
+            ("dot_call", "receiver.finish(receiver)"),
+        ] {
+            let caller = function(&graph.nodes, name);
+            call(graph, file, source, invocation, caller, &[]);
+            exact_calls(&graph.nodes, &graph.edges, caller, &[]);
+        }
+    }
+
+    #[test]
+    fn unknown_table_parameter_does_not_capture_same_file_free_function() {
+        let file = "receiver_same.lua";
+        let source = r#"
+function finish() return 1 end
+function colon_call(receiver) return receiver:finish() end
+function dot_call(receiver) return receiver.finish(receiver) end
+"#;
+        let graph = graph_with_facts(&[(file, source)]);
+        inventory(&graph, &["finish", "colon_call", "dot_call"]);
+        unresolved_pair(&graph, file, source);
+        exact_calls(
+            &graph.nodes,
+            &graph.edges,
+            function(&graph.nodes, "finish"),
+            &[],
+        );
+    }
+
+    #[test]
+    fn unknown_table_parameter_does_not_capture_cross_file_free_function() {
+        let file = "receiver_cross.lua";
+        let source = r#"
+function colon_call(receiver) return receiver:finish() end
+function dot_call(receiver) return receiver.finish(receiver) end
+"#;
+        let graph = graph_with_facts(&[
+            (file, source),
+            ("unrelated.lua", "function finish() return 1 end"),
+        ]);
+        inventory(&graph, &["finish", "colon_call", "dot_call"]);
+        unresolved_pair(&graph, file, source);
+        exact_calls(
+            &graph.nodes,
+            &graph.edges,
+            function(&graph.nodes, "finish"),
+            &[],
+        );
+    }
+
+    #[test]
+    fn unknown_table_parameter_does_not_capture_foreign_language_callable() {
+        let file = "receiver_foreign.lua";
+        let source = r#"
+function colon_call(receiver) return receiver:finish() end
+function dot_call(receiver) return receiver.finish(receiver) end
+"#;
+        let graph = graph_with_facts(&[
+            (file, source),
+            ("foreign.c", "int finish(void) { return 1; }"),
+        ]);
+        inventory(&graph, &["finish", "colon_call", "dot_call"]);
+        assert_eq!(
+            function(&graph.nodes, "finish").qualified_name.as_deref(),
+            Some("foreign::finish")
+        );
+        unresolved_pair(&graph, file, source);
+        exact_calls(
+            &graph.nodes,
+            &graph.edges,
+            function(&graph.nodes, "finish"),
+            &[],
+        );
+    }
+
+    #[test]
+    fn unknown_table_parameter_does_not_inherit_unrelated_local_table_shape() {
+        let file = "receiver_table.lua";
+        let source = r#"
+local Other = {}
+function Other:finish() return 1 end
+function colon_call(receiver) return receiver:finish() end
+function dot_call(receiver) return receiver.finish(receiver) end
+"#;
+        let graph = graph_with_facts(&[(file, source)]);
+        inventory(&graph, &["Other:finish", "colon_call", "dot_call"]);
+        unresolved_pair(&graph, file, source);
+        exact_calls(
+            &graph.nodes,
+            &graph.edges,
+            function(&graph.nodes, "Other:finish"),
+            &[],
+        );
+    }
+
+    #[test]
+    fn proven_local_table_slots_preserve_colon_dot_and_free_calls() {
+        let file = "receiver_proven.lua";
+        let source = r#"
+local Left = {}
+local Right = {}
+function Left:finish() return 1 end
+function Right.finish(self) return 2 end
+function finish() return 1 end
+function colon_call() return Left:finish() end
+function dot_call() return Left.finish(Left) end
+function qualified_call() return Right.finish(Right) end
+function free_call() return finish() end
+"#;
+        let graph = graph_with_facts(&[(file, source)]);
+        inventory(
+            &graph,
+            &[
+                "Left:finish",
+                "Right.finish",
+                "finish",
+                "colon_call",
+                "dot_call",
+                "qualified_call",
+                "free_call",
+            ],
+        );
+        // Both tables are local, unmutated and unescaped. Colon inserts self;
+        // the equivalent dot invocation supplies that same receiver explicitly.
+        for (name, invocation, target) in [
+            ("colon_call", "Left:finish()", "Left:finish"),
+            ("dot_call", "Left.finish(Left)", "Left:finish"),
+            ("qualified_call", "Right.finish(Right)", "Right.finish"),
+            ("free_call", "finish()", "finish"),
+        ] {
+            let caller = function(&graph.nodes, name);
+            let target = function(&graph.nodes, target);
+            call(&graph, file, source, invocation, caller, &[target]);
+            exact_calls(&graph.nodes, &graph.edges, caller, &[target]);
+        }
+        for name in ["Left:finish", "Right.finish", "finish"] {
+            exact_calls(
+                &graph.nodes,
+                &graph.edges,
+                function(&graph.nodes, name),
+                &[],
+            );
+        }
+    }
+}

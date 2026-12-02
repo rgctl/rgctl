@@ -317,3 +317,199 @@ fn collision_fragments_resolve_to_the_correct_source_heading() {
         &[generated],
     );
 }
+
+mod receiver_binding_contract {
+    use super::*;
+
+    // Markdown has no receiver or callable invocation syntax. These contracts
+    // guard the documentation/executable boundary, not receiver resolution.
+    fn documentation_boundary(source: &str, link_label: &str, fenced: bool) {
+        let c_source =
+            "int selected(void) { return 7; }\nint genuine(void) { return selected(); }\n";
+        let result = graph_with_facts(&[
+            ("docs/guide.md", source),
+            ("docs/client.selected.md", "# selected\n"),
+            ("docs/decoy.md", "# selected\n"),
+            ("control.c", c_source),
+        ]);
+
+        // Account for every Markdown node, including files, link symbols, and
+        // code blocks. Member-looking text must not manufacture declarations.
+        for (file, mut expected) in [
+            (
+                "docs/guide.md",
+                vec![
+                    (NodeType::Module, "Guide", "heading"),
+                    (NodeType::Import, link_label, "markdown_link"),
+                ],
+            ),
+            (
+                "docs/client.selected.md",
+                vec![(NodeType::Module, "selected", "heading")],
+            ),
+            (
+                "docs/decoy.md",
+                vec![(NodeType::Module, "selected", "heading")],
+            ),
+        ] {
+            if fenced && file == "docs/guide.md" {
+                expected.push((NodeType::Module, "code_block_0", "code_block"));
+            }
+            let local: Vec<_> = result
+                .nodes
+                .iter()
+                .filter(|node| node.file_path.as_deref().is_some_and(|p| p.ends_with(file)))
+                .collect();
+            assert_eq!(
+                local
+                    .iter()
+                    .filter(|node| node.node_type == NodeType::File)
+                    .count(),
+                1,
+                "exact Markdown file inventory for {file}"
+            );
+            let mut actual: Vec<_> = local
+                .iter()
+                .filter(|node| node.node_type != NodeType::File)
+                .map(|node| {
+                    (
+                        node.node_type,
+                        node.name.as_str(),
+                        node.get_property("kind").unwrap_or(""),
+                    )
+                })
+                .collect();
+            actual.sort_by_key(|(_, name, _)| *name);
+            expected.sort_by_key(|(_, name, _)| *name);
+            assert_eq!(
+                actual, expected,
+                "complete Markdown node inventory for {file}"
+            );
+        }
+
+        let target = heading(&result.nodes, "docs/client.selected.md", "selected");
+        let decoy = heading(&result.nodes, "docs/decoy.md", "selected");
+        assert_ne!(target.id, decoy.id);
+        let guide = heading(&result.nodes, "docs/guide.md", "Guide");
+        exact_references(&result.nodes, &result.edges, guide, &[target]);
+        exact_references(&result.nodes, &result.edges, target, &[]);
+        exact_references(&result.nodes, &result.edges, decoy, &[]);
+        assert_eq!(
+            result
+                .edges
+                .iter()
+                .filter(|edge| edge.edge_type == EdgeType::References)
+                .count(),
+            1,
+            "only the real document link contributes a References edge"
+        );
+
+        for extraction in result
+            .extractions
+            .iter()
+            .filter(|e| e.path.extension().is_some_and(|ext| ext == "md"))
+        {
+            assert!(
+                extraction.relations.iter().all(|relation| relation.relation_type != rgctl_plugin_api::RelationType::Calls),
+                "Markdown must retain document facts without native Calls: {:#?}",
+                extraction.relations
+            );
+            let references: Vec<_> = extraction
+                .relations
+                .iter()
+                .filter(|relation| {
+                    relation.relation_type == rgctl_plugin_api::RelationType::References
+                })
+                .collect();
+            if extraction.path.ends_with("docs/guide.md") {
+                assert_eq!(
+                    references.len(),
+                    1,
+                    "one original native document reference"
+                );
+                assert_eq!(references[0].from, "/repo/docs/guide.md#guide");
+                assert_eq!(references[0].to, "/repo/docs/client.selected.md#selected");
+                let (start, end) =
+                    native_call_span(extraction, references[0]).expect("native link source span");
+                let link = &source[start..end];
+                assert!(
+                    link.starts_with('[') && link.contains(link_label),
+                    "native reference must retain its source link: {link}"
+                );
+            } else {
+                assert!(references.is_empty());
+            }
+        }
+
+        let callable = |name: &str| {
+            let matches: Vec<_> = result
+                .nodes
+                .iter()
+                .filter(|node| {
+                    node.node_type == NodeType::Function
+                        && node.name == name
+                        && node
+                            .file_path
+                            .as_deref()
+                            .is_some_and(|p| p.ends_with("control.c"))
+                })
+                .collect();
+            assert_eq!(matches.len(), 1, "real C declaration {name}");
+            matches[0]
+        };
+        let selected = callable("selected");
+        let genuine = callable("genuine");
+        assert_eq!(
+            call_facts_at(&result, "control.c", c_source.find("selected();").unwrap()).len(),
+            1,
+            "the foreign free invocation must retain original native call evidence"
+        );
+        let calls: BTreeSet<_> = result
+            .edges
+            .iter()
+            .filter(|edge| edge.edge_type == EdgeType::Calls)
+            .map(|edge| (edge.from, edge.to))
+            .collect();
+        assert_eq!(
+            calls,
+            BTreeSet::from([(genuine.id, selected.id)]),
+            "only the real C caller may call the unique foreign callable"
+        );
+    }
+
+    #[test]
+    fn dotted_link_label_is_a_document_reference_among_same_name_decoys() {
+        documentation_boundary(
+            "# Guide\n\n[client.selected()](client.selected.md#selected)\n",
+            "client.selected()",
+            false,
+        );
+    }
+
+    #[test]
+    fn dotted_reference_definition_destination_preserves_exact_document_target() {
+        documentation_boundary(
+            "# Guide\n\n[Jump][client.selected]\n\n[client.selected]: ./client.selected.md#selected\n",
+            "Jump",
+            false,
+        );
+    }
+
+    #[test]
+    fn inline_member_looking_code_cannot_call_a_foreign_callable() {
+        documentation_boundary(
+            "# Guide\n\n`client.selected()`\n\n[real](client.selected.md#selected)\n",
+            "real",
+            false,
+        );
+    }
+
+    #[test]
+    fn fenced_member_looking_code_retains_block_without_executable_calls() {
+        documentation_boundary(
+            "# Guide\n\n```c\nclient.selected();\n```\n\n[real](client.selected.md#selected)\n",
+            "real",
+            true,
+        );
+    }
+}

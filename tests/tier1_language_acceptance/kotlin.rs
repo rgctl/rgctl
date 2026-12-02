@@ -983,3 +983,236 @@ fun restored(): Int = identity<Int>(2)
         exact_calls(nodes, &result.edges, caller, &targets);
     }
 }
+
+mod receiver_binding_contract {
+    use super::*;
+
+    fn inventory(result: &AcceptanceGraph, expected: &[&Node]) {
+        let actual: BTreeSet<_> = result
+            .nodes
+            .iter()
+            .filter(|node| node.node_type == NodeType::Function)
+            .map(|node| node.id)
+            .collect();
+        assert_eq!(
+            actual,
+            expected.iter().map(|node| node.id).collect(),
+            "retain exactly the written callable declarations, without phantom receiver methods"
+        );
+        for node in expected {
+            let extraction = result
+                .extractions
+                .iter()
+                .find(|extraction| {
+                    node.file_path
+                        .as_deref()
+                        .is_some_and(|path| path == extraction.path.to_string_lossy())
+                })
+                .expect("source file for callable");
+            let (start, end) = node
+                .start_byte
+                .zip(node.end_byte)
+                .expect("source declaration span");
+            assert!(start < end && (end as usize) <= extraction.source.len());
+        }
+    }
+
+    fn site(
+        result: &AcceptanceGraph,
+        file: &str,
+        source: &str,
+        invocation: &str,
+        caller: &Node,
+        expected: &[&Node],
+    ) {
+        assert_eq!(source.matches(invocation).count(), 1);
+        let start = source.find(invocation).unwrap();
+        let span = (start, start + invocation.len());
+        let facts = call_facts_for_span(result, file, span.0, span.1);
+        assert_eq!(
+            facts.len(),
+            1,
+            "retain exact native invocation {invocation}"
+        );
+        assert_eq!(
+            facts[0].from,
+            caller
+                .qualified_name
+                .as_deref()
+                .unwrap_or(caller.name.as_str())
+        );
+        let (nodes, edges) = graph_from_call_spans(result, file, &[span]);
+        exact_calls(&nodes, &edges, caller, expected);
+        exact_calls(&result.nodes, &result.edges, caller, expected);
+    }
+
+    fn unresolved_trim(files: &[(&str, &str)], decoy_file: &str) {
+        let result = graph_with_facts(files);
+        let caller = function(&result.nodes, "demo.run");
+        let decoy = import_source_function(&result.nodes, decoy_file, "trim");
+        inventory(&result, &[caller, decoy]);
+        // String.trim() is a valid standard-library extension call. Its source
+        // dependency is absent, so a homonymous declaration is not its target.
+        site(&result, files[0].0, files[0].1, "text.trim()", caller, &[]);
+        exact_calls(&result.nodes, &result.edges, decoy, &[]);
+    }
+
+    #[test]
+    fn std_receiver_rejects_isolated_same_file_free_method_and_incompatible_extension() {
+        // Each graph has ONE decoy, preventing ambiguity from hiding fallback.
+        for decoy in [
+            "fun trim(): String = \"free\"\n",
+            "class Other {\n    fun trim(): String = \"member\"\n}\n",
+            "fun Int.trim(): String = \"extension for another receiver\"\n",
+        ] {
+            let source =
+                format!("package demo\n{decoy}fun run(text: String): String = text.trim()\n");
+            unresolved_trim(&[("src/Same.kt", &source)], "src/Same.kt");
+        }
+    }
+
+    #[test]
+    fn std_receiver_rejects_isolated_cross_file_free_and_unimported_extension() {
+        let source = "package demo\nfun run(text: String): String = text.trim()\n";
+        for decoy in [
+            "package demo\nfun trim(): String = \"free\"\n",
+            // This would be an applicable extension if imported. Package other
+            // is neither the caller's package nor a Kotlin default import.
+            "package other\nfun String.trim(): String = \"unimported\"\n",
+        ] {
+            unresolved_trim(
+                &[("src/Run.kt", source), ("other/Decoy.kt", decoy)],
+                "other/Decoy.kt",
+            );
+        }
+    }
+
+    #[test]
+    fn std_receiver_rejects_isolated_foreign_language_callable() {
+        unresolved_trim(
+            &[
+                (
+                    "src/Run.kt",
+                    "package demo\nfun run(text: String): String = text.trim()\n",
+                ),
+                ("decoy.py", "def trim():\n    return 'foreign'\n"),
+            ],
+            "decoy.py",
+        );
+    }
+
+    #[test]
+    fn concrete_interface_and_generic_receivers_keep_exact_source_contracts() {
+        let file = "src/Contracts.kt";
+        let source = r#"
+package demo
+interface Finisher {
+    fun finish(): Int
+}
+class Box : Finisher {
+    override fun finish(): Int = 1
+}
+fun finish(): Int = 99
+fun concrete(box: Box): Int = box.finish()
+fun contract(value: Finisher): Int = value.finish()
+fun <T : Finisher> generic(item: T): Int = item.finish()
+"#;
+        let result = graph_with_facts(&[(file, source)]);
+        let member = function(&result.nodes, "demo.Box.finish");
+        let contract = function(&result.nodes, "demo.Finisher.finish");
+        let decoy = function(&result.nodes, "demo.finish");
+        let concrete = function(&result.nodes, "demo.concrete");
+        let interface = function(&result.nodes, "demo.contract");
+        let generic = function(&result.nodes, "demo.generic");
+        inventory(
+            &result,
+            &[member, contract, decoy, concrete, interface, generic],
+        );
+        for (caller, invocation, target) in [
+            (concrete, "box.finish()", member),
+            (interface, "value.finish()", contract),
+            (generic, "item.finish()", contract),
+        ] {
+            site(&result, file, source, invocation, caller, &[target]);
+        }
+        for declaration in [member, contract, decoy] {
+            exact_calls(&result.nodes, &result.edges, declaration, &[]);
+        }
+    }
+
+    #[test]
+    fn applicable_same_package_and_imported_extensions_are_real_targets() {
+        for (source, extension_file, extension) in [
+            (
+                "package demo\nfun String.finish(): Int = 1\nfun run(text: String): Int = text.finish()\n",
+                "src/Run.kt",
+                "demo.finish",
+            ),
+            (
+                "package demo\nimport tools.finish\nfun run(text: String): Int = text.finish()\n",
+                "tools/Extensions.kt",
+                "tools.finish",
+            ),
+        ] {
+            let files = if extension_file == "src/Run.kt" {
+                vec![("src/Run.kt", source)]
+            } else {
+                vec![
+                    ("src/Run.kt", source),
+                    (
+                        extension_file,
+                        "package tools\nfun String.finish(): Int = 1\n",
+                    ),
+                ]
+            };
+            let result = graph_with_facts(&files);
+            let caller = function(&result.nodes, "demo.run");
+            let target = function(&result.nodes, extension);
+            inventory(&result, &[caller, target]);
+            site(
+                &result,
+                "src/Run.kt",
+                source,
+                "text.finish()",
+                caller,
+                &[target],
+            );
+            exact_calls(&result.nodes, &result.edges, target, &[]);
+        }
+    }
+
+    #[test]
+    fn genuine_top_level_and_package_qualified_calls_keep_exact_targets() {
+        let file = "src/Calls.kt";
+        let source = "package demo\nfun finish(): Int = 1\nfun direct(): Int = finish()\nfun qualified(): Int = tools.finish()\n";
+        let result = graph_with_facts(&[
+            (file, source),
+            ("tools/Finish.kt", "package tools\nfun finish(): Int = 2\n"),
+        ]);
+        let local = function(&result.nodes, "demo.finish");
+        let remote = function(&result.nodes, "tools.finish");
+        let direct = function(&result.nodes, "demo.direct");
+        let qualified = function(&result.nodes, "demo.qualified");
+        inventory(&result, &[local, remote, direct, qualified]);
+        // Use the declaration marker to disambiguate finish() from tools.finish().
+        let start = source.find("= finish()").unwrap() + 2;
+        let span = (start, start + "finish()".len());
+        let facts = call_facts_for_span(&result, file, span.0, span.1);
+        assert_eq!(facts.len(), 1, "retain original top-level invocation");
+        assert_eq!(facts[0].from, "demo.direct");
+        let (nodes, edges) = graph_from_call_spans(&result, file, &[span]);
+        exact_calls(&nodes, &edges, direct, &[local]);
+        exact_calls(&result.nodes, &result.edges, direct, &[local]);
+        site(
+            &result,
+            file,
+            source,
+            "tools.finish()",
+            qualified,
+            &[remote],
+        );
+        for declaration in [local, remote] {
+            exact_calls(&result.nodes, &result.edges, declaration, &[]);
+        }
+    }
+}

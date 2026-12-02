@@ -740,3 +740,144 @@ fn cyclic_reexports_without_a_terminal_declaration_do_not_capture_siblings() {
         ),
     ]);
 }
+
+mod receiver_binding_contract {
+    use super::*;
+
+    fn exact_declarations(built: &AcceptanceGraph, functions: &[&Node], classes: usize) {
+        let actual: std::collections::BTreeSet<_> = built
+            .nodes
+            .iter()
+            .filter(|node| node.node_type == NodeType::Function)
+            .map(|node| node.id)
+            .collect();
+        let expected: std::collections::BTreeSet<_> =
+            functions.iter().map(|node| node.id).collect();
+        assert_eq!(
+            actual, expected,
+            "retain exactly the source callable inventory"
+        );
+        assert_eq!(
+            built
+                .nodes
+                .iter()
+                .filter(|node| node.node_type == NodeType::Class)
+                .count(),
+            classes,
+            "retain exactly the source class inventory"
+        );
+    }
+
+    fn source_call(built: &AcceptanceGraph, file: &str, source: &str, text: &str, caller: &Node) {
+        let start = source.rfind(text).expect("source call expression");
+        let facts = call_facts_for_span(built, file, start, start + text.len());
+        assert_eq!(
+            facts.len(),
+            1,
+            "retain the original member/free call: {facts:#?}"
+        );
+        assert_eq!(facts[0].from, caller.qualified_name.as_deref().unwrap());
+        assert_eq!(call_facts_at(built, file, start).len(), 1);
+    }
+
+    #[test]
+    fn unknown_receiver_does_not_call_same_file_free_function() {
+        let file = "receiver/same_file.js";
+        let source = "function convert() { return 1; } function run(receiver) { return receiver.convert(); }";
+        let built = graph_with_facts(&[(file, source)]);
+        let caller = function(&built.nodes, file, "run");
+        let decoy = function(&built.nodes, file, "convert");
+        exact_declarations(&built, &[caller, decoy], 0);
+        source_call(&built, file, source, "receiver.convert()", caller);
+        exact_calls(&built.nodes, &built.edges, caller, &[]);
+    }
+
+    #[test]
+    fn unknown_receiver_does_not_call_cross_file_free_function() {
+        let file = "receiver/cross_file.js";
+        let source = "export function run(receiver) { return receiver.convert(); }";
+        let built = graph_with_facts(&[
+            (file, source),
+            (
+                "receiver/unrelated.js",
+                "export function convert() { return 1; }",
+            ),
+        ]);
+        let caller = function(&built.nodes, file, "run");
+        let decoy = function(&built.nodes, "receiver/unrelated.js", "convert");
+        exact_declarations(&built, &[caller, decoy], 0);
+        source_call(&built, file, source, "receiver.convert()", caller);
+        exact_calls(&built.nodes, &built.edges, caller, &[]);
+    }
+
+    #[test]
+    fn unknown_receiver_does_not_call_foreign_language_function() {
+        let file = "receiver/foreign.js";
+        let source = "export function run(receiver) { return receiver.convert(); }";
+        let built = graph_with_facts(&[
+            (file, source),
+            ("receiver/unrelated.py", "def convert():\n    return 1\n"),
+        ]);
+        let caller = function(&built.nodes, file, "run");
+        let decoy = function(&built.nodes, "receiver/unrelated.py", "convert");
+        exact_declarations(&built, &[caller, decoy], 0);
+        source_call(&built, file, source, "receiver.convert()", caller);
+        exact_calls(&built.nodes, &built.edges, caller, &[]);
+    }
+
+    #[test]
+    fn unknown_receiver_does_not_call_unrelated_class_method() {
+        let file = "receiver/unrelated_class.js";
+        let source = "class Unrelated { convert() { return 1; } } function run(receiver) { return receiver.convert(); }";
+        let built = graph_with_facts(&[(file, source)]);
+        let caller = function(&built.nodes, file, "run");
+        let decoy = declaration(&built.nodes, file, source, "convert() { return 1; }");
+        exact_declarations(&built, &[caller, decoy], 1);
+        source_call(&built, file, source, "receiver.convert()", caller);
+        exact_calls(&built.nodes, &built.edges, caller, &[]);
+    }
+
+    #[test]
+    fn concrete_class_receiver_keeps_only_its_method_with_free_function_decoy() {
+        let file = "receiver/concrete.js";
+        let source = "class Concrete { convert() { return 1; } } function convert() { return 2; } function run() { const receiver = new Concrete(); return receiver.convert(); }";
+        let built = graph_with_facts(&[(file, source)]);
+        let caller = function(&built.nodes, file, "run");
+        let target = declaration(&built.nodes, file, source, "convert() { return 1; }");
+        let decoy = declaration(
+            &built.nodes,
+            file,
+            source,
+            "function convert() { return 2; }",
+        );
+        exact_declarations(&built, &[caller, target, decoy], 1);
+        source_call(&built, file, source, "receiver.convert()", caller);
+        exact_calls(&built.nodes, &built.edges, caller, &[target]);
+    }
+
+    #[test]
+    fn genuine_free_and_namespace_import_calls_keep_exact_targets() {
+        let file = "receiver/qualified.js";
+        let source = "import * as operations from './operations.js'; function convert() { return 2; } function helper() { return 3; } export function run() { return helper() + operations.convert(); }";
+        let built = graph_with_facts(&[
+            (file, source),
+            (
+                "receiver/operations.js",
+                "export function convert() { return 1; }",
+            ),
+        ]);
+        let caller = function(&built.nodes, file, "run");
+        let helper = function(&built.nodes, file, "helper");
+        let target = function(&built.nodes, "receiver/operations.js", "convert");
+        let decoy = function(&built.nodes, file, "convert");
+        exact_declarations(&built, &[caller, helper, target, decoy], 0);
+        source_call(&built, file, source, "helper()", caller);
+        source_call(&built, file, source, "operations.convert()", caller);
+        exact_calls(&built.nodes, &built.edges, caller, &[helper, target]);
+        for (text, expected) in [("helper()", helper), ("operations.convert()", target)] {
+            let (nodes, edges) =
+                graph_from_call_sites(&built, file, &[source.rfind(text).unwrap()]);
+            exact_calls(&nodes, &edges, caller, &[expected]);
+        }
+    }
+}

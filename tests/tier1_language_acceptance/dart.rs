@@ -952,3 +952,215 @@ fn mixin_override_edges_are_independent_of_explicit_super_calls() {
         "only explicitly written mixin application edges"
     );
 }
+
+mod receiver_binding_contract {
+    use super::*;
+
+    fn inventory(built: &AcceptanceGraph, expected: &[(&str, &str)]) {
+        let actual: Vec<_> = built
+            .nodes
+            .iter()
+            .filter(|node| node.node_type == NodeType::Function)
+            .map(|node| {
+                assert!(
+                    node.start_byte.is_some() && node.end_byte.is_some(),
+                    "a missing receiver declaration must not manufacture a callable: {node:#?}"
+                );
+                let file = node.file_path.as_deref().expect("source callable path");
+                let qualified = node
+                    .qualified_name
+                    .as_deref()
+                    .expect("source callable identity");
+                (file.strip_prefix("/repo/").unwrap_or(file), qualified)
+            })
+            .collect();
+        let actual_set: BTreeSet<_> = actual.iter().copied().collect();
+        assert_eq!(
+            actual.len(),
+            actual_set.len(),
+            "duplicate callable declarations"
+        );
+        assert_eq!(
+            actual_set,
+            expected.iter().copied().collect(),
+            "preserve precisely the actual callable source inventory"
+        );
+    }
+
+    fn site(
+        built: &AcceptanceGraph,
+        file: &str,
+        source: &str,
+        invocation: &str,
+        caller: &Node,
+        targets: &[&Node],
+    ) {
+        assert_eq!(source.matches(invocation).count(), 1, "unique invocation");
+        let at = source.find(invocation).unwrap();
+        let facts = call_facts_for_span(built, file, at, at + invocation.len());
+        assert_eq!(
+            facts.len(),
+            1,
+            "retain the complete native invocation {invocation}: {facts:#?}"
+        );
+        assert_eq!(
+            call_facts_at(built, file, at).len(),
+            1,
+            "one native fact at the original source start"
+        );
+        assert_eq!(facts[0].from, caller.qualified_name.as_deref().unwrap());
+        let (nodes, edges) = graph_from_call_sites(built, file, &[at]);
+        exact_calls(&nodes, &edges, caller, targets);
+    }
+
+    #[test]
+    fn dynamic_member_does_not_capture_same_file_free_function() {
+        let file = "lib/dynamic_same.dart";
+        let source = "int finish() => 99;\nint run(dynamic target) => target.finish();\n";
+        let built = graph_with_facts(&[(file, source)]);
+        inventory(&built, &[(file, "finish"), (file, "run")]);
+        let caller = function(&built.nodes, "run");
+        site(&built, file, source, "target.finish()", caller, &[]);
+        exact_calls(&built.nodes, &built.edges, caller, &[]);
+    }
+
+    #[test]
+    fn dynamic_member_does_not_capture_unimported_library_function() {
+        let file = "lib/dynamic_cross.dart";
+        let source = "int run(dynamic target) => target.finish();\n";
+        let built = graph_with_facts(&[
+            (file, source),
+            ("lib/unrelated.dart", "int finish() => 99;\n"),
+        ]);
+        inventory(&built, &[(file, "run"), ("lib/unrelated.dart", "finish")]);
+        let caller = function(&built.nodes, "run");
+        site(&built, file, source, "target.finish()", caller, &[]);
+        exact_calls(&built.nodes, &built.edges, caller, &[]);
+    }
+
+    #[test]
+    fn dynamic_member_does_not_capture_foreign_language_function() {
+        let file = "lib/dynamic_foreign.dart";
+        let source = "int run(dynamic target) => target.finish();\n";
+        let built = graph_with_facts(&[
+            (file, source),
+            ("native/decoy.c", "int finish(void) { return 99; }\n"),
+        ]);
+        inventory(
+            &built,
+            &[(file, "run"), ("native/decoy.c", "decoy::finish")],
+        );
+        let caller = function(&built.nodes, "run");
+        site(&built, file, source, "target.finish()", caller, &[]);
+        exact_calls(&built.nodes, &built.edges, caller, &[]);
+    }
+
+    #[test]
+    fn external_receiver_does_not_capture_unrelated_type_method() {
+        // The dependency declares External.finish; its source is undiscovered.
+        // No extension is present that could make Other.finish applicable.
+        let file = "lib/external_receiver.dart";
+        let source = r#"import 'package:vendor/api.dart' as vendor;
+class Other { int finish() => 99; }
+int run(vendor.External target) => target.finish();
+"#;
+        let built = graph_with_facts(&[(file, source)]);
+        inventory(&built, &[(file, "Other.finish"), (file, "run")]);
+        let caller = function(&built.nodes, "run");
+        site(&built, file, source, "target.finish()", caller, &[]);
+        exact_calls(&built.nodes, &built.edges, caller, &[]);
+    }
+
+    #[test]
+    fn proven_concrete_receiver_keeps_method_free_and_static_calls() {
+        let file = "lib/concrete_receiver.dart";
+        let source = r#"class Selected {
+  int finish() => 1;
+  static int make() => 2;
+}
+class Other { int finish() => 99; }
+int finish() => 3;
+int run(Selected target) => target.finish() + finish() + Selected.make();
+"#;
+        let built = graph_with_facts(&[(file, source)]);
+        inventory(
+            &built,
+            &[
+                (file, "Selected.finish"),
+                (file, "Selected.make"),
+                (file, "Other.finish"),
+                (file, "finish"),
+                (file, "run"),
+            ],
+        );
+        let caller = function(&built.nodes, "run");
+        let method = function(&built.nodes, "Selected.finish");
+        let free = function(&built.nodes, "finish");
+        let static_method = function(&built.nodes, "Selected.make");
+        site(&built, file, source, "target.finish()", caller, &[method]);
+        // Restrict the search to the unique free-call expression, since the
+        // selector spelling also occurs in member calls and declarations.
+        let free_at = source.find("+ finish()").unwrap() + 2;
+        assert_eq!(
+            call_facts_for_span(&built, file, free_at, free_at + "finish()".len()).len(),
+            1
+        );
+        let (nodes, edges) = graph_from_call_sites(&built, file, &[free_at]);
+        exact_calls(&nodes, &edges, caller, &[free]);
+        site(
+            &built,
+            file,
+            source,
+            "Selected.make()",
+            caller,
+            &[static_method],
+        );
+        exact_calls(
+            &built.nodes,
+            &built.edges,
+            caller,
+            &[method, free, static_method],
+        );
+    }
+
+    #[test]
+    fn interface_and_generic_bound_calls_keep_only_declared_contract_target() {
+        let file = "lib/contract_receiver.dart";
+        let source = r#"abstract interface class Reader<T> { T read(); }
+class Memory implements Reader<int> { int read() => 1; }
+class Other { int read() => 99; }
+int viaInterface(Reader<int> target) => target.read();
+int viaBound<T extends Reader<int>>(T target) => target.read();
+"#;
+        let built = graph_with_facts(&[(file, source)]);
+        inventory(
+            &built,
+            &[
+                (file, "Reader.read"),
+                (file, "Memory.read"),
+                (file, "Other.read"),
+                (file, "viaInterface"),
+                (file, "viaBound"),
+            ],
+        );
+        let contract = function(&built.nodes, "Reader.read");
+        for (name, marker) in [
+            ("viaInterface", "int viaInterface"),
+            ("viaBound", "int viaBound"),
+        ] {
+            let caller = function(&built.nodes, name);
+            let start = source.find(marker).unwrap();
+            let at = start + source[start..].find("target.read()").unwrap();
+            assert_eq!(
+                call_facts_for_span(&built, file, at, at + "target.read()".len()).len(),
+                1
+            );
+            let facts = call_facts_at(&built, file, at);
+            assert_eq!(facts.len(), 1);
+            assert_eq!(facts[0].from, caller.qualified_name.as_deref().unwrap());
+            let (nodes, edges) = graph_from_call_sites(&built, file, &[at]);
+            exact_calls(&nodes, &edges, caller, &[contract]);
+            exact_calls(&built.nodes, &built.edges, caller, &[contract]);
+        }
+    }
+}
