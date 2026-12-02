@@ -1,0 +1,7 @@
+# rgctl
+
+> Code knowledge graph for LLM agents.
+
+Website: https://rgctl.io/
+Repository: https://github.com/rgctl/rgctl
+Install: `curl -fsSL https://rgctl.io/install.sh | sh`
