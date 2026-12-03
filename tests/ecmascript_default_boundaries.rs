@@ -90,7 +90,6 @@ fn shadowed_constructor(ext: &str) {
     // Positive control ensures suppressing all imported constructors cannot pass.
     exact(&built, real, EdgeType::Instantiates, &[class]);
     exact(&built, shadowed, EdgeType::Instantiates, &[]);
-
 }
 fn imported_identifier(ext: &str) {
     for local_export in ["export default original;", "export {original as default};"] {
