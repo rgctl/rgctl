@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use tree_sitter::Node;
 
 pub(crate) static SEMANTICS: LanguageSemantics = LanguageSemantics {
-    version: 4,
+    version: 5,
     signature_matcher: Some(match_signature),
     ..LanguageSemantics::new(
         "java",
@@ -99,6 +99,7 @@ struct Context {
 #[derive(Default)]
 pub(crate) struct ReceiverBindings {
     names: HashMap<Box<str>, Ranges>,
+    type_bounds: HashMap<Box<str>, Ranges>,
     owners: HashMap<usize, TypeScope>,
     sites: HashMap<usize, usize>,
 }
@@ -107,6 +108,7 @@ impl ReceiverBindings {
     pub(crate) fn new(root: Node<'_>, source: &[u8], anonymous: &HashMap<usize, String>) -> Self {
         let mut result = Self::default();
         let mut bindings = HashMap::<Box<str>, Vec<Binding>>::new();
+        let mut type_bounds = HashMap::<Box<str>, Vec<Binding>>::new();
         let initial = Context {
             scope: Scope::of(root),
             owner: None,
@@ -200,6 +202,31 @@ impl ReceiverBindings {
                 result.sites.insert(node.id(), owner);
             }
             match kind {
+                "type_parameter" => {
+                    let mut cursor = node.walk();
+                    let name = node
+                        .named_children(&mut cursor)
+                        .find(|child| matches!(child.kind(), "type_identifier" | "identifier"));
+                    if let Some(name) = name.and_then(|name| name.utf8_text(source).ok()) {
+                        let mut cursor = node.walk();
+                        let bound = node
+                            .named_children(&mut cursor)
+                            .find(|child| child.kind() == "type_bound")
+                            .and_then(|bound| {
+                                let mut cursor = bound.walk();
+                                bound.named_children(&mut cursor).next()
+                            })
+                            .and_then(|bound| bound.utf8_text(source).ok());
+                        let scope = context
+                            .callable
+                            .or_else(|| context.owner.map(|(_, scope)| scope))
+                            .unwrap_or(context.scope);
+                        type_bounds.entry(name.into()).or_default().push(Binding {
+                            scope,
+                            raw_type: bound.map(Into::into),
+                        });
+                    }
+                }
                 "field_declaration" | "local_variable_declaration" => {
                     let raw = node
                         .child_by_field_name("type")
@@ -338,11 +365,32 @@ impl ReceiverBindings {
                     .map(|child| (child, context, depth + 1)),
             );
         }
+        result.type_bounds = type_bounds
+            .into_iter()
+            .map(|(name, values)| (name, Ranges::new(values)))
+            .collect();
         result.names = bindings
             .into_iter()
             .map(|(name, values)| (name, Ranges::new(values)))
             .collect();
         result
+    }
+
+    /// Resolve only lexical type-parameter bounds, retaining unknown shadowing.
+    /// The number of distinct parameters bounds traversal even for cyclic input.
+    pub(crate) fn receiver_type<'a>(&'a self, raw: &'a str, at: usize) -> Option<&'a str> {
+        let mut current = raw;
+        for _ in 0..=self.type_bounds.len() {
+            let Some(binding) = self
+                .type_bounds
+                .get(current)
+                .and_then(|ranges| ranges.at(at))
+            else {
+                return Some(current);
+            };
+            current = binding.raw_type.as_deref()?;
+        }
+        None
     }
 
     pub(crate) fn value_type(&self, name: &str, at: usize) -> Option<Option<&str>> {

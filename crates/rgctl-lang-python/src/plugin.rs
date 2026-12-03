@@ -10,7 +10,7 @@ use rgctl_plugin_api::{
     AstHandlerTable, CallFileIndex, ComplexityMetrics, Error, ExtractAllResult, Field,
     LanguagePlugin, Parameter, Relation, RelationType, Result, SourceLocation, Symbol, SymbolType,
     complexity_from_metadata, containing_function, parse_with_pool,
-    push_call_relation_from_indexed,
+    push_call_relation_from_indexed_with_binding,
 };
 use rgctl_plugin_helpers::{
     containing_class_name, extract_decorator_relations, extract_python_class_extends_relations,
@@ -828,7 +828,7 @@ impl PythonPlugin {
                 && let Some(from_fn) = containing_function(node, &function_symbols)
             {
                 let identity_start = relations.len();
-                push_call_relation_from_indexed(
+                push_call_relation_from_indexed_with_binding(
                     node,
                     source,
                     file_path,
@@ -836,6 +836,7 @@ impl PythonPlugin {
                     &call_file_index,
                     from_fn,
                     "python",
+                    crate::semantics::call_binding(node),
                     relations,
                 );
                 rgctl_plugin_helpers::callable_identity::call(
@@ -857,6 +858,8 @@ impl PythonPlugin {
         let values = lexical_targets.value_visibility();
         lexical_targets.apply(file_path, symbols, relations);
         let import_index = rgctl_plugin_api::ImportCallIndex::new(symbols);
+        let receiver_index =
+            crate::semantics::ReceiverBindings::new(root, source, symbols, &values);
         for (node, caller, range) in import_call_sites {
             crate::semantics::annotate_import_call(
                 node,
@@ -864,8 +867,9 @@ impl PythonPlugin {
                 &import_index,
                 &values,
                 caller,
-                &mut relations[range],
+                &mut relations[range.clone()],
             );
+            receiver_index.annotate(node, source, &values, caller, &mut relations[range]);
         }
     }
 }
@@ -1045,7 +1049,6 @@ impl LanguagePlugin for PythonPlugin {
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -760,3 +760,320 @@ function throughGeneric<T extends Inspectable>(value: T): number { return value.
         }
     }
 }
+
+mod source_import_role_contract {
+    use super::*;
+
+    const CONSUMER: &str = r#"import { convert as selected } from './provider';
+export { convert as selected } from './provider';
+export function run(): number { return selected(7); }
+export function unrelated(): number { return 1; }
+"#;
+    const PROVIDER: &str = "export function convert(value: number): number { return value + 1; }\n";
+
+    fn binding_at<'a>(
+        built: &'a AcceptanceGraph,
+        source: &str,
+        statement: &str,
+        exported: bool,
+    ) -> &'a Node {
+        assert_eq!(source.matches(statement).count(), 1);
+        let start =
+            source.find(statement).unwrap() + statement.find("convert as selected").unwrap();
+        let end = start + "convert as selected".len();
+        let extraction = built
+            .extractions
+            .iter()
+            .find(|extraction| extraction.path == Path::new("/repo/consumer.ts"))
+            .expect("the actual consumer extraction");
+        let native: Vec<_> = extraction
+            .symbols
+            .iter()
+            .filter(|symbol| {
+                symbol.symbol_type == rgctl_plugin_api::SymbolType::Import
+                    && symbol.start_byte == Some(start as u32)
+                    && symbol.end_byte == Some(end as u32)
+            })
+            .collect();
+        assert_eq!(native.len(), 1, "one original source specifier");
+        let role = native[0]
+            .import_binding
+            .as_ref()
+            .expect("source binding fact");
+        assert_eq!(
+            role.exported, exported,
+            "import and reexport have different source roles"
+        );
+        assert_eq!(role.local.as_ref(), "selected");
+        assert_eq!(role.target.as_ref(), "./provider.convert");
+        assert_eq!(&source[start..end], "convert as selected");
+        let nodes: Vec<_> = built
+            .nodes
+            .iter()
+            .filter(|node| {
+                node.node_type == NodeType::Import
+                    && node.file_path.as_deref() == Some("/repo/consumer.ts")
+                    && node.start_byte == Some(start as u32)
+                    && node.end_byte == Some(end as u32)
+            })
+            .collect();
+        assert_eq!(nodes.len(), 1, "retain this exact source binding span");
+        assert_eq!(nodes[0].name.as_str(), "selected");
+        assert_eq!(
+            nodes[0].qualified_name.as_deref(),
+            Some("./provider.convert")
+        );
+        nodes[0]
+    }
+
+    fn uses_only(edges: &[Edge], from: &Node, expected: &[&Node]) {
+        let actual: BTreeSet<_> = edges
+            .iter()
+            .filter(|edge| edge.edge_type == EdgeType::Uses && edge.from == from.id)
+            .map(|edge| edge.to)
+            .collect();
+        assert_eq!(actual, expected.iter().map(|node| node.id).collect());
+    }
+
+    fn assert_contract(built: &AcceptanceGraph, source: &str) -> [String; 4] {
+        let imported = binding_at(
+            built,
+            source,
+            "import { convert as selected } from './provider';",
+            false,
+        );
+        let reexported = binding_at(
+            built,
+            source,
+            "export { convert as selected } from './provider';",
+            true,
+        );
+        assert_ne!(
+            imported.id, reexported.id,
+            "two source roles share a declaration target, not a source binding identity"
+        );
+        assert_eq!(
+            built
+                .nodes
+                .iter()
+                .filter(|node| node.node_type == NodeType::Import)
+                .count(),
+            3,
+            "one module import plus two distinct source specifiers"
+        );
+        let convert = named(&built.nodes, NodeType::Function, "convert");
+        let run = named(&built.nodes, NodeType::Function, "run");
+        let unrelated = named(&built.nodes, NodeType::Function, "unrelated");
+        assert_eq!(
+            built
+                .nodes
+                .iter()
+                .filter(|node| node.node_type == NodeType::Function)
+                .count(),
+            3,
+            "retain actual function declarations without invented endpoints"
+        );
+        uses_only(&built.edges, imported, &[convert]);
+        uses_only(&built.edges, reexported, &[convert]);
+        uses_only(&built.edges, run, &[imported]);
+        exact_callees(&built.nodes, &built.edges, run, &[convert]);
+        exact_callees(&built.nodes, &built.edges, convert, &[]);
+        exact_callees(&built.nodes, &built.edges, unrelated, &[]);
+        assert!(!built.edges.iter().any(|edge| {
+            edge.edge_type == EdgeType::Calls
+                && (edge.to == imported.id || edge.to == reexported.id)
+        }));
+
+        let invocation = source.find("selected(7)").unwrap();
+        let facts = call_facts_at(built, "consumer.ts", invocation);
+        assert_eq!(facts.len(), 1, "retain the original local invocation");
+        assert_eq!(facts[0].from, run.qualified_name.as_deref().unwrap());
+        let call = facts[0]
+            .import_call
+            .as_ref()
+            .expect("actual import usage provenance");
+        assert_eq!(Some(call.binding_start), imported.start_byte);
+        assert_ne!(Some(call.binding_start), reexported.start_byte);
+        let (_, site_edges) = graph_from_call_sites(built, "consumer.ts", &[invocation]);
+        exact_callees(&built.nodes, &site_edges, run, &[convert]);
+        uses_only(&site_edges, run, &[imported]);
+
+        // Search is exercised through the real written snapshot, so UUID dedup
+        // cannot silently remove one of the source bindings behind these checks.
+        assert_import_binding_search(
+            &built.nodes,
+            &built.edges,
+            imported,
+            "selected",
+            "./provider.convert",
+        );
+        assert_import_binding_search(
+            &built.nodes,
+            &built.edges,
+            reexported,
+            "selected",
+            "./provider.convert",
+        );
+        [
+            imported.id.to_string(),
+            reexported.id.to_string(),
+            convert.id.to_string(),
+            run.id.to_string(),
+        ]
+    }
+
+    #[test]
+    fn import_and_reexport_keep_distinct_source_ids_and_share_only_the_actual_target() {
+        let built = graph_with_facts(&[("provider.ts", PROVIDER), ("consumer.ts", CONSUMER)]);
+        assert_contract(&built, CONSUMER);
+    }
+
+    #[test]
+    fn import_role_ids_survive_layout_and_unrelated_body_edits() {
+        let before = graph_with_facts(&[("provider.ts", PROVIDER), ("consumer.ts", CONSUMER)]);
+        let ids = assert_contract(&before, CONSUMER);
+        for (consumer, provider) in [
+            (format!("\n\n{CONSUMER}"), format!("\n{PROVIDER}")),
+            (
+                CONSUMER.replace("{ return 1; }", "{ return 99; }"),
+                PROVIDER.to_owned(),
+            ),
+        ] {
+            let built = graph_with_facts(&[("provider.ts", &provider), ("consumer.ts", &consumer)]);
+            assert_eq!(assert_contract(&built, &consumer), ids);
+        }
+    }
+
+    fn build_memory(extractions: Vec<rgctl_extraction::FileExtraction>) -> AcceptanceGraph {
+        let mut builder = GraphBuilder::new();
+        builder.set_materialize_fields(true);
+        acceptance_extractor()
+            .populate_graph(&extractions, &mut builder)
+            .unwrap();
+        let (nodes, edges) = builder.into_graph();
+        AcceptanceGraph {
+            nodes,
+            edges,
+            extractions,
+        }
+    }
+
+    fn read_snapshot(
+        path: &Path,
+        extractions: Vec<rgctl_extraction::FileExtraction>,
+    ) -> AcceptanceGraph {
+        let snapshot = rgctl_graph::CodeGraph::open_snapshot(path)
+            .unwrap()
+            .snapshot()
+            .unwrap();
+        AcceptanceGraph {
+            nodes: snapshot.nodes,
+            edges: snapshot.edges,
+            extractions,
+        }
+    }
+
+    fn assert_same_source_graph(left: &AcceptanceGraph, right: &AcceptanceGraph) {
+        let nodes = |graph: &AcceptanceGraph| -> BTreeSet<_> {
+            graph
+                .nodes
+                .iter()
+                .map(|node| {
+                    (
+                        node.id,
+                        format!("{:?}", node.node_type),
+                        node.name.to_string(),
+                        node.qualified_name.as_deref().map(str::to_owned),
+                        node.file_path.as_deref().map(str::to_owned),
+                        node.start_byte,
+                        node.end_byte,
+                    )
+                })
+                .collect()
+        };
+        let edges = |graph: &AcceptanceGraph| -> BTreeSet<_> {
+            graph
+                .edges
+                .iter()
+                .map(|edge| (edge.from, edge.to, format!("{:?}", edge.edge_type)))
+                .collect()
+        };
+        assert_eq!(
+            nodes(left),
+            nodes(right),
+            "source nodes, identities and exact spans must survive persistence"
+        );
+        assert_eq!(
+            edges(left),
+            edges(right),
+            "typed topology must survive persistence"
+        );
+    }
+
+    #[test]
+    fn source_import_roles_have_memory_spill_and_disk_facts_cache_parity() {
+        let directory = tempfile::tempdir().unwrap();
+        let cold_cache = Arc::new(rgctl_extraction::FactsCache::new());
+        let cold_extractor = Extractor::new(Arc::clone(acceptance_registry()))
+            .with_repo_root("/repo")
+            .with_facts_cache(Arc::clone(&cold_cache));
+        let extract = |extractor: &Extractor| {
+            [("provider.ts", PROVIDER), ("consumer.ts", CONSUMER)]
+                .into_iter()
+                .map(|(file, source)| {
+                    extractor
+                        .extract_file_with_source(
+                            &Path::new("/repo").join(file),
+                            source.as_bytes().to_vec(),
+                        )
+                        .unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        let cold = extract(&cold_extractor);
+        assert_eq!(cold_cache.miss_count(), 2);
+        let cache_path = directory.path().join("facts.bin");
+        cold_cache.save_to_path(&cache_path).unwrap();
+        let loaded_cache =
+            Arc::new(rgctl_extraction::FactsCache::load_from_path(&cache_path).unwrap());
+        let cached_extractor = Extractor::new(Arc::clone(acceptance_registry()))
+            .with_repo_root("/repo")
+            .with_facts_cache(Arc::clone(&loaded_cache));
+        let cached = extract(&cached_extractor);
+        assert_eq!(
+            loaded_cache.hit_count(),
+            2,
+            "exercise actual persisted facts-cache hits"
+        );
+        let memory = build_memory(cold.clone());
+        assert_contract(&memory, CONSUMER);
+        let cached_memory = build_memory(cached.clone());
+        assert_contract(&cached_memory, CONSUMER);
+        assert_same_source_graph(&memory, &cached_memory);
+
+        let memory_path = directory.path().join("memory.bin");
+        rgctl_graph::write_columnar_from_nodes_edges(
+            memory.nodes.clone(),
+            memory.edges.clone(),
+            &memory_path,
+        )
+        .unwrap();
+        let persisted_memory = read_snapshot(&memory_path, cold.clone());
+        assert_contract(&persisted_memory, CONSUMER);
+        assert_same_source_graph(&memory, &persisted_memory);
+
+        for (name, extractions) in [("cold", cold), ("cached", cached)] {
+            let mut builder =
+                GraphBuilder::with_spill(directory.path().join(format!("{name}-spill"))).unwrap();
+            builder.set_materialize_fields(true);
+            acceptance_extractor()
+                .populate_graph(&extractions, &mut builder)
+                .unwrap();
+            let path = directory.path().join(format!("{name}-snapshot.bin"));
+            rgctl_graph::write_columnar_from_spill(builder.finish_spill().unwrap(), &path).unwrap();
+            let spilled = read_snapshot(&path, extractions);
+            assert_contract(&spilled, CONSUMER);
+            assert_same_source_graph(&memory, &spilled);
+        }
+    }
+}

@@ -40,7 +40,8 @@ pub use call_extraction::{
     TS_CALL_KINDS, callee_name, containing_function, containing_function_from_scope,
     infer_param_type_from_signature, infer_python_method_target, kotlin_call_callee,
     push_call_relation, push_call_relation_from, push_call_relation_from_indexed,
-    push_call_relation_from_indexed_head, push_call_relation_scoped, ruby_call_callee,
+    push_call_relation_from_indexed_head, push_call_relation_from_indexed_head_with_binding,
+    push_call_relation_from_indexed_with_binding, push_call_relation_scoped, ruby_call_callee,
     ruby_call_unresolved, walk_calls,
 };
 
@@ -210,6 +211,14 @@ pub struct Symbol {
     /// Exact declaring type when the callable QName encodes a trait/interface role.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch_owner: Option<Box<str>>,
+
+    /// Canonical declared extension receiver; absent on ordinary callables.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension_receiver_type: Option<Box<str>>,
+
+    /// Lexical visibility for a local/member extension, in its declaration file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension_scope: Option<(u32, u32)>,
 
     /// True when an earlier dynamic definition is superseded by a later redefinition in the same scope.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -399,6 +408,8 @@ impl Default for Symbol {
             override_capability: None,
             dispatch_kind: None,
             dispatch_owner: None,
+            extension_receiver_type: None,
+            extension_scope: None,
             superseded_definition: false,
             language: None,
             complexity: None,
@@ -638,6 +649,10 @@ pub struct Relation {
     #[serde(default, skip_serializing_if = "QualifiedNameOrigin::is_native")]
     pub to_qualified_hint_origin: QualifiedNameOrigin,
 
+    /// Language-owned call binding intent, separate from best-effort hints.
+    #[serde(default, skip_serializing_if = "CallBinding::is_named")]
+    pub call_binding: CallBinding,
+
     /// The callee is a lexical value/type, not a directly named declaration.
     /// Preserve the raw call fact without inventing a direct or external edge.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -695,6 +710,20 @@ pub struct Relation {
     /// Syntax-proven receiver or explicit parent/trait selection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch: Option<Box<CallDispatch>>,
+
+    /// Source-authorized nominal lookup scopes when the owner is cross-file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receiver_type_lookup: Option<Box<ReceiverTypeLookup>>,
+
+    /// Conjunctive source constraints on a C# generic receiver. Each bound has its
+    /// own ordered nominal lookup; every bound must resolve before selecting
+    /// from their combined declared member family.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receiver_type_constraints: Option<Box<[ReceiverTypeLookup]>>,
+
+    /// Canonical source receiver required by an explicitly selected extension.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension_receiver_type: Option<Box<str>>,
 
     /// Source hierarchy role, independent of the persisted relation spelling.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -842,6 +871,7 @@ impl Default for Relation {
             to_qualified_hint: None,
             fallback_qualified_hint: None,
             to_qualified_hint_origin: QualifiedNameOrigin::Native,
+            call_binding: CallBinding::Named,
             indirect_call: false,
             to_type_hint: None,
             call_site_start_byte: None,
@@ -856,6 +886,9 @@ impl Default for Relation {
             explicit_generic_arity: None,
             call_signature: None,
             dispatch: None,
+            receiver_type_lookup: None,
+            receiver_type_constraints: None,
+            extension_receiver_type: None,
             heritage_kind: None,
         }
     }

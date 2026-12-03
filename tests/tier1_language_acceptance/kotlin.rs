@@ -1216,3 +1216,338 @@ fun <T : Finisher> generic(item: T): Int = item.finish()
         }
     }
 }
+
+mod import_directive_identity_contract {
+    use super::*;
+
+    const FILE: &str = "app/Imports.kt";
+    const ALIAS_FILE: &str = "app/Alias.kt";
+    const TARGET: &str = "java.util.concurrent.TimeUnit";
+    const NAMED: &str = "import java.util.concurrent.TimeUnit";
+    const STAR: &str = "import java.util.concurrent.TimeUnit.*";
+    const ALIAS: &str = "import java.util.concurrent.TimeUnit as UnitAlias";
+    const SOURCE: &str = "package app\nimport java.util.concurrent.TimeUnit\nimport java.util.concurrent.TimeUnit.*\nfun named(): TimeUnit = TimeUnit.valueOf(\"SECONDS\")\nfun member(): TimeUnit = SECONDS\n";
+    const ALIAS_SOURCE: &str = "package app\nimport java.util.concurrent.TimeUnit as UnitAlias\nfun aliased(): UnitAlias = UnitAlias.valueOf(\"SECONDS\")\n";
+
+    fn fixture() -> AcceptanceGraph {
+        graph_with_facts(&[(FILE, SOURCE), (ALIAS_FILE, ALIAS_SOURCE)])
+    }
+
+    fn directive_span(source: &str, directive: &str) -> (usize, usize) {
+        // Whole-line equality distinguishes `import X` from the prefix of X.*.
+        let mut offset = 0;
+        let mut spans = Vec::new();
+        for line in source.split_inclusive('\n') {
+            if line.trim_end_matches('\n') == directive {
+                spans.push((offset, offset + directive.len()));
+            }
+            offset += line.len();
+        }
+        assert_eq!(spans.len(), 1, "one written directive {directive}");
+        spans[0]
+    }
+
+    fn directive<'a>(built: &'a AcceptanceGraph, file: &str, source: &str, text: &str) -> &'a Node {
+        let span = directive_span(source, text);
+        let extraction = built
+            .extractions
+            .iter()
+            .find(|e| e.path.ends_with(file))
+            .unwrap();
+        let native: Vec<_> = extraction
+            .symbols
+            .iter()
+            .filter(|s| {
+                s.symbol_type == rgctl_plugin_api::SymbolType::Import
+                    && s.start_byte.zip(s.end_byte) == Some((span.0 as u32, span.1 as u32))
+            })
+            .collect();
+        assert_eq!(
+            native.len(),
+            1,
+            "retain actual native directive at {span:?}"
+        );
+        assert_eq!(
+            native[0]
+                .import_binding
+                .as_deref()
+                .map(|b| b.target.as_ref())
+                .or(native[0].qualified_name.as_deref()),
+            Some(TARGET)
+        );
+        assert_eq!(native[0].signature.as_deref(), Some(text));
+        assert_eq!(&source.as_bytes()[span.0..span.1], text.as_bytes());
+        let nodes: Vec<_> = built
+            .nodes
+            .iter()
+            .filter(|n| {
+                n.node_type == NodeType::Import
+                    && n.file_path.as_deref().is_some_and(|p| p.ends_with(file))
+                    && n.start_byte.zip(n.end_byte) == Some((span.0 as u32, span.1 as u32))
+            })
+            .collect();
+        assert_eq!(nodes.len(), 1, "materialize this source import once");
+        assert_eq!(nodes[0].qualified_name.as_deref(), Some(TARGET));
+        nodes[0]
+    }
+
+    fn distinct_pair<'a>(built: &'a AcceptanceGraph, source: &str) -> (&'a Node, &'a Node) {
+        let explicit = directive(built, FILE, source, NAMED);
+        let wildcard = directive(built, FILE, source, STAR);
+        assert_ne!(
+            explicit.id, wildcard.id,
+            "a named type import and an on-demand member import are distinct declarations"
+        );
+        assert_eq!(
+            built
+                .nodes
+                .iter()
+                .filter(|n| n.node_type == NodeType::Import
+                    && n.file_path.as_deref().is_some_and(|p| p.ends_with(FILE)))
+                .count(),
+            2
+        );
+        (explicit, wildcard)
+    }
+
+    type ImportRow = (String, String, Option<String>, Option<u32>, Option<u32>);
+
+    fn snapshot_imports(path: &Path) -> BTreeSet<ImportRow> {
+        let store = rgctl_graph::SnapshotNodeStore::open(path).unwrap();
+        let query = rgctl_graph::StructuredQuery::new(&store);
+        let filters = rgctl_graph::QueryFilters {
+            node_type: Some(NodeType::Import),
+            limit: None,
+            ..Default::default()
+        };
+        query
+            .find(None, &filters)
+            .unwrap()
+            .entities
+            .into_iter()
+            .map(|row| {
+                (
+                    row.id,
+                    row.name,
+                    row.qualified_name,
+                    row.start_byte,
+                    row.end_byte,
+                )
+            })
+            .collect()
+    }
+
+    fn expected_imports(built: &AcceptanceGraph) -> BTreeSet<ImportRow> {
+        built
+            .nodes
+            .iter()
+            .filter(|n| n.node_type == NodeType::Import)
+            .map(|n| {
+                (
+                    n.id.to_string(),
+                    n.name.to_string(),
+                    n.qualified_name.as_deref().map(str::to_owned),
+                    n.start_byte,
+                    n.end_byte,
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn named_and_wildcard_imports_preserve_two_native_and_persisted_declarations() {
+        let built = fixture();
+        let (explicit, wildcard) = distinct_pair(&built, SOURCE);
+        let alias = directive(&built, ALIAS_FILE, ALIAS_SOURCE, ALIAS);
+        assert_eq!(
+            BTreeSet::from([explicit.id, wildcard.id, alias.id]).len(),
+            3
+        );
+        let temporary = tempfile::tempdir().unwrap();
+        let path = temporary.path().join("imports.bin");
+        rgctl_graph::write_columnar_from_nodes_edges(
+            built.nodes.clone(),
+            built.edges.clone(),
+            &path,
+        )
+        .unwrap();
+        let persisted = snapshot_imports(&path);
+        assert_eq!(persisted, expected_imports(&built));
+        assert_eq!(
+            persisted.len(),
+            3,
+            "snapshot dedup must not erase an import role"
+        );
+        for node in [explicit, wildcard] {
+            assert_import_binding_search(&built.nodes, &built.edges, node, "TimeUnit", TARGET);
+        }
+        assert_import_binding_search(&built.nodes, &built.edges, alias, "UnitAlias", TARGET);
+    }
+
+    #[test]
+    fn named_and_aliased_import_references_keep_source_bindings_without_external_callees() {
+        let built = fixture();
+        let explicit = directive(&built, FILE, SOURCE, NAMED);
+        let wildcard = directive(&built, FILE, SOURCE, STAR);
+        let alias = directive(&built, ALIAS_FILE, ALIAS_SOURCE, ALIAS);
+        assert_import_binding_search(&built.nodes, &built.edges, alias, "UnitAlias", TARGET);
+        for (file, source, invocation, caller_name, binding) in [
+            (
+                FILE,
+                SOURCE,
+                "TimeUnit.valueOf(\"SECONDS\")",
+                "app.named",
+                explicit,
+            ),
+            (
+                ALIAS_FILE,
+                ALIAS_SOURCE,
+                "UnitAlias.valueOf(\"SECONDS\")",
+                "app.aliased",
+                alias,
+            ),
+        ] {
+            let caller = function(&built.nodes, caller_name);
+            let start = source.find(invocation).unwrap();
+            let native = call_facts_for_span(&built, file, start, start + invocation.len());
+            assert_eq!(
+                native.len(),
+                1,
+                "retain exact native enum factory reference"
+            );
+            assert_eq!(native[0].from, caller_name);
+            let (nodes, edges) =
+                graph_from_call_spans(&built, file, &[(start, start + invocation.len())]);
+            exact_calls(&nodes, &edges, caller, &[]);
+            exact_calls(&built.nodes, &built.edges, caller, &[]);
+            assert_import_binding_use(&edges, caller, binding);
+            assert_import_binding_use(&built.edges, caller, binding);
+            assert!(
+                !built.edges.iter().any(|e| e.edge_type == EdgeType::Uses
+                    && e.from == caller.id
+                    && e.to == wildcard.id),
+                "an explicit type/alias reference must not become wildcard binding use"
+            );
+        }
+        assert_ne!(explicit.id, wildcard.id);
+        assert_eq!(
+            built
+                .nodes
+                .iter()
+                .filter(|n| n.node_type == NodeType::Function)
+                .count(),
+            3,
+            "external TimeUnit declarations must not be fabricated"
+        );
+    }
+
+    #[test]
+    fn import_role_ids_survive_trivia_body_edits_and_directive_order() {
+        let before = fixture();
+        let (explicit, wildcard) = distinct_pair(&before, SOURCE);
+        let alias = directive(&before, ALIAS_FILE, ALIAS_SOURCE, ALIAS);
+        for edited in [
+            format!(
+                "// earlier trivia\n{}",
+                SOURCE.replace("\"SECONDS\"", "\"MINUTES\"")
+            ),
+            SOURCE.replace(&format!("{NAMED}\n{STAR}"), &format!("{STAR}\n{NAMED}")),
+        ] {
+            let alias_source = format!(
+                "// earlier alias trivia\n{}",
+                ALIAS_SOURCE.replace("\"SECONDS\"", "\"MINUTES\"")
+            );
+            let built = graph_with_facts(&[(FILE, &edited), (ALIAS_FILE, &alias_source)]);
+            let (new_explicit, new_wildcard) = distinct_pair(&built, &edited);
+            assert_eq!(new_explicit.id, explicit.id);
+            assert_eq!(new_wildcard.id, wildcard.id);
+            assert_eq!(
+                directive(&built, ALIAS_FILE, &alias_source, ALIAS).id,
+                alias.id
+            );
+        }
+    }
+
+    fn cached(cache: Arc<rgctl_extraction::facts_cache::FactsCache>) -> AcceptanceGraph {
+        let extractor = Extractor::new(Arc::clone(acceptance_registry()))
+            .with_repo_root("/repo")
+            .with_facts_cache(cache);
+        let extractions = [(FILE, SOURCE), (ALIAS_FILE, ALIAS_SOURCE)]
+            .iter()
+            .map(|(file, source)| {
+                extractor
+                    .extract_file_with_source(
+                        &Path::new("/repo").join(file),
+                        source.as_bytes().to_vec(),
+                    )
+                    .unwrap()
+            })
+            .collect::<Vec<_>>();
+        let mut builder = GraphBuilder::new();
+        builder.set_materialize_fields(true);
+        extractor
+            .populate_graph(&extractions, &mut builder)
+            .unwrap();
+        let (nodes, edges) = builder.into_graph();
+        AcceptanceGraph {
+            nodes,
+            edges,
+            extractions,
+        }
+    }
+
+    #[test]
+    fn import_role_inventory_agrees_across_cache_memory_spill_and_snapshots() {
+        let cache = Arc::new(rgctl_extraction::facts_cache::FactsCache::new());
+        let cold = cached(Arc::clone(&cache));
+        assert_eq!(cache.miss_count(), 2);
+        let warm = cached(Arc::clone(&cache));
+        assert_eq!(cache.hit_count(), 2);
+        let temporary = tempfile::tempdir().unwrap();
+        cache.save(temporary.path()).unwrap();
+        let disk_cache = Arc::new(rgctl_extraction::facts_cache::FactsCache::load(
+            temporary.path(),
+        ));
+        let disk = cached(Arc::clone(&disk_cache));
+        assert_eq!(disk_cache.hit_count(), 2);
+        let native = fixture();
+        let expected = expected_imports(&native);
+        assert_eq!(expected.len(), 3);
+        assert_eq!(
+            expected
+                .iter()
+                .map(|row| &row.0)
+                .collect::<BTreeSet<_>>()
+                .len(),
+            3
+        );
+        for built in [&native, &cold, &warm, &disk] {
+            distinct_pair(built, SOURCE);
+            assert_eq!(expected_imports(built), expected);
+        }
+        let memory_path = temporary.path().join("memory.bin");
+        let memory_digest = rgctl_graph::write_columnar_from_nodes_edges(
+            native.nodes.clone(),
+            native.edges.clone(),
+            &memory_path,
+        )
+        .unwrap();
+        let mut builder = GraphBuilder::with_spill(temporary.path().join("spill")).unwrap();
+        builder.set_materialize_fields(true);
+        acceptance_extractor()
+            .populate_graph(&native.extractions, &mut builder)
+            .unwrap();
+        let spill_path = temporary.path().join("spill.bin");
+        let spill_digest = rgctl_graph::segmented_spill::write_columnar_from_spill(
+            builder.finish_spill().unwrap(),
+            &spill_path,
+        )
+        .unwrap();
+        assert_eq!(
+            memory_digest, spill_digest,
+            "identical full graph through real spill storage"
+        );
+        assert_eq!(snapshot_imports(&memory_path), expected);
+        assert_eq!(snapshot_imports(&spill_path), expected);
+    }
+}

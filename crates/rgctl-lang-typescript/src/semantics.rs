@@ -1,11 +1,33 @@
 //! TypeScript binding patterns and private function-expression names.
-use rgctl_plugin_api::{CallNamespace, LanguageSemantics, LexicalCallTargets};
+use rgctl_plugin_api::{CallBinding, CallNamespace, LanguageSemantics, LexicalCallTargets};
 use tree_sitter::Node;
 
 pub(crate) static SEMANTICS: LanguageSemantics = LanguageSemantics {
-    version: 5,
+    version: 6,
     ..LanguageSemantics::new("typescript", CallNamespace::Values, true, observe)
 };
+
+/// Classify syntax before any same-name callable lookup. Imports and declared
+/// namespaces may authorize a qualified binding after lexical visibility runs.
+pub(crate) fn call_binding(node: Node<'_>) -> CallBinding {
+    let Some(mut function) = node.child_by_field_name("function") else {
+        return CallBinding::Unresolved;
+    };
+    if function.kind() == "instantiation_expression" {
+        let Some(inner) = function
+            .child_by_field_name("function")
+            .or_else(|| function.named_child(0))
+        else {
+            return CallBinding::Unresolved;
+        };
+        function = inner;
+    }
+    match function.kind() {
+        "identifier" => CallBinding::Named,
+        "member_expression" | "subscript_expression" => CallBinding::Receiver,
+        _ => CallBinding::Unresolved,
+    }
+}
 
 fn observe<'s>(node: Node<'_>, source: &'s [u8], bindings: &mut LexicalCallTargets<'s>) {
     if node.kind() == "catch_clause" {
@@ -158,6 +180,9 @@ pub(crate) fn annotate_import_call(
             } else {
                 selected.clone().map(Box::new)
             };
+            if relation.import_call.is_some() {
+                relation.call_binding = CallBinding::Qualified;
+            }
         }
     }
 }
@@ -224,6 +249,7 @@ impl<'a> NamespaceCalls<'a> {
                 relation.to_type_hint = None;
                 relation.to_identity_discriminator = None;
                 relation.inferred_callable_owner = false;
+                relation.call_binding = CallBinding::Qualified;
             }
         }
     }

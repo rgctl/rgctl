@@ -249,35 +249,56 @@ impl GraphBuilder {
         });
         let constructing = relation.language_str() == Some("rust")
             && relation.relation_type == RelationType::Instantiates;
-        let to_id = binding.and_then(|binding| {
-            let member = relation
-                .import_call
-                .as_ref()
-                .and_then(|call| call.member.as_deref());
-            let destination = self.resolve_import_destination(
-                &relation.location.file,
-                binding,
-                if constructing { None } else { member },
-                relation.relation_type == RelationType::Calls,
-                Some(relation),
-            )?;
-            if constructing
-                && member.is_some_and(|member| {
-                    !matches!(member, "new" | "default")
-                        && !self
-                            .rust_modules
-                            .enum_variants
-                            .get(&destination)
-                            .is_some_and(|variants| variants.contains(member))
-                })
-            {
-                return None;
-            }
-            Some(destination)
-        });
+        let terminal_call = relation.relation_type == RelationType::Calls
+            && (relation.indirect_call
+                || relation.call_binding == rgctl_plugin_api::CallBinding::Unresolved);
+        let receiver_call = relation.relation_type == RelationType::Calls
+            && (relation.call_binding == rgctl_plugin_api::CallBinding::Receiver
+                || relation.receiver_type_lookup.is_some()
+                || relation.receiver_type_constraints.is_some());
+        let member_target = relation
+            .extension_receiver_type
+            .as_ref()
+            .and_then(|_| self.resolve_dispatch_call(relation));
+        let to_id = if terminal_call {
+            None
+        } else if receiver_call {
+            self.resolve_bound_call_target(relation)
+        } else if let Some(member) = member_target {
+            member.filter(|id| self.dispatch_candidate_eligible(id, relation))
+        } else {
+            binding.and_then(|binding| {
+                let member = relation
+                    .import_call
+                    .as_ref()
+                    .and_then(|call| call.member.as_deref());
+                let destination = self.resolve_import_destination(
+                    &relation.location.file,
+                    binding,
+                    if constructing { None } else { member },
+                    relation.relation_type == RelationType::Calls,
+                    Some(relation),
+                )?;
+                if constructing
+                    && member.is_some_and(|member| {
+                        !matches!(member, "new" | "default")
+                            && !self
+                                .rust_modules
+                                .enum_variants
+                                .get(&destination)
+                                .is_some_and(|variants| variants.contains(member))
+                    })
+                {
+                    return None;
+                }
+                Some(destination)
+            })
+        };
         NonInheritancePlan::Imported {
             from_id,
-            binding_id: binding.map(|b| b.id),
+            // A real member shadows the provisional extension import. Keep
+            // the declaration searchable without recording a use of that import.
+            binding_id: binding.filter(|_| member_target.is_none()).map(|b| b.id),
             to_id,
         }
     }
@@ -616,6 +637,9 @@ impl GraphBuilder {
                     ))
             {
                 return false;
+            }
+            if callable && let Some(proof) = proof {
+                return self.call_candidate_eligible(id, proof);
             }
             let actual = self
                 .symbol_files

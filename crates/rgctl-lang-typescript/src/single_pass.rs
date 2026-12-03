@@ -575,12 +575,13 @@ pub fn extract_all_single_pass_in_repo(
             source,
             file_path,
             &ctx.symbols,
+            &call_file_index,
             from_fn,
             &class_fields,
             &mut relations,
         );
         if relations.len() == before {
-            push_call_relation_from_indexed(
+            push_call_relation_from_indexed_with_binding(
                 pending.node,
                 source,
                 file_path,
@@ -588,6 +589,7 @@ pub fn extract_all_single_pass_in_repo(
                 &call_file_index,
                 from_fn,
                 "typescript",
+                crate::semantics::call_binding(pending.node),
                 &mut relations,
             );
         }
@@ -623,7 +625,16 @@ pub fn extract_all_single_pass_in_repo(
     );
     crate::member_contracts::stamp_owners(&mut result.symbols);
     crate::member_contracts::qualify_heritage(&result.symbols, &mut result.relations);
-    let contracts = crate::member_contracts::CallContracts::new(&result.symbols);
+    let contracts = crate::member_contracts::CallContracts::new(
+        &result.symbols,
+        root,
+        source,
+        result
+            .file_namespace
+            .as_deref()
+            .unwrap_or_default()
+            .to_owned(),
+    );
     let values = lexical_targets.value_visibility();
     lexical_targets.apply(file_path, &result.symbols, &mut result.relations);
     let import_index = rgctl_plugin_api::ImportCallIndex::new(&result.symbols);

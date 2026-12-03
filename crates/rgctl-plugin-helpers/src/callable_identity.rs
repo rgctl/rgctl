@@ -784,7 +784,13 @@ fn finish_relations_indexed(
         }
         if relation.relation_type == RelationType::Calls {
             relation.exact_callable_resolution = true;
-            if relation.indirect_call {
+            if relation.indirect_call
+                || relation.call_binding == rgctl_plugin_api::CallBinding::Unresolved
+                || (relation.call_binding == rgctl_plugin_api::CallBinding::Receiver
+                    && !relation.lexical_callable_target)
+            {
+                // Receiver families are selected from source owner proof in
+                // the graph, never promoted from a matching selector here.
                 continue;
             }
             if relation.to_qualified_hint.is_none() && !relation.to.contains(['.', ':', '#']) {

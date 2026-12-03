@@ -511,6 +511,39 @@ impl KotlinPlugin {
             source,
             rgctl_plugin_helpers::callable_identity::Policy::Kotlin,
         );
+        if let Some(name) = node.child_by_field_name("name") {
+            let mut cursor = node.walk();
+            symbol.extension_receiver_type = node
+                .named_children(&mut cursor)
+                .find(|n| {
+                    n.end_byte() < name.start_byte()
+                        && matches!(n.kind(), "user_type" | "nullable_type")
+                })
+                .and_then(|n| n.utf8_text(source).ok())
+                .map(|raw| raw.trim().into());
+        }
+        if symbol.extension_receiver_type.is_some() {
+            let mut scope = node.parent();
+            for _ in 0..2048 {
+                let Some(current) = scope else { break };
+                if matches!(current.kind(), "source_file" | "program") {
+                    break;
+                }
+                if matches!(current.kind(), "class_body" | "enum_class_body" | "block") {
+                    let start = if current.kind() == "block" {
+                        node.start_byte()
+                    } else {
+                        current.start_byte()
+                    };
+                    symbol.extension_scope = Some((
+                        u32::try_from(start).unwrap_or(u32::MAX),
+                        u32::try_from(current.end_byte()).unwrap_or(u32::MAX),
+                    ));
+                    break;
+                }
+                scope = current.parent();
+            }
+        }
         symbol.callable_signature = Some(crate::signature::declaration(node, source, &symbol));
         Some(symbol)
     }
@@ -933,6 +966,7 @@ impl KotlinPlugin {
             }
         }
 
+        crate::signature::qualify_extensions(&mut symbols, package.as_deref());
         Ok(symbols)
     }
 
@@ -1188,7 +1222,6 @@ impl LanguagePlugin for KotlinPlugin {
         }))
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

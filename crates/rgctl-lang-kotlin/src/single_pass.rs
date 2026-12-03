@@ -578,6 +578,7 @@ pub fn extract_all_single_pass(
         }
     }
 
+    crate::signature::qualify_extensions(&mut ctx.symbols, package.as_deref());
     let companion_calls = crate::semantics::CompanionCalls::new(&ctx.symbols, package.as_deref());
     let visibility = lexical_targets.value_visibility();
     let signatures = crate::signature::Index::new(root, source, &ctx.symbols);
@@ -595,7 +596,7 @@ pub fn extract_all_single_pass(
             let indirect = visibility
                 .binding_at(head.utf8_text(source).unwrap_or(""), head.start_byte())
                 .is_some();
-            push_call_relation_from_indexed_head(
+            push_call_relation_from_indexed_head_with_binding(
                 pending.node,
                 source,
                 file_path,
@@ -604,10 +605,11 @@ pub fn extract_all_single_pass(
                 from_fn,
                 "kotlin",
                 (head, indirect),
+                crate::signature::Index::binding(pending.node),
                 &mut relations,
             );
         } else if kind == "call_expression" || kind == "constructor_invocation" {
-            push_call_relation_from_indexed(
+            push_call_relation_from_indexed_with_binding(
                 pending.node,
                 source,
                 file_path,
@@ -615,6 +617,7 @@ pub fn extract_all_single_pass(
                 &call_index,
                 from_fn,
                 "kotlin",
+                crate::signature::Index::binding(pending.node),
                 &mut relations,
             );
         } else {
@@ -626,6 +629,13 @@ pub fn extract_all_single_pass(
                 &mut relations,
             );
         }
+        signatures.receiver(
+            pending.node,
+            source,
+            from_fn,
+            &visibility,
+            &mut relations[identity_relation_start..],
+        );
         companion_calls.apply(
             pending.node,
             source,
@@ -650,7 +660,9 @@ pub fn extract_all_single_pass(
             crate::semantics::import_call(&import_index, &import_visibility, pending.node, source)
         {
             for (offset, relation) in relations[identity_relation_start..].iter().enumerate() {
-                if relation.relation_type == RelationType::Calls {
+                if relation.relation_type == RelationType::Calls
+                    && (relation.dispatch.is_none() || relation.extension_receiver_type.is_some())
+                {
                     import_calls.push((identity_relation_start + offset, import_call.clone()));
                 }
             }

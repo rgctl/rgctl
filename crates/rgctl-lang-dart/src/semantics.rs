@@ -5,7 +5,7 @@ use tree_sitter::Node;
 pub(crate) static SEMANTICS: LanguageSemantics = {
     let mut rules = LanguageSemantics::new("dart", CallNamespace::Values, true, observe);
     rules.lexical_scope = |kind| kind == "for_element";
-    rules.version = 6;
+    rules.version = 7;
     rules.dispatch_policy = rgctl_plugin_api::DispatchPolicy::RightmostMixins;
     rules
 };
@@ -232,6 +232,7 @@ impl<'a> Imports<'a> {
         for relation in relations {
             if !relation.indirect_call {
                 relation.import_call = Some(Box::new(binding.clone()));
+                relation.call_binding = rgctl_plugin_api::CallBinding::Named;
             }
         }
     }
@@ -409,7 +410,7 @@ pub(crate) fn method_capability(symbol: &mut Symbol, node: Node<'_>, constructor
 }
 
 /// Type proof is keyed by the source identifier of the winning lexical binding,
-/// never by a bare name or a scan of all symbols at each cascade call.
+/// never by a bare name or a scan of all symbols at each member call.
 #[derive(Default)]
 pub(crate) struct CascadeTypes {
     bindings: std::collections::HashMap<(usize, usize), Box<str>>,
@@ -431,25 +432,9 @@ impl CascadeTypes {
         else {
             return;
         };
-        // Only a nominal type header is evidence. Function/record/dynamic types
-        // and inferred initializers do not prove a source method owner.
-        let mut nominal = String::new();
-        for child in ty.named_children(&mut ty.walk()) {
-            if child.kind() == "type_identifier" {
-                let Ok(part) = child.utf8_text(source) else {
-                    return;
-                };
-                if !nominal.is_empty() {
-                    nominal.push('.');
-                }
-                nominal.push_str(part);
-            } else if matches!(child.kind(), "function_type" | "record_type") {
-                return;
-            }
-        }
-        if nominal.is_empty() || nominal == "dynamic" || nominal == "void" {
+        let Some(mut nominal) = nominal_type(ty, source) else {
             return;
-        }
+        };
         // Check generic shadowing once at the binding declaration, not by an
         // ancestor walk at every use. A type parameter is not a global class.
         if !nominal.contains('.') {
@@ -471,15 +456,28 @@ impl CascadeTypes {
                         .named_children(&mut scope.walk())
                         .filter(|child| child.kind() == "type_parameters")
                     {
-                        if parameters
+                        if let Some(parameter) = parameters
                             .named_children(&mut parameters.walk())
-                            .any(|parameter| {
+                            .find(|parameter| {
                                 parameter
                                     .child_by_field_name("name")
                                     .and_then(|name| name.utf8_text(source).ok())
                                     == Some(nominal.as_str())
                             })
                         {
+                            // The statically declared bound is the contract;
+                            // its runtime implementations are not call targets.
+                            let Some(bound) = parameter
+                                .child_by_field_name("bound")
+                                .and_then(|bound| nominal_type(bound, source))
+                            else {
+                                return;
+                            };
+                            nominal = bound;
+                            self.bindings.insert(
+                                (name.start_byte(), name.end_byte()),
+                                nominal.into_boxed_str(),
+                            );
                             return;
                         }
                     }
@@ -505,11 +503,18 @@ impl CascadeTypes {
         relations: &mut [Relation],
     ) {
         use rgctl_plugin_api::{CallDispatch, DispatchKind, RelationType};
-        if call.kind() != "cascade_call_expression"
-            || call.child_by_field_name("property").is_none()
-        {
-            return;
-        }
+        let receiver = if call.kind() == "cascade_call_expression" {
+            receiver
+        } else {
+            call.child_by_field_name("function")
+                .filter(|function| {
+                    matches!(
+                        function.kind(),
+                        "member_expression" | "null_aware_member_expression"
+                    )
+                })
+                .and_then(|function| function.child_by_field_name("object"))
+        };
         let Some(receiver) = receiver.filter(|receiver| receiver.kind() == "identifier") else {
             return;
         };
@@ -529,7 +534,8 @@ impl CascadeTypes {
             .iter_mut()
             .filter(|relation| relation.relation_type == RelationType::Calls)
         {
-            relation.to_qualified_hint = Some(format!("{owner}.{}", relation.to));
+            let selector = relation.to.rsplit('.').next().unwrap_or(&relation.to);
+            relation.to_qualified_hint = Some(format!("{owner}.{selector}"));
             relation.to_type_hint = Some(owner.to_string());
             relation.to_identity_discriminator = None;
             relation.inferred_callable_owner = false;
@@ -541,4 +547,80 @@ impl CascadeTypes {
             }));
         }
     }
+}
+
+/// Classify receiver syntax before the generic emitter can select a homonym.
+pub(crate) fn call_binding(call: Node<'_>) -> rgctl_plugin_api::CallBinding {
+    use rgctl_plugin_api::CallBinding;
+    if call.kind() == "cascade_call_expression"
+        || call
+            .child_by_field_name("function")
+            .is_some_and(|function| {
+                matches!(
+                    function.kind(),
+                    "member_expression" | "null_aware_member_expression"
+                )
+            })
+    {
+        CallBinding::Receiver
+    } else {
+        CallBinding::Named
+    }
+}
+
+/// Explicit source type qualifiers authorize only their full callable family.
+pub(crate) fn annotate_qualified_type(
+    call: Node<'_>,
+    source: &[u8],
+    visibility: &BindingVisibility<'_>,
+    declared_types: &std::collections::HashSet<&str>,
+    relations: &mut [Relation],
+) {
+    let Some(function) = call.child_by_field_name("function") else {
+        return;
+    };
+    if function.kind() != "member_expression" {
+        return;
+    }
+    let Some(object) = function.child_by_field_name("object") else {
+        return;
+    };
+    if object.kind() != "identifier" {
+        return;
+    }
+    let Ok(owner) = object.utf8_text(source) else {
+        return;
+    };
+    if visibility.contains(owner, object.start_byte()) || !declared_types.contains(owner) {
+        return;
+    }
+    let Some(selector) = function
+        .child_by_field_name("property")
+        .and_then(|property| property.utf8_text(source).ok())
+    else {
+        return;
+    };
+    for relation in relations {
+        relation.call_binding = rgctl_plugin_api::CallBinding::Qualified;
+        relation.to_qualified_hint = Some(format!("{owner}.{selector}"));
+        relation.to_type_hint = Some(owner.to_owned());
+        relation.inferred_callable_owner = false;
+    }
+}
+
+fn nominal_type(ty: Node<'_>, source: &[u8]) -> Option<String> {
+    let mut nominal = String::new();
+    for child in ty.named_children(&mut ty.walk()) {
+        match child.kind() {
+            "type_identifier" => {
+                if !nominal.is_empty() {
+                    nominal.push('.');
+                }
+                nominal.push_str(child.utf8_text(source).ok()?);
+            }
+            "function_type" | "record_type" => return None,
+            _ => {}
+        }
+    }
+    (!nominal.is_empty() && !matches!(nominal.as_str(), "dynamic" | "void")).then_some(nominal)
 }

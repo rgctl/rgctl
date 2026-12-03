@@ -22,8 +22,14 @@ use uuid::Uuid;
 #[path = "graph_builder_imports.rs"]
 mod imports;
 use imports::RegisteredImport;
+#[path = "graph_builder_calls.rs"]
+mod calls;
 #[path = "graph_builder_dispatch.rs"]
 mod dispatch;
+#[path = "graph_builder_import_identity.rs"]
+mod import_identity;
+#[path = "graph_builder_includes.rs"]
+mod includes;
 
 fn is_puppet_class_relation(relation: &Relation) -> bool {
     matches!(
@@ -149,6 +155,8 @@ pub(crate) struct Pass2WorkerScratch {
     bare_fn_cache: FxHashMap<String, Option<Uuid>>,
     /// `resolve_scoped_callable` cache when `identity == None && arguments == None && !free_only`.
     scoped_none_cache: FxHashMap<String, Option<Option<Uuid>>>,
+    /// Calls cache includes source file/language; binding-sensitive facts are never memoized here.
+    named_call_cache: FxHashMap<(u32, String, String), Option<Uuid>>,
 }
 
 /// Deterministic Pass-2 resolution plan computed read-only against `&GraphBuilder`.
@@ -178,6 +186,13 @@ pub struct GraphBuilder {
     /// First callable `(signature_hash, line_span)` keyed by first node `Uuid`
     /// for non-discriminated `symbol_index` keys (zero duplicate key `String` clones).
     callable_disc: FxHashMap<Uuid, (u64, LineSpan)>,
+    /// Canonical declaration identities are distinct from override identities.
+    callable_identities: FxHashMap<Uuid, Box<str>>,
+    /// Declaration receiver evidence for extension applicability, keyed by source node.
+    extension_receivers: FxHashMap<Uuid, Box<str>>,
+    extension_scopes: FxHashMap<Uuid, (u32, u32)>,
+    /// Ruby's instance and singleton methods share owners but not lookup sides.
+    ruby_method_sides: FxHashMap<Uuid, bool>,
     /// Per-file line spans for non-discriminated overloaded callables.
     /// Empty when callables carry `identity_discriminator` or have no same-file overloads.
     overloaded_callables: FxHashMap<String, Vec<OverloadedCallableSpan>>,
@@ -249,6 +264,9 @@ pub struct GraphBuilder {
     dispatch_policies: FxHashMap<String, rgctl_plugin_api::DispatchPolicy>,
     dispatch_type_names: FxHashMap<Uuid, Box<str>>,
     dispatch_type_kinds: FxHashMap<Uuid, rgctl_plugin_api::DispatchTypeKind>,
+    /// Source C# types whose declared base could not resolve to source facts.
+    /// Keep this evidence even when the relation materializes an external stub.
+    csharp_incomplete_bases: FxHashSet<Uuid>,
     pending_override_methods: Vec<dispatch::PendingMethod>,
     dispatch_ready: bool,
     callable_signatures: FxHashMap<Uuid, Box<rgctl_plugin_api::CallableSignature>>,
@@ -791,54 +809,28 @@ impl GraphBuilder {
         prep: Option<&SymbolPass1Prep>,
         encoded_arena: Option<&[u8]>,
     ) -> Uuid {
+        if includes::pool_key(symbol).is_some() {
+            return self.add_pooled_include_reference(symbol, file_id, prep, encoded_arena);
+        }
         let node_type = symbol_type_to_node_type(symbol.symbol_type);
-        let discriminator_opt = symbol
-            .identity_discriminator_str()
-            .filter(|v| !v.is_empty());
+        let import_discriminator = import_identity::discriminator(symbol);
+        let discriminator_opt = import_discriminator.as_deref().or_else(|| {
+            symbol
+                .identity_discriminator_str()
+                .filter(|v| !v.is_empty())
+        });
         let file_intern = self.intern_file(&symbol.location.file);
-        let mut key_file_intern = file_intern;
+        let key_file_intern = file_intern;
         let base_name = symbol
             .qualified_name
             .as_deref()
             .unwrap_or(symbol.name.as_str());
-        let binding_key = symbol.import_binding.as_ref().map(|binding| {
-            format!(
-                "{base_name}\u{1e}{}\u{1e}{}",
-                binding.local,
-                binding.scope_owner.as_deref().unwrap_or("")
-            )
-        });
-        let binding_key = binding_key.map(|key| {
-            match symbol
-                .import_binding
-                .as_ref()
-                .and_then(|binding| binding.arity)
-            {
-                Some(arity) => format!("{key}\u{1e}arity:{arity}"),
-                None => key,
-            }
-        });
-        let base_name = binding_key.as_deref().unwrap_or(base_name);
         let mut key_name: Cow<'_, str> = if let Some(discriminator) = discriminator_opt {
             Cow::Owned(format!("{base_name}\u{1f}{discriminator}"))
         } else {
             Cow::Borrowed(base_name)
         };
         let has_identity_discriminator = discriminator_opt.is_some();
-        // C `#include` paths are per-translation-unit; dedupe globally by path string
-        // so kernel-scale repos do not materialize one Import node per occurrence.
-        if symbol.symbol_type == SymbolType::Import
-            && !symbol.metadata.is_null()
-            && symbol.metadata.get("kind").and_then(|v| v.as_str()) == Some("include")
-        {
-            key_file_intern = self.intern_file("c_include");
-            key_name = Cow::Borrowed(symbol.name.as_str());
-            if let Some(id) = self.get_symbol_id(key_file_intern, &key_name, node_type) {
-                self.add_edge(file_id, id, EdgeType::Uses);
-                self.index_source_import_binding(symbol, id);
-                return id;
-            }
-        }
         let mut qn_override: Option<String> = None;
         let mut overloaded_base_qn: Option<String> = None;
         let precomputed_disc = prep.and_then(|p| p.overload_disc);
@@ -1103,6 +1095,26 @@ impl GraphBuilder {
         node_type: NodeType,
         file_intern: u32,
     ) {
+        if node_type == NodeType::Function
+            && let Some(receiver) = symbol.extension_receiver_type.as_deref()
+        {
+            self.extension_receivers.insert(id, receiver.into());
+            if let Some(scope) = symbol.extension_scope {
+                self.extension_scopes.insert(id, scope);
+            }
+        }
+        if node_type == NodeType::Function
+            && symbol.language_str() == Some("ruby")
+            && let Some(name) = symbol.qualified_name.as_deref()
+            && (name.contains('#') || name.contains('.'))
+        {
+            self.ruby_method_sides.insert(id, name.contains('#'));
+        }
+        if node_type == NodeType::Function
+            && let Some(identity) = symbol.identity_discriminator_str()
+        {
+            self.callable_identities.insert(id, identity.into());
+        }
         if node_type == NodeType::Function
             && symbol.language_str() == Some("elixir")
             && let Some(arity) = symbol
@@ -1510,15 +1522,16 @@ impl GraphBuilder {
         let eligible = |id: &Uuid| {
             eligible(id)
                 && (!relation.lexical_callable_target
-                    || (self
-                        .symbol_files
-                        .get(id)
-                        .and_then(|file| self.file_str(*file))
-                        == Some(relation.location.file.as_str())
-                        && self
-                            .method_identities
+                    || ((relation.call_binding != rgctl_plugin_api::CallBinding::Named
+                        || self
+                            .symbol_files
                             .get(id)
-                            .map(String::as_str)
+                            .and_then(|file| self.file_str(*file))
+                            == Some(relation.location.file.as_str()))
+                        && self
+                            .callable_identities
+                            .get(id)
+                            .map(AsRef::as_ref)
                             .unwrap_or("")
                             == relation.to_identity_discriminator_str().unwrap_or("")))
         };
@@ -1672,6 +1685,46 @@ impl GraphBuilder {
                     })
                 })
                 .or_else(|| self.symbols_by_suffix.get(name).map(SmallVec::as_slice))?;
+            if let Some(proof) = proof
+                && proof.relation_type == RelationType::Calls
+            {
+                if !candidates.iter().any(|id| {
+                    self.call_candidate_eligible(id, proof)
+                        && (!free_only || !self.member_method_ids.contains(id))
+                }) {
+                    return None;
+                }
+                // Canonical file/name identity is a declaration family, while
+                // a suffix bucket may also contain Owner::name methods. Keep
+                // the existing exact-family precedence before suffix ambiguity.
+                // Signature matchers still own overload selection when present.
+                if let Some(identity) = identity
+                    && self
+                        .select_signature_candidate(candidates, proof, |id| {
+                            self.call_candidate_eligible(id, proof)
+                                && (!free_only || !self.member_method_ids.contains(id))
+                        })
+                        .is_none()
+                {
+                    let key: Cow<'_, str> = if identity.is_empty() {
+                        Cow::Borrowed(name)
+                    } else {
+                        Cow::Owned(format!("{name}\u{1f}{identity}"))
+                    };
+                    if let Some(id) = self
+                        .lookup_file_id(file)
+                        .and_then(|file| self.get_symbol_id(file, &key, NodeType::Function))
+                        .filter(|id| {
+                            candidates.contains(id)
+                                && self.call_candidate_eligible(id, proof)
+                                && (!free_only || !self.member_method_ids.contains(id))
+                        })
+                    {
+                        return Some(Some(id));
+                    }
+                }
+                return Some(self.resolve_call_family(candidates, proof, true, free_only));
+            }
             let eligible = |id: &Uuid| {
                 self.node_types.get(id) == Some(&NodeType::Function)
                     && (!free_only || !self.member_method_ids.contains(id))
@@ -1746,7 +1799,8 @@ impl GraphBuilder {
             }
             if !candidates.is_empty()
                 && let Some(selected) = self.select_signature_candidate(&candidates, proof, |id| {
-                    !free_only || !self.member_method_ids.contains(id)
+                    (!free_only || !self.member_method_ids.contains(id))
+                        && self.call_candidate_eligible(id, proof)
                 })
             {
                 return Some(selected);
@@ -1847,6 +1901,53 @@ impl GraphBuilder {
         relation: &Relation,
         scratch: &mut Pass2WorkerScratch,
     ) -> NonInheritancePlan {
+        if relation.relation_type == RelationType::Calls {
+            if relation.import_call.is_some() && !relation.indirect_call {
+                return self.resolve_import_plan(relation);
+            }
+            let cache_key = (relation.call_binding == rgctl_plugin_api::CallBinding::Named
+                && !relation.indirect_call
+                && relation.dispatch.is_none()
+                && relation.receiver_type_lookup.is_none()
+                && relation.receiver_type_constraints.is_none()
+                && relation.extension_receiver_type.is_none()
+                && relation.to_qualified_hint.is_none()
+                && relation.to_type_hint.is_none()
+                && relation.fallback_qualified_hint.is_none()
+                && !relation.is_inferred_callable_owner()
+                && !relation.lexical_callable_target
+                && relation.call_signature.is_none()
+                && relation.to_identity_discriminator_str().is_none()
+                && relation.argument_identity_discriminator_str().is_none()
+                && relation.explicit_generic_arity_val().is_none())
+            .then(|| self.lookup_file_id(&relation.location.file))
+            .flatten()
+            .map(|file| {
+                (
+                    file,
+                    relation.language_str().unwrap_or("").to_owned(),
+                    relation.to.clone(),
+                )
+            });
+            let to_id = if let Some(key) = cache_key {
+                *scratch
+                    .named_call_cache
+                    .entry(key)
+                    .or_insert_with(|| self.resolve_bound_call_target(relation))
+            } else {
+                self.resolve_bound_call_target(relation)
+            };
+            return NonInheritancePlan::Standard {
+                from_id: self.resolve_from_endpoint_readonly(relation, true),
+                to_id,
+                to_type_hint: relation.to_type_hint.clone(),
+                to_qualified_hint: relation.to_qualified_hint.clone(),
+                signature_call: relation.language_str() == Some("java")
+                    || relation.is_exact_callable_resolution()
+                    || relation.call_signature.is_some()
+                    || relation.dispatch.is_some(),
+            };
+        }
         if relation.import_call.is_some() && !relation.indirect_call {
             return self.resolve_import_plan(relation);
         }
@@ -2145,6 +2246,34 @@ impl GraphBuilder {
     ) -> Result<()> {
         if relation.relation_type == RelationType::Calls {
             self.prepare_dispatch();
+            let plan =
+                self.resolve_non_inheritance_relation(relation, &mut Pass2WorkerScratch::default());
+            return match plan {
+                NonInheritancePlan::Imported {
+                    from_id,
+                    binding_id,
+                    to_id,
+                } => {
+                    self.apply_import_plan(relation, from_id, binding_id, to_id);
+                    Ok(())
+                }
+                NonInheritancePlan::Standard {
+                    from_id,
+                    mut to_id,
+                    to_type_hint,
+                    to_qualified_hint,
+                    signature_call,
+                } => self.finish_resolved_relation(
+                    relation,
+                    from_id,
+                    &mut to_id,
+                    to_type_hint,
+                    to_qualified_hint,
+                    signature_call,
+                    runtime_stub_qns,
+                ),
+                _ => Ok(()),
+            };
         }
         if relation.import_call.is_some() && !relation.indirect_call {
             if let NonInheritancePlan::Imported {
@@ -2422,13 +2551,30 @@ impl GraphBuilder {
         signature_call: bool,
         mut runtime_stub_qns: Option<&mut FxHashSet<String>>,
     ) -> Result<()> {
-        if relation.indirect_call {
+        if relation.language_str() == Some("csharp")
+            && is_inheritance_relation(relation.relation_type)
+            && let Some(owner) = from_id.filter(|id| self.dispatch_type_kinds.contains_key(id))
+            && !to_id.as_ref().is_some_and(|id| {
+                self.dispatch_type_kinds.contains_key(id) && !self.external_stub_ids.contains(id)
+            })
+        {
+            // An unavailable ancestor can supply a better overload. A stub
+            // preserves the written relationship, not a complete member set.
+            self.csharp_incomplete_bases.insert(owner);
+        }
+        if relation.indirect_call
+            || (relation.relation_type == RelationType::Calls
+                && relation.call_binding == rgctl_plugin_api::CallBinding::Unresolved)
+        {
             // Lexical values are not external declaration names. Keep the raw
             // fact and diagnostics, but never commit or park a guessed target
             // for a later name-based module merge.
             *to_id = None;
         }
-        if !relation.indirect_call && relation_allows_external_stub(relation) {
+        if !relation.indirect_call
+            && relation.relation_type != RelationType::Calls
+            && relation_allows_external_stub(relation)
+        {
             // Only stub unresolved *targets*. Stubbing missing `from` when
             // resolution is ambiguous invents phantom callers and inflates
             // Function counts on large Java repos.
@@ -2474,16 +2620,20 @@ impl GraphBuilder {
             }
         }
 
-        // Calls must target callables only — never Class field stubs via fuzzy suffix.
+        // Binding and extension/member precedence were selected by the shared
+        // resolver. Commit only real eligible callables; do not reinterpret an
+        // ordinary member as the provisional extension it took precedence over.
         if relation.relation_type == RelationType::Calls
             && let Some(to) = *to_id
-            && !self.is_callable_id(to)
+            && !self.call_base_candidate_eligible(&to, relation)
         {
             *to_id = None;
         }
 
         if let Some(from) = from_id
             && !relation.indirect_call
+            && (relation.relation_type != RelationType::Calls
+                || relation.call_binding == rgctl_plugin_api::CallBinding::Named)
         {
             self.park_relation_if_needed(
                 relation,
@@ -4003,19 +4153,10 @@ pub(crate) fn build_node_from_symbol(
     if let Some(discriminator) = discriminator_opt {
         node = node.with_identity_discriminator(discriminator);
     }
-    if let Some(binding) = &symbol.import_binding
-        && let Some(owner) = &binding.scope_owner
-    {
-        node = node.with_identity_discriminator(format!("import-owner:{owner}"));
+    if let Some(discriminator) = import_identity::discriminator(symbol) {
+        node = node.with_identity_discriminator(discriminator);
     }
-    if let Some(binding) = &symbol.import_binding
-        && let Some(arity) = binding.arity
-    {
-        node = node.with_identity_discriminator(format!(
-            "import-owner:{}:arity:{arity}",
-            binding.scope_owner.as_deref().unwrap_or("")
-        ));
-    }
+    includes::canonicalize_reference(symbol, &mut node);
     node
 }
 

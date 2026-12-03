@@ -3,7 +3,7 @@ use rgctl_plugin_api::{CallNamespace, LanguageSemantics, no_additional_bindings}
 pub(crate) static SEMANTICS: LanguageSemantics = {
     let mut rules =
         LanguageSemantics::new("rust", CallNamespace::Values, false, no_additional_bindings);
-    rules.version = 5;
+    rules.version = 6;
     rules.dispatch_policy = rgctl_plugin_api::DispatchPolicy::RustInherentOverTrait;
     rules
 };

@@ -1,7 +1,9 @@
 //! Source member slots and exposed call contracts are different TS identities.
 //! Runtime override families are resolved by the shared authoritative resolver;
 //! this per-file index only selects an exposed declaration at a proven receiver.
-use rgctl_plugin_api::{BindingVisibility, Relation, RelationType, Symbol, SymbolType};
+use rgctl_plugin_api::{
+    BindingVisibility, CallBinding, Relation, RelationType, Symbol, SymbolType,
+};
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
@@ -89,17 +91,67 @@ struct Slot {
     static_member: bool,
 }
 
+// Keep the source type-variable spelling separate from its normalized callable
+// identity ($T0, ...). Only a simple, explicitly declared bound authorizes a
+// contract; an unconstrained variable must not capture a same-named class.
+fn generic_bounds(root: Node<'_>, source: &[u8]) -> HashMap<u32, HashMap<String, Option<String>>> {
+    let mut bounds = HashMap::new();
+    let mut pending = vec![(root, 0usize)];
+    while let Some((node, depth)) = pending.pop() {
+        if depth > 2048 {
+            continue;
+        }
+        if let Some(parameters) = node.child_by_field_name("type_parameters") {
+            let mut local = HashMap::new();
+            let mut cursor = parameters.walk();
+            for parameter in parameters.named_children(&mut cursor) {
+                let Some(name) = parameter
+                    .child_by_field_name("name")
+                    .and_then(|name| name.utf8_text(source).ok())
+                else {
+                    continue;
+                };
+                let bound = parameter
+                    .child_by_field_name("constraint")
+                    .and_then(|constraint| constraint.named_child(0))
+                    .filter(|bound| {
+                        matches!(bound.kind(), "type_identifier" | "nested_type_identifier")
+                    })
+                    .and_then(|bound| bound.utf8_text(source).ok())
+                    .map(str::to_owned);
+                local.insert(name.to_owned(), bound);
+            }
+            if let Ok(start) = u32::try_from(node.start_byte()) {
+                bounds.insert(start, local);
+            }
+        }
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            pending.push((child, depth + 1));
+        }
+    }
+    bounds
+}
+
 pub(crate) struct CallContracts {
     types: HashMap<String, Option<usize>>,
     slots: HashMap<Slot, Vec<usize>>,
     callers: HashMap<String, Vec<usize>>,
     parameters: HashMap<(usize, String), String>,
     namespaces: HashSet<String>,
+    named: HashMap<String, Vec<usize>>,
+    file_module: String,
 }
 
 impl CallContracts {
-    pub(crate) fn new(symbols: &[Symbol]) -> Self {
+    pub(crate) fn new(
+        symbols: &[Symbol],
+        root: Node<'_>,
+        source: &[u8],
+        file_module: String,
+    ) -> Self {
         let types = type_names(symbols);
+        let bounds = generic_bounds(root, source);
         let mut index = Self {
             types,
             slots: HashMap::new(),
@@ -111,12 +163,19 @@ impl CallContracts {
                 .flat_map(|s| [Some(s.name.clone()), s.qualified_name.clone()])
                 .flatten()
                 .collect(),
+            named: HashMap::new(),
+            file_module,
         };
         for (i, symbol) in symbols
             .iter()
             .enumerate()
             .filter(|(_, s)| matches!(s.symbol_type, SymbolType::Function | SymbolType::Method))
         {
+            if symbol.dispatch_owner.is_none()
+                && let Some(qualified) = &symbol.qualified_name
+            {
+                index.named.entry(qualified.clone()).or_default().push(i);
+            }
             index
                 .callers
                 .entry(
@@ -130,6 +189,15 @@ impl CallContracts {
                 .push(i);
             for parameter in &symbol.parameters {
                 if let Some(ty) = &parameter.param_type {
+                    let bound = symbol
+                        .start_byte
+                        .and_then(|start| bounds.get(&start))
+                        .and_then(|local| local.get(ty.trim()));
+                    let ty = match bound {
+                        Some(Some(bound)) => bound,
+                        Some(None) => continue,
+                        None => ty,
+                    };
                     index
                         .parameters
                         .insert((i, parameter.name.clone()), ty.clone());
@@ -169,6 +237,10 @@ impl CallContracts {
         let Some(function) = node.child_by_field_name("function") else {
             return;
         };
+        if function.kind() == "identifier" {
+            self.annotate_named(node, function, source, symbols, values, relations);
+            return;
+        }
         if function.kind() != "member_expression" {
             return;
         }
@@ -187,10 +259,11 @@ impl CallContracts {
         let Ok(name) = property.utf8_text(source) else {
             return;
         };
-        for relation in relations
-            .iter_mut()
-            .filter(|r| r.relation_type == RelationType::Calls && r.import_call.is_none())
-        {
+        for relation in relations.iter_mut().filter(|r| {
+            r.relation_type == RelationType::Calls
+                && r.import_call.is_none()
+                && r.call_binding != CallBinding::Qualified
+        }) {
             // Preserve earlier exact language-owned proofs. Generic QName or
             // type hints alone are guesses and cannot authorize a receiver.
             if (relation.lexical_callable_target && relation.to_identity_discriminator.is_some())
@@ -258,7 +331,7 @@ impl CallContracts {
                 if binding.is_none() && self.namespaces.contains(receiver) {
                     continue;
                 }
-                relation.indirect_call = true;
+                relation.call_binding = CallBinding::Receiver;
                 relation.to_identity_discriminator = None;
                 relation.lexical_callable_target = false;
                 continue;
@@ -295,11 +368,82 @@ impl CallContracts {
                 relation.lexical_callable_target = true;
                 relation.indirect_call = false;
                 relation.exact_callable_resolution = true;
+                relation.call_binding = CallBinding::Receiver;
             } else {
-                relation.indirect_call = true;
+                relation.call_binding = CallBinding::Receiver;
                 relation.to_identity_discriminator = None;
                 relation.lexical_callable_target = false;
             }
+        }
+    }
+
+    fn annotate_named(
+        &self,
+        node: Node<'_>,
+        function: Node<'_>,
+        source: &[u8],
+        symbols: &[Symbol],
+        values: &BindingVisibility<'_>,
+        relations: &mut [Relation],
+    ) {
+        let Ok(name) = function.utf8_text(source) else {
+            return;
+        };
+        // A visible parameter/value binding already owns this call. Its exact
+        // callable identity or unresolved callback policy was applied earlier.
+        if values.binding_at(name, node.start_byte()).is_some() {
+            return;
+        }
+        for relation in relations.iter_mut().filter(|relation| {
+            relation.relation_type == RelationType::Calls
+                && relation.call_binding == CallBinding::Named
+                && !relation.indirect_call
+                && relation.import_call.is_none()
+        }) {
+            let mut scope = relation.from.as_str();
+            let mut family = None;
+            for _ in 0..2048 {
+                if let Some(candidate) = self.named.get(&format!("{scope}.{name}")) {
+                    family = Some(candidate);
+                    break;
+                }
+                let Some((parent, _)) = scope.rsplit_once('.') else {
+                    break;
+                };
+                scope = parent;
+            }
+            let family = family.or_else(|| self.named.get(&format!("{}.{name}", self.file_module)));
+            let Some(family) = family else {
+                continue;
+            };
+            let declarations = family
+                .iter()
+                .any(|&i| symbols[i].callable_role_str() == Some("declaration"));
+            let arguments = relation.argument_identity_discriminator_str();
+            let mut selected = family.iter().copied().filter(|&i| {
+                let symbol = &symbols[i];
+                (symbol.callable_role_str() == Some("declaration")) == declarations
+                    && (!declarations
+                        || arguments.is_some_and(|arguments| {
+                            symbol.parameter_identity_str() == Some(arguments)
+                        }))
+            });
+            let Some(index) = selected.next() else {
+                continue;
+            };
+            if selected.next().is_some() {
+                continue;
+            }
+            let target = &symbols[index];
+            let qualified = target.qualified_name.as_deref().unwrap_or(&target.name);
+            relation.to = qualified.into();
+            relation.to_qualified_hint = Some(qualified.into());
+            relation.to_qualified_hint_origin = target.qualified_name_origin;
+            relation.to_identity_discriminator =
+                Some(target.identity_discriminator_str().unwrap_or("").into());
+            relation.to_type_hint = None;
+            relation.inferred_callable_owner = false;
+            relation.call_binding = CallBinding::Qualified;
         }
     }
 }

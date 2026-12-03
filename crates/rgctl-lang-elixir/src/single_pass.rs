@@ -158,6 +158,12 @@ fn elixir_call_target(node: Node, source: &[u8]) -> Option<(Option<String>, Stri
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+            // Anonymous invocation (`callback.()` or `record.field.()`) has
+            // no right-hand selector. Keep the invoked expression and its full
+            // native call span even when no named declaration can be proven.
+            if child.child_by_field_name("right").is_none() {
+                return left.map(|expression| (None, expression));
+            }
             let right = child
                 .child_by_field_name("right")
                 .or_else(|| child.named_child(1))
@@ -728,21 +734,48 @@ pub fn extract_all_single_pass(
             .clone()
             .unwrap_or_else(|| from_fn.name.clone());
         let enclosing_mod = from.rsplit_once('.').map(|(m, _)| m.to_string());
+        let target = pending.node.child_by_field_name("target");
+        let anonymous = target.is_some_and(|target| {
+            target.kind() == "dot" && target.child_by_field_name("right").is_none()
+        });
+        let static_module = target
+            .filter(|target| target.kind() == "dot")
+            .and_then(|target| target.child_by_field_name("left"))
+            .is_some_and(|left| {
+                matches!(left.kind(), "alias" | "atom")
+                    || (left.kind() == "identifier"
+                        && left.utf8_text(source).ok() == Some("__MODULE__"))
+            });
+        let call_binding = if anonymous {
+            if target
+                .and_then(|target| target.child_by_field_name("left"))
+                .is_some_and(|left| left.kind() == "identifier")
+            {
+                // The lexical callable pass can prove an exact callback target.
+                CallBinding::Receiver
+            } else {
+                CallBinding::Unresolved
+            }
+        } else if static_module {
+            CallBinding::Qualified
+        } else if recv_mod.is_some() {
+            // A runtime module expression's selector alone never authorizes
+            // lookup of a named function.
+            CallBinding::Unresolved
+        } else {
+            CallBinding::Named
+        };
         let (to_type_hint, to_qualified_hint) = match recv_mod {
             Some(ref m) if m == "__MODULE__" => {
                 let qh = enclosing_mod.as_ref().map(|em| format!("{em}.{callee}"));
                 (enclosing_mod, qh)
             }
-            Some(m)
-                if m.chars()
-                    .next()
-                    .is_some_and(|c| c.is_ascii_uppercase() || c == ':') =>
-            {
+            Some(m) if static_module => {
                 let clean = m.trim_start_matches(':').to_string();
                 let qh = Some(format!("{clean}.{callee}"));
                 (Some(clean), qh)
             }
-            Some(_) => (None, Some(callee.clone())),
+            Some(_) => (None, None),
             None => {
                 let qh = enclosing_mod
                     .as_ref()
@@ -759,6 +792,8 @@ pub fn extract_all_single_pass(
             metadata: serde_json::json!({ "language": "elixir" }),
             to_qualified_hint,
             to_type_hint,
+            call_binding,
+            indirect_call: anonymous,
             ..Default::default()
         };
         record_call_site_spans(&mut rel, pending.node);

@@ -782,7 +782,9 @@ fn rewrite_endpoints(
                 relation.from.clone_from(name);
             }
         }
-        if relation.indirect_call {
+        // Caller qualification is independent of the evidence authorizing a
+        // target. Member selectors must never become same-file name guesses.
+        if relation.indirect_call || relation.call_binding != rgctl_plugin_api::CallBinding::Named {
             continue;
         }
         if matches!(relation.relation_type, RelationType::Calls) {

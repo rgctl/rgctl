@@ -598,7 +598,7 @@ pub fn extract_all_single_pass(
         }
     }
 
-    local_callables.index_fields(&ctx.symbols);
+    local_callables.index_fields(root, source, &ctx.symbols);
     let signatures = crate::signature::Index::new(root, source, &ctx.symbols);
     let call_index = CallFileIndex::new(file_path, &ctx.symbols);
     let import_index = rgctl_plugin_api::ImportCallIndex::new(&ctx.symbols);
@@ -609,7 +609,7 @@ pub fn extract_all_single_pass(
         let Some(from_fn) = ctx.symbols.get(pending.from_symbol_idx) else {
             continue;
         };
-        push_call_relation_from_indexed(
+        push_call_relation_from_indexed_with_binding(
             pending.node,
             source,
             file_path,
@@ -617,6 +617,7 @@ pub fn extract_all_single_pass(
             &call_index,
             from_fn,
             "csharp",
+            crate::semantics::call_binding(pending.node),
             &mut relations,
         );
         local_callables.annotate_call(
@@ -630,6 +631,7 @@ pub fn extract_all_single_pass(
             },
             &import_visibility,
             &signatures,
+            &import_index,
             &mut relations[identity_relation_start..],
         );
         rgctl_plugin_helpers::callable_identity::call(
@@ -684,7 +686,7 @@ pub fn extract_all_single_pass(
     for (index, import_call) in import_calls {
         if let Some(relation) = relations.get_mut(index) {
             if !relation.indirect_call {
-                relation.import_call = Some(Box::new(import_call));
+                local_callables.attach_import_call(import_call, relation);
             }
         }
     }

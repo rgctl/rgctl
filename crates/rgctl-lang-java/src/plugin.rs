@@ -3844,13 +3844,35 @@ impl JavaPlugin {
                 &same_file_types,
             );
 
+            // Member syntax is classified before any same-name preselection.
+            let call_binding = if node.child_by_field_name("object").is_some() {
+                CallBinding::Receiver
+            } else {
+                CallBinding::Named
+            };
+            let dispatch = if call_binding == CallBinding::Receiver {
+                to_qualified_hint
+                    .as_deref()
+                    .and_then(|target| target.rsplit_once('.'))
+                    .filter(|(owner, _)| *owner != "super")
+                    .map(|(owner, _)| {
+                        Box::new(CallDispatch {
+                            kind: DispatchKind::Receiver,
+                            owner: owner.into(),
+                            selector: None,
+                        })
+                    })
+            } else {
+                None
+            };
             let mut candidates = named_callables
                 .get(callee)
                 .into_iter()
                 .flatten()
                 .copied()
                 .filter(|symbol| {
-                    !unknown_receiver
+                    call_binding == CallBinding::Named
+                        && !unknown_receiver
                         && to_qualified_hint
                             .as_deref()
                             .is_none_or(|hint| symbol.qualified_name.as_deref() == Some(hint))
@@ -3877,6 +3899,8 @@ impl JavaPlugin {
                 to_qualified_hint,
                 to_type_hint,
                 indirect_call: unknown_receiver,
+                call_binding,
+                dispatch,
                 ..Default::default()
             });
             let call_signature = callable_identity::java::source_call_signature(
@@ -3963,7 +3987,7 @@ impl JavaPlugin {
                 .and_then(|qn| qn.rsplit('.').nth(1).map(|s| s.to_string()))
         });
 
-        let Some(object) = call.child_by_field_name("object") else {
+        let Some(mut object) = call.child_by_field_name("object") else {
             // Bare call: static import member, else enclosing type.
             if let Some(owner) = extract_ctx.static_imports.get(callee) {
                 let simple = strip_java_type_sugar(owner);
@@ -3980,6 +4004,16 @@ impl JavaPlugin {
             return (owner_simple.or(owner_fqn), qh, false);
         };
 
+        // Parentheses preserve the receiver value and its lexical type proof.
+        for _ in 0..2048 {
+            if object.kind() != "parenthesized_expression" {
+                break;
+            }
+            let Some(inner) = object.named_child(0) else {
+                return (None, None, true);
+            };
+            object = inner;
+        }
         let Ok(obj_text) = object.utf8_text(source).map(str::trim) else {
             return (None, None, false);
         };
@@ -4005,6 +4039,12 @@ impl JavaPlugin {
             {
                 return match extract_ctx.receiver_bindings.field_type(call, name) {
                     Some(Some(raw)) => {
+                        let Some(raw) = extract_ctx
+                            .receiver_bindings
+                            .receiver_type(raw, call.start_byte())
+                        else {
+                            return (None, None, true);
+                        };
                         let fqn = extract_ctx
                             .resolve_type_fqn(raw, same_file_types)
                             .unwrap_or_else(|| strip_java_type_sugar(raw));
@@ -4026,6 +4066,12 @@ impl JavaPlugin {
                 .value_type(obj_text, call.start_byte())
             {
                 Some(Some(raw)) => {
+                    let Some(raw) = extract_ctx
+                        .receiver_bindings
+                        .receiver_type(raw, call.start_byte())
+                    else {
+                        return (None, None, true);
+                    };
                     let fqn = extract_ctx
                         .resolve_type_fqn(raw, same_file_types)
                         .unwrap_or_else(|| strip_java_type_sugar(raw));

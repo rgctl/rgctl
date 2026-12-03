@@ -636,6 +636,7 @@ impl RubyPlugin {
             .filter(|symbol| symbol.symbol_type == SymbolType::Function)
             .collect();
         let index = CallFileIndex::new(file_path, symbols);
+        let receivers = crate::semantics::ReceiverBindings::new(root, source, symbols);
         let mut pending = vec![(root, 0usize)];
         while let Some((node, depth)) = pending.pop() {
             if depth > 2048 {
@@ -650,6 +651,7 @@ impl RubyPlugin {
                         symbols,
                         &index,
                         from,
+                        &receivers,
                         &mut relations,
                     );
                 }

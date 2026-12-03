@@ -473,6 +473,7 @@ pub fn extract_all_single_pass(
     }
 
     let call_index = CallFileIndex::new(file_path, &ctx.symbols);
+    let receivers = crate::semantics::ReceiverBindings::new(root, source, &ctx.symbols);
     for pending in pending_calls {
         let identity_relation_start = relations.len();
         let Some(from_fn) = ctx.symbols.get(pending.from_symbol_idx) else {
@@ -485,6 +486,7 @@ pub fn extract_all_single_pass(
             &ctx.symbols,
             &call_index,
             from_fn,
+            &receivers,
             &mut relations,
         );
         rgctl_plugin_helpers::callable_identity::call(

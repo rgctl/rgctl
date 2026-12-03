@@ -573,8 +573,10 @@ impl JavaScriptPlugin {
         }
         let values = lexical_targets.value_visibility();
         lexical_targets.apply(file_path, symbols, relations);
+        let receivers = crate::semantics::ReceiverTargets::new(root, source, symbols, &values);
         let import_index = rgctl_plugin_api::ImportCallIndex::new(symbols);
         for (node, range) in import_call_sites {
+            receivers.annotate(node, source, &values, &mut relations[range.clone()]);
             crate::semantics::annotate_import_call(
                 node,
                 source,
@@ -639,11 +641,24 @@ impl JavaScriptPlugin {
             meta["unresolved"] = serde_json::Value::Bool(true);
         }
         let private_target = targets.private_this_target(node, source, from_fn);
+        let binding = if private_target.is_some() {
+            rgctl_plugin_api::CallBinding::Qualified
+        } else if unresolved {
+            rgctl_plugin_api::CallBinding::Unresolved
+        } else if func.is_some_and(|function| function.kind() == "member_expression") {
+            rgctl_plugin_api::CallBinding::Receiver
+        } else {
+            rgctl_plugin_api::CallBinding::Named
+        };
         let local_target = private_target.clone().unwrap_or_else(|| {
-            targets
-                .file_index
-                .unique_same_file_fn(&callee)
-                .and_then(|only| only.qualified_name.clone())
+            (binding == rgctl_plugin_api::CallBinding::Named)
+                .then(|| {
+                    targets
+                        .file_index
+                        .unique_same_file_fn(&callee)
+                        .and_then(|only| only.qualified_name.clone())
+                })
+                .flatten()
                 .unwrap_or(callee)
         });
         relations.push(Relation {
@@ -654,6 +669,7 @@ impl JavaScriptPlugin {
             metadata: meta,
             to_qualified_hint: private_target,
             to_type_hint: None,
+            call_binding: binding,
             ..Default::default()
         });
     }

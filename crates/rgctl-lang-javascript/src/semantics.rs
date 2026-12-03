@@ -6,11 +6,20 @@ use rgctl_plugin_api::{
 use tree_sitter::Node;
 
 pub(crate) static SEMANTICS: LanguageSemantics = LanguageSemantics {
-    version: 4,
+    version: 5,
     ..LanguageSemantics::new("javascript", CallNamespace::Values, true, observe)
 };
 
 fn observe<'s>(node: Node<'_>, source: &'s [u8], bindings: &mut LexicalCallTargets<'s>) {
+    if node.kind() == "class_declaration" {
+        if let (Some(name), Some((start, end))) = (
+            node.child_by_field_name("name"),
+            bindings.current_scope_range(),
+        ) {
+            bindings.bind_value_in_range(name, node, source, start, end);
+        }
+        return;
+    }
     if node.kind() == "catch_clause" {
         if let Some(parameter) = node.child_by_field_name("parameter") {
             bind_pattern(parameter, node, source, bindings);
@@ -41,6 +50,378 @@ fn observe<'s>(node: Node<'_>, source: &'s [u8], bindings: &mut LexicalCallTarge
         .or_else(|| node.child_by_field_name("parameter"))
     {
         bind_pattern(parameters, node, source, bindings);
+    }
+}
+
+/// Immutable constructor bindings retain their own lexical declaration identity.
+/// A caller-level Instantiates relation alone does not prove any receiver type.
+pub(crate) struct ReceiverTargets {
+    classes: std::collections::HashMap<usize, String>,
+    instances: std::collections::HashMap<(usize, usize), (String, usize)>,
+    self_calls: std::collections::HashMap<usize, usize>,
+    field_slots: std::collections::HashMap<String, std::collections::HashSet<String>>,
+}
+
+impl ReceiverTargets {
+    pub(crate) fn new(
+        root: Node<'_>,
+        source: &[u8],
+        symbols: &[Symbol],
+        values: &rgctl_plugin_api::BindingVisibility<'_>,
+    ) -> Self {
+        let classes = symbols
+            .iter()
+            .filter(|symbol| symbol.symbol_type == SymbolType::Class)
+            .filter_map(|symbol| {
+                Some((
+                    symbol.start_byte? as usize,
+                    symbol
+                        .qualified_name
+                        .as_deref()
+                        .unwrap_or(&symbol.name)
+                        .to_owned(),
+                ))
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+        // Instance fields and constructor this-assignments mask prototype
+        // methods even when a same-named method declaration remains in source.
+        let mut field_slots: std::collections::HashMap<_, std::collections::HashSet<_>> = symbols
+            .iter()
+            .filter(|symbol| symbol.symbol_type == SymbolType::Class && !symbol.fields.is_empty())
+            .map(|symbol| {
+                (
+                    symbol
+                        .qualified_name
+                        .as_deref()
+                        .unwrap_or(&symbol.name)
+                        .to_owned(),
+                    symbol
+                        .fields
+                        .iter()
+                        .map(|field| field.name.clone())
+                        .collect(),
+                )
+            })
+            .collect();
+        let mut instances = std::collections::HashMap::new();
+        let mut self_calls = std::collections::HashMap::new();
+        let mut replacing_constructors = std::collections::HashSet::new();
+        let mut method_slots = std::collections::HashSet::new();
+        let mut declared_fields = std::collections::HashSet::new();
+        let mut assignments = std::collections::HashMap::new();
+        let mut mutated_instances = std::collections::HashSet::new();
+        let mut pending = vec![(root, 0usize, None, None)];
+        while let Some((node, depth, inherited_owner, inherited_constructor)) = pending.pop() {
+            if depth > 2048 {
+                continue;
+            }
+            // A const binding fixes the object identity, not its properties.
+            // Any explicit slot mutation invalidates this conservative proof,
+            // including computed slots whose selector cannot be determined.
+            if let Some(object) = Self::mutated_object(node, source)
+                && let Some(binding) = object
+                    .utf8_text(source)
+                    .ok()
+                    .and_then(|name| values.binding_at(name, node.start_byte()))
+                && let Some(identifier) = binding.identifier
+            {
+                mutated_instances.insert(identifier);
+            }
+            // Arrows inherit their lexical this. Ordinary functions and object
+            // methods establish another receiver and cannot inherit class proof.
+            let self_owner = match node.kind() {
+                "function_declaration"
+                | "function_expression"
+                | "generator_function"
+                | "generator_function_declaration" => None,
+                "method_definition" => node
+                    .parent()
+                    .filter(|body| body.kind() == "class_body")
+                    .and_then(|body| body.parent())
+                    .map(|class| class.start_byte())
+                    .filter(|owner| classes.contains_key(owner)),
+                _ => inherited_owner,
+            };
+            if node.kind() == "method_definition"
+                && let Some(owner) = self_owner
+                && let Some(name) = node
+                    .child_by_field_name("name")
+                    .and_then(|name| name.utf8_text(source).ok())
+            {
+                method_slots.insert((owner, name.to_owned()));
+            }
+            if matches!(node.kind(), "field_definition" | "public_field_definition")
+                && let Some(owner) = node
+                    .parent()
+                    .filter(|body| body.kind() == "class_body")
+                    .and_then(|body| body.parent())
+                    .map(|class| class.start_byte())
+                && let Some(name) = node
+                    .child_by_field_name("property")
+                    .and_then(|name| name.utf8_text(source).ok())
+            {
+                declared_fields.insert((owner, name.to_owned()));
+            }
+            if node.kind() == "assignment_expression"
+                && let Some(owner) = self_owner
+                && let Some(property) = node
+                    .child_by_field_name("left")
+                    .and_then(|left| Self::this_property(left, source))
+            {
+                let proven_bind = Self::same_method_bind(node, source, property);
+                assignments
+                    .entry((owner, property.to_owned()))
+                    .and_modify(|all_proven| *all_proven &= proven_bind)
+                    .or_insert(proven_bind);
+            }
+            let constructor_owner = match node.kind() {
+                "function_declaration"
+                | "function_expression"
+                | "generator_function"
+                | "generator_function_declaration"
+                | "arrow_function" => None,
+                "method_definition" => self_owner.filter(|_| {
+                    node.child_by_field_name("name")
+                        .and_then(|name| name.utf8_text(source).ok())
+                        == Some("constructor")
+                }),
+                _ => inherited_constructor,
+            };
+            // A constructor may replace the newly allocated instance with an
+            // object. Only definitely primitive or empty returns preserve proof.
+            if node.kind() == "return_statement"
+                && let Some(owner) = constructor_owner
+                && node.named_child(0).is_some_and(|value| {
+                    !(matches!(
+                        value.kind(),
+                        "number" | "string" | "true" | "false" | "null" | "this"
+                    ) || (value.utf8_text(source).ok() == Some("undefined")
+                        && !values.contains("undefined", value.start_byte())))
+                })
+            {
+                replacing_constructors.insert(owner);
+            }
+            if node.kind() == "call_expression"
+                && let Some(owner) = self_owner
+                && node
+                    .child_by_field_name("function")
+                    .filter(|member| member.kind() == "member_expression")
+                    .and_then(|member| member.child_by_field_name("object"))
+                    .is_some_and(|object| object.kind() == "this")
+            {
+                self_calls.insert(node.start_byte(), owner);
+            }
+            if node.kind() == "variable_declarator" {
+                if let Some((identifier, owner)) =
+                    Self::constructor_binding(node, source, values, &classes)
+                {
+                    instances.insert(identifier, (owner, node.end_byte()));
+                }
+            }
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                pending.push((child, depth + 1, self_owner, constructor_owner));
+            }
+        }
+        let replacing_owners: std::collections::HashSet<_> = replacing_constructors
+            .iter()
+            .filter_map(|owner| classes.get(owner).map(String::as_str))
+            .collect();
+        instances.retain(|identifier, (owner, _)| {
+            !replacing_owners.contains(owner.as_str()) && !mutated_instances.contains(identifier)
+        });
+        for ((owner, property), all_proven) in assignments {
+            let Some(owner_name) = classes.get(&owner) else {
+                continue;
+            };
+            let proven_method = all_proven
+                && method_slots.contains(&(owner, property.clone()))
+                && !declared_fields.contains(&(owner, property.clone()));
+            let slots = field_slots.entry(owner_name.clone()).or_default();
+            if proven_method {
+                slots.remove(&property);
+            } else {
+                slots.insert(property);
+            }
+        }
+        Self {
+            classes,
+            instances,
+            self_calls,
+            field_slots,
+        }
+    }
+
+    fn mutated_object<'tree>(node: Node<'tree>, source: &[u8]) -> Option<Node<'tree>> {
+        let target = match node.kind() {
+            "assignment_expression" | "augmented_assignment_expression" => {
+                node.child_by_field_name("left")?
+            }
+            "update_expression" => node.child_by_field_name("argument")?,
+            "unary_expression"
+                if node
+                    .child_by_field_name("operator")
+                    .and_then(|operator| operator.utf8_text(source).ok())
+                    == Some("delete") =>
+            {
+                node.child_by_field_name("argument")?
+            }
+            _ => return None,
+        };
+        let target = Self::unparenthesized(target)?;
+        if !matches!(target.kind(), "member_expression" | "subscript_expression") {
+            return None;
+        }
+        let object = Self::unparenthesized(target.child_by_field_name("object")?)?;
+        (object.kind() == "identifier").then_some(object)
+    }
+
+    fn unparenthesized(mut node: Node<'_>) -> Option<Node<'_>> {
+        for _ in 0..64 {
+            if node.kind() != "parenthesized_expression" {
+                return Some(node);
+            }
+            node = node.named_child(0)?;
+        }
+        None
+    }
+
+    fn this_property<'s>(member: Node<'_>, source: &'s [u8]) -> Option<&'s str> {
+        if member.kind() != "member_expression"
+            || member.child_by_field_name("object")?.kind() != "this"
+        {
+            return None;
+        }
+        member
+            .child_by_field_name("property")?
+            .utf8_text(source)
+            .ok()
+    }
+
+    fn same_method_bind(assignment: Node<'_>, source: &[u8], property: &str) -> bool {
+        let Some(call) = assignment.child_by_field_name("right") else {
+            return false;
+        };
+        if call.kind() != "call_expression" {
+            return false;
+        }
+        let Some(bind) = call.child_by_field_name("function") else {
+            return false;
+        };
+        if bind.kind() != "member_expression"
+            || bind
+                .child_by_field_name("property")
+                .and_then(|name| name.utf8_text(source).ok())
+                != Some("bind")
+            || bind
+                .child_by_field_name("object")
+                .and_then(|member| Self::this_property(member, source))
+                != Some(property)
+        {
+            return false;
+        }
+        call.child_by_field_name("arguments")
+            .is_some_and(|arguments| {
+                arguments.named_child_count() == 1
+                    && arguments
+                        .named_child(0)
+                        .is_some_and(|argument| argument.kind() == "this")
+            })
+    }
+
+    fn constructor_binding(
+        node: Node<'_>,
+        source: &[u8],
+        values: &rgctl_plugin_api::BindingVisibility<'_>,
+        classes: &std::collections::HashMap<usize, String>,
+    ) -> Option<((usize, usize), String)> {
+        // Mutable assignments require flow evidence beyond this conservative index.
+        let declaration = node.parent()?;
+        if declaration
+            .child_by_field_name("kind")?
+            .utf8_text(source)
+            .ok()?
+            != "const"
+        {
+            return None;
+        }
+        let identifier = node.child_by_field_name("name")?;
+        let value = node.child_by_field_name("value")?;
+        if identifier.kind() != "identifier" || value.kind() != "new_expression" {
+            return None;
+        }
+        let constructor = value.child_by_field_name("constructor")?;
+        if constructor.kind() != "identifier" {
+            return None;
+        }
+        let binding = values.binding_at(constructor.utf8_text(source).ok()?, value.start_byte())?;
+        let owner = classes.get(&binding.declaration.0)?.clone();
+        Some(((identifier.start_byte(), identifier.end_byte()), owner))
+    }
+
+    pub(crate) fn annotate(
+        &self,
+        call: Node<'_>,
+        source: &[u8],
+        values: &rgctl_plugin_api::BindingVisibility<'_>,
+        relations: &mut [rgctl_plugin_api::Relation],
+    ) {
+        let Some(member) = call.child_by_field_name("function") else {
+            return;
+        };
+        if member.kind() != "member_expression" {
+            return;
+        }
+        let Some(object) = member.child_by_field_name("object") else {
+            return;
+        };
+        let owner = if object.kind() == "identifier" {
+            object
+                .utf8_text(source)
+                .ok()
+                .and_then(|name| values.binding_at(name, call.start_byte()))
+                .and_then(|binding| self.instances.get(&binding.identifier?))
+                .filter(|(_, initialized)| *initialized <= call.start_byte())
+                .map(|(owner, _)| owner.as_str())
+        } else if object.kind() == "this" {
+            self.self_calls
+                .get(&call.start_byte())
+                .and_then(|owner| self.classes.get(owner))
+                .map(String::as_str)
+        } else {
+            None
+        };
+        let Some(owner) = owner else {
+            return;
+        };
+        let Some(property) = member
+            .child_by_field_name("property")
+            .and_then(|property| property.utf8_text(source).ok())
+        else {
+            return;
+        };
+        if self
+            .field_slots
+            .get(owner)
+            .is_some_and(|slots| slots.contains(property))
+        {
+            return;
+        }
+        for relation in relations {
+            if relation.relation_type == rgctl_plugin_api::RelationType::Calls
+                && relation.call_binding == rgctl_plugin_api::CallBinding::Receiver
+            {
+                relation.dispatch = Some(Box::new(rgctl_plugin_api::CallDispatch {
+                    kind: if object.kind() == "this" {
+                        rgctl_plugin_api::DispatchKind::SelfReceiver
+                    } else {
+                        rgctl_plugin_api::DispatchKind::Receiver
+                    },
+                    owner: owner.into(),
+                    selector: None,
+                }));
+            }
+        }
     }
 }
 
@@ -196,6 +577,9 @@ pub(crate) fn annotate_import_call(
             } else {
                 selected.clone().map(Box::new)
             };
+            if relation.import_call.is_some() {
+                relation.call_binding = rgctl_plugin_api::CallBinding::Named;
+            }
         }
     }
 }

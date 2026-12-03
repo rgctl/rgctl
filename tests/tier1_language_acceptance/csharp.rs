@@ -1671,3 +1671,1225 @@ class Runner {
         exact_calls(&built.nodes, &built.edges, caller, &[contract]);
     }
 }
+
+// Cross-file generic constraints are conjunctions of source contracts. The
+// expected declarations below were checked against Roslyn's emitted call tokens.
+mod cross_file_constraint_contract {
+    use super::*;
+
+    fn inventory(built: &AcceptanceGraph, expected: &[&str]) {
+        let mut actual: Vec<_> = built
+            .nodes
+            .iter()
+            .filter(|node| node.node_type == NodeType::Function)
+            .map(|node| node.qualified_name.as_deref().expect("source method QName"))
+            .collect();
+        actual.sort_unstable();
+        let mut expected = expected.to_vec();
+        expected.sort_unstable();
+        assert_eq!(actual, expected, "exact source methods; no phantom callees");
+    }
+
+    fn site(built: &AcceptanceGraph, source: &str, call: &str, expected: &[&str]) {
+        assert_eq!(source.matches(call).count(), 1, "unique written invocation");
+        let start = source.find(call).unwrap();
+        let facts = call_facts_at(built, "Runner.cs", start);
+        assert_eq!(
+            facts.len(),
+            1,
+            "retain exactly one native call at its source site"
+        );
+        let caller = method(&built.nodes, "Runner.Run");
+        assert_eq!(facts[0].from, caller.qualified_name.as_deref().unwrap());
+        let extraction = built
+            .extractions
+            .iter()
+            .find(|file| file.path.ends_with("Runner.cs"))
+            .unwrap();
+        assert_eq!(
+            native_call_span(extraction, facts[0]),
+            Some((start, start + call.len()))
+        );
+        let (nodes, edges) = graph_from_call_sites(built, "Runner.cs", &[start]);
+        let original: BTreeSet<_> = built
+            .nodes
+            .iter()
+            .filter(|node| node.node_type == NodeType::Function)
+            .map(|node| node.id)
+            .collect();
+        let projected: BTreeSet<_> = nodes
+            .iter()
+            .filter(|node| node.node_type == NodeType::Function)
+            .map(|node| node.id)
+            .collect();
+        assert_eq!(
+            projected, original,
+            "source-site projection preserves every declaration"
+        );
+        let targets: Vec<_> = expected.iter().map(|name| method(&nodes, name)).collect();
+        exact_calls(&nodes, &edges, method(&nodes, "Runner.Run"), &targets);
+    }
+
+    fn check(files: &[(&str, &str)], expected_inventory: &[&str], calls: &[(&str, &[&str])]) {
+        let built = graph_with_facts(files);
+        inventory(&built, expected_inventory);
+        let source = files
+            .iter()
+            .find(|(file, _)| *file == "Runner.cs")
+            .unwrap()
+            .1;
+        let native_calls: Vec<_> = built
+            .extractions
+            .iter()
+            .flat_map(|file| &file.relations)
+            .filter(|fact| fact.relation_type == rgctl_plugin_api::RelationType::Calls)
+            .collect();
+        assert_eq!(
+            native_calls.len(),
+            calls.len(),
+            "original native invocation count"
+        );
+        for (call, expected) in calls {
+            site(&built, source, call, expected);
+        }
+        let targets: BTreeSet<_> = calls
+            .iter()
+            .flat_map(|(_, targets)| *targets)
+            .copied()
+            .collect();
+        let targets: Vec<_> = targets
+            .into_iter()
+            .map(|name| method(&built.nodes, name))
+            .collect();
+        exact_calls(
+            &built.nodes,
+            &built.edges,
+            method(&built.nodes, "Runner.Run"),
+            &targets,
+        );
+    }
+
+    #[test]
+    fn method_constraints_select_each_cross_file_member_without_concrete_fanout() {
+        let files = &[
+            (
+                "Runner.cs",
+                r#"class Runner { static void Run<T>(T receiver) where T : Contracts.IRead, Contracts.IWrite { receiver.Read(); receiver.Write(); } }"#,
+            ),
+            (
+                "Contracts.cs",
+                r#"namespace Contracts { public interface IRead { void Read(); } public interface IWrite { void Write(); } public sealed class Worker : IRead, IWrite { public void Read() {} public void Write() {} } }"#,
+            ),
+            (
+                "Decoy.cs",
+                r#"namespace Decoy { class T { public void Read() {} public void Write() {} } class Noise { public void Read() {} public void Write() {} } }"#,
+            ),
+        ];
+        check(
+            files,
+            &[
+                "Runner.Run",
+                "Contracts.IRead.Read",
+                "Contracts.IWrite.Write",
+                "Contracts.Worker.Read",
+                "Contracts.Worker.Write",
+                "Decoy.T.Read",
+                "Decoy.T.Write",
+                "Decoy.Noise.Read",
+                "Decoy.Noise.Write",
+            ],
+            &[
+                (r#"receiver.Read()"#, &["Contracts.IRead.Read"]),
+                (r#"receiver.Write()"#, &["Contracts.IWrite.Write"]),
+            ],
+        );
+    }
+
+    #[test]
+    fn owner_constraints_resolve_imported_cross_file_contracts_without_namesake_capture() {
+        let files = &[
+            (
+                "Runner.cs",
+                r#"using Contracts; class Runner<T> where T : IRead, IWrite { static void Run(T receiver) { receiver.Read(); receiver.Write(); } }"#,
+            ),
+            (
+                "Contracts.cs",
+                r#"namespace Contracts { public interface IRead { void Read(); } public interface IWrite { void Write(); } }"#,
+            ),
+            (
+                "Decoy.cs",
+                r#"namespace Other { interface IRead { void Read(); } interface IWrite { void Write(); } }"#,
+            ),
+        ];
+        check(
+            files,
+            &[
+                "Runner.Run",
+                "Contracts.IRead.Read",
+                "Contracts.IWrite.Write",
+                "Other.IRead.Read",
+                "Other.IWrite.Write",
+            ],
+            &[
+                (r#"receiver.Read()"#, &["Contracts.IRead.Read"]),
+                (r#"receiver.Write()"#, &["Contracts.IWrite.Write"]),
+            ],
+        );
+    }
+
+    #[test]
+    fn diamond_constraints_share_the_actual_inherited_declaration_once() {
+        let files = &[
+            (
+                "Runner.cs",
+                r#"class Runner { static void Run<T>(T receiver) where T : Contracts.ILeft, Contracts.IRight { receiver.Read(); } }"#,
+            ),
+            (
+                "Contracts.cs",
+                r#"namespace Contracts { public interface IRoot { void Read(); } public interface ILeft : IRoot {} public interface IRight : IRoot {} public sealed class Worker : ILeft, IRight { public void Read() {} } }"#,
+            ),
+            ("Decoy.cs", r#"class Noise { public void Read() {} }"#),
+        ];
+        check(
+            files,
+            &[
+                "Runner.Run",
+                "Contracts.IRoot.Read",
+                "Contracts.Worker.Read",
+                "Noise.Read",
+            ],
+            &[(r#"receiver.Read()"#, &["Contracts.IRoot.Read"])],
+        );
+    }
+
+    #[test]
+    fn signature_selects_the_applicable_member_across_conjunctive_interfaces() {
+        let files = &[
+            (
+                "Runner.cs",
+                r#"class Runner { static void Run<T>(T receiver) where T : Contracts.IInt, Contracts.IText { receiver.Convert(7); receiver.Convert("text"); } }"#,
+            ),
+            (
+                "Contracts.cs",
+                r#"namespace Contracts { public interface IInt { void Convert(int value); } public interface IText { void Convert(string value); } public sealed class Worker : IInt, IText { public void Convert(int value) {} public void Convert(string value) {} } }"#,
+            ),
+            (
+                "Decoy.cs",
+                r#"class Noise { public void Convert(int value) {} public void Convert(string value) {} }"#,
+            ),
+        ];
+        check(
+            files,
+            &[
+                "Runner.Run",
+                "Contracts.IInt.Convert",
+                "Contracts.IText.Convert",
+                "Contracts.Worker.Convert",
+                "Contracts.Worker.Convert",
+                "Noise.Convert",
+                "Noise.Convert",
+            ],
+            &[
+                (r#"receiver.Convert(7)"#, &["Contracts.IInt.Convert"]),
+                (r#"receiver.Convert("text")"#, &["Contracts.IText.Convert"]),
+            ],
+        );
+    }
+
+    #[test]
+    fn unavailable_constraint_does_not_authorize_a_partial_or_nominal_guess() {
+        let files = &[
+            (
+                "Runner.cs",
+                r#"class Runner { static void Run<T>(T receiver) where T : Contracts.IRead, External.IMarker { receiver.Read(); } }"#,
+            ),
+            (
+                "Contracts.cs",
+                r#"namespace Contracts { public interface IRead { void Read(); } }"#,
+            ),
+            ("Decoy.cs", r#"class Noise { public void Read() {} }"#),
+        ];
+        check(
+            files,
+            &["Runner.Run", "Contracts.IRead.Read", "Noise.Read"],
+            &[(r#"receiver.Read()"#, &[])],
+        );
+    }
+
+    #[test]
+    fn type_parameter_constraint_chain_reaches_its_cross_file_source_contracts() {
+        let files = &[
+            (
+                "Runner.cs",
+                r#"class Runner { static void Run<T, U>(T receiver) where T : U where U : Contracts.IRead, Contracts.IWrite { receiver.Read(); receiver.Write(); } }"#,
+            ),
+            (
+                "Contracts.cs",
+                r#"namespace Contracts { public interface IRead { void Read(); } public interface IWrite { void Write(); } }"#,
+            ),
+            (
+                "Decoy.cs",
+                r#"class T { public void Read() {} public void Write() {} }"#,
+            ),
+        ];
+        check(
+            files,
+            &[
+                "Runner.Run",
+                "Contracts.IRead.Read",
+                "Contracts.IWrite.Write",
+                "T.Read",
+                "T.Write",
+            ],
+            &[
+                (r#"receiver.Read()"#, &["Contracts.IRead.Read"]),
+                (r#"receiver.Write()"#, &["Contracts.IWrite.Write"]),
+            ],
+        );
+    }
+
+    #[test]
+    fn more_specific_interface_contract_wins_without_parent_or_decoy_fanout() {
+        let files = &[
+            (
+                "Runner.cs",
+                r#"class Runner { static void Run<T>(T receiver) where T : Contracts.IParent, Contracts.IChild { receiver.Read(); } }"#,
+            ),
+            (
+                "Contracts.cs",
+                r#"namespace Contracts { public interface IParent { void Read(); } public interface IChild : IParent { new void Read(); } }"#,
+            ),
+            ("Decoy.cs", r#"class Noise { public void Read() {} }"#),
+        ];
+        check(
+            files,
+            &[
+                "Runner.Run",
+                "Contracts.IParent.Read",
+                "Contracts.IChild.Read",
+                "Noise.Read",
+            ],
+            &[(r#"receiver.Read()"#, &["Contracts.IChild.Read"])],
+        );
+    }
+
+    #[test]
+    fn constraint_calls_agree_across_memory_serial_parallel_spill_and_real_warm_cache() {
+        const WORKERS: usize = 8;
+        const CALL_PAIRS: usize = 70;
+        let repository = tempfile::tempdir().unwrap();
+        let root = repository.path();
+        std::fs::create_dir_all(root.join(".rgctl")).unwrap();
+        let mut files = vec![
+            (
+                String::from("Contracts.cs"),
+                String::from(
+                    "namespace Contracts { public interface IRead { void Read(); } public interface IWrite { void Write(); } }",
+                ),
+            ),
+            (
+                String::from("Decoy.cs"),
+                String::from("class Noise { public void Read() {} public void Write() {} }"),
+            ),
+        ];
+        for worker in 0..WORKERS {
+            let mut source = format!(
+                "class Runner{worker} {{ static void Run<T>(T receiver) where T : Contracts.IRead, Contracts.IWrite {{\n"
+            );
+            for _ in 0..CALL_PAIRS {
+                source.push_str("receiver.Read(); receiver.Write();\n");
+            }
+            source.push_str("} }");
+            files.push((format!("Runner{worker}.cs"), source));
+        }
+        for (file, source) in &files {
+            std::fs::write(root.join(file), source).unwrap();
+        }
+        let extractor = Extractor::new(Arc::clone(acceptance_registry())).with_repo_root(root);
+        let extractions: Vec<_> = files
+            .iter()
+            .map(|(file, source)| {
+                extractor
+                    .extract_file_with_source(&root.join(file), source.as_bytes().to_vec())
+                    .unwrap()
+            })
+            .collect();
+        let mut native_count = 0;
+        for extraction in &extractions {
+            let calls: Vec<_> = extraction
+                .relations
+                .iter()
+                .filter(|relation| relation.relation_type == rgctl_plugin_api::RelationType::Calls)
+                .collect();
+            if extraction
+                .path
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with("Runner")
+            {
+                assert_eq!(calls.len(), CALL_PAIRS * 2);
+                for relation in &calls {
+                    let (start, end) =
+                        native_call_span(extraction, relation).expect("native original span");
+                    assert!(matches!(
+                        &extraction.source[start..end],
+                        b"receiver.Read()" | b"receiver.Write()"
+                    ));
+                }
+            } else {
+                assert!(calls.is_empty());
+            }
+            native_count += calls.len();
+        }
+        assert_eq!(native_count, WORKERS * CALL_PAIRS * 2);
+        assert!(
+            native_count > 1024,
+            "exercise production parallel call resolution"
+        );
+        let mut builder = GraphBuilder::new();
+        extractor
+            .populate_graph(&extractions, &mut builder)
+            .unwrap();
+        let (nodes, edges) = builder.into_graph();
+        let target_read = method(&nodes, "Contracts.IRead.Read").id;
+        let target_write = method(&nodes, "Contracts.IWrite.Write").id;
+        let expected_calls: BTreeSet<_> = (0..WORKERS)
+            .flat_map(|worker| {
+                let caller = method(&nodes, &format!("Runner{worker}.Run")).id;
+                [(caller, target_read), (caller, target_write)]
+            })
+            .collect();
+        let actual_calls: BTreeSet<_> = edges
+            .iter()
+            .filter(|edge| edge.edge_type == EdgeType::Calls)
+            .map(|edge| (edge.from, edge.to))
+            .collect();
+        assert_eq!(actual_calls, expected_calls, "exact memory targets");
+        let expected_inventory: BTreeSet<_> = nodes
+            .iter()
+            .filter(|node| node.node_type == NodeType::Function)
+            .map(|node| node.id)
+            .collect();
+        assert_eq!(expected_inventory.len(), WORKERS + 4, "only source methods");
+        let snapshot_path = root.join(".rgctl").join(rgctl_graph::SNAPSHOT_FILE);
+        let mut digest = None;
+        for (threads, facts_cache) in [(1, false), (4, false), (1, true), (4, true)] {
+            let pipeline = rgctl_pipeline::ProcessingPipeline::with_config(
+                Arc::clone(acceptance_registry()),
+                rgctl_pipeline::PipelineConfig {
+                    facts_cache,
+                    thread_count: Some(threads),
+                    show_progress: false,
+                    ..Default::default()
+                },
+            );
+            let (stats, _) = pipeline
+                .process_repository_to_snapshot(root, &snapshot_path, None)
+                .unwrap();
+            assert_eq!(stats.files_failed, 0);
+            assert_eq!(stats.files_discovered, files.len());
+            let snapshot = rgctl_graph::SnapshotNodeStore::open(&snapshot_path).unwrap();
+            let mut inventory = BTreeSet::new();
+            snapshot
+                .for_each_node_of_type(NodeType::Function, |node| {
+                    inventory.insert(node.id);
+                })
+                .unwrap();
+            assert_eq!(
+                inventory, expected_inventory,
+                "no lost or invented source methods"
+            );
+            let mut calls = BTreeSet::new();
+            snapshot
+                .for_each_edge(|from, to, kind| {
+                    if kind == EdgeType::Calls {
+                        calls.insert((from, to));
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(calls, expected_calls, "exact spill/cache targets");
+            let current = snapshot.content_digest().unwrap().to_owned();
+            if let Some(expected) = &digest {
+                assert_eq!(
+                    &current, expected,
+                    "serial/parallel/cold/warm topology agrees"
+                );
+            } else {
+                digest = Some(current);
+            }
+        }
+        let cache = Arc::new(rgctl_extraction::FactsCache::load(root));
+        assert_eq!(cache.len(), files.len());
+        let cached_extractor = Extractor::new(Arc::clone(acceptance_registry()))
+            .with_repo_root(root)
+            .with_facts_cache(Arc::clone(&cache));
+        for (file, source) in &files {
+            let extraction = cached_extractor
+                .extract_file_with_source(&root.join(file), source.as_bytes().to_vec())
+                .unwrap();
+            let original = extractions
+                .iter()
+                .find(|original| original.path == extraction.path)
+                .unwrap();
+            assert_eq!(
+                extraction.relations, original.relations,
+                "cache preserves all native facts and spans"
+            );
+        }
+        assert_eq!(cache.hit_count(), files.len() as u64);
+        assert_eq!(cache.miss_count(), 0);
+    }
+}
+
+mod additional_constraint_safety_contract {
+    use super::*;
+
+    fn inventory(built: &AcceptanceGraph, expected: &[&str]) {
+        let mut actual: Vec<_> = built
+            .nodes
+            .iter()
+            .filter(|node| node.node_type == NodeType::Function)
+            .map(|node| node.qualified_name.as_deref().expect("source method QName"))
+            .collect();
+        actual.sort_unstable();
+        let mut expected = expected.to_vec();
+        expected.sort_unstable();
+        assert_eq!(actual, expected, "exact source methods; no phantom callees");
+    }
+
+    fn site(built: &AcceptanceGraph, source: &str, call: &str, expected: &[&str]) {
+        assert_eq!(source.matches(call).count(), 1, "unique written invocation");
+        let start = source.find(call).unwrap();
+        let facts = call_facts_at(built, "Runner.cs", start);
+        assert_eq!(
+            facts.len(),
+            1,
+            "retain exactly one native call at its source site"
+        );
+        let caller = method(&built.nodes, "Runner.Run");
+        assert_eq!(facts[0].from, caller.qualified_name.as_deref().unwrap());
+        let extraction = built
+            .extractions
+            .iter()
+            .find(|file| file.path.ends_with("Runner.cs"))
+            .unwrap();
+        assert_eq!(
+            native_call_span(extraction, facts[0]),
+            Some((start, start + call.len()))
+        );
+        let (nodes, edges) = graph_from_call_sites(built, "Runner.cs", &[start]);
+        let original: BTreeSet<_> = built
+            .nodes
+            .iter()
+            .filter(|node| node.node_type == NodeType::Function)
+            .map(|node| node.id)
+            .collect();
+        let projected: BTreeSet<_> = nodes
+            .iter()
+            .filter(|node| node.node_type == NodeType::Function)
+            .map(|node| node.id)
+            .collect();
+        assert_eq!(
+            projected, original,
+            "source-site projection preserves every declaration"
+        );
+        let targets: Vec<_> = expected.iter().map(|name| method(&nodes, name)).collect();
+        exact_calls(&nodes, &edges, method(&nodes, "Runner.Run"), &targets);
+    }
+
+    fn check(files: &[(&str, &str)], expected_inventory: &[&str], calls: &[(&str, &[&str])]) {
+        let built = graph_with_facts(files);
+        inventory(&built, expected_inventory);
+        let source = files
+            .iter()
+            .find(|(file, _)| *file == "Runner.cs")
+            .unwrap()
+            .1;
+        let native_calls: Vec<_> = built
+            .extractions
+            .iter()
+            .flat_map(|file| &file.relations)
+            .filter(|fact| fact.relation_type == rgctl_plugin_api::RelationType::Calls)
+            .collect();
+        assert_eq!(
+            native_calls.len(),
+            calls.len(),
+            "original native invocation count"
+        );
+        for (call, expected) in calls {
+            site(&built, source, call, expected);
+        }
+        let targets: BTreeSet<_> = calls
+            .iter()
+            .flat_map(|(_, targets)| *targets)
+            .copied()
+            .collect();
+        let targets: Vec<_> = targets
+            .into_iter()
+            .map(|name| method(&built.nodes, name))
+            .collect();
+        exact_calls(
+            &built.nodes,
+            &built.edges,
+            method(&built.nodes, "Runner.Run"),
+            &targets,
+        );
+    }
+
+
+    // Unknown argument types may remain unresolved; if inference improves, only
+    // Roslyn's actual selected contract is permitted. Nested factory calls must
+    // retain their own exact source edges and may not disappear in projection.
+    fn unknown_argument_contract(files: &[(&str, &str)], expected_inventory: &[&str]) {
+        let built = graph_with_facts(files);
+        inventory(&built, expected_inventory);
+        let source = files
+            .iter()
+            .find(|(file, _)| *file == "Runner.cs")
+            .unwrap()
+            .1;
+        let native_calls = built
+            .extractions
+            .iter()
+            .flat_map(|file| &file.relations)
+            .filter(|relation| relation.relation_type == rgctl_plugin_api::RelationType::Calls)
+            .count();
+        assert_eq!(
+            native_calls, 4,
+            "two outer invocations and two real factory calls"
+        );
+        site(&built, source, "MakeInt(0)", &["Runner.MakeInt"]);
+        site(&built, source, "MakeText(0)", &["Runner.MakeText"]);
+        for (call, target) in [
+            ("receiver.Convert(MakeInt(0))", "Contracts.IInt.Convert"),
+            ("receiver.Convert(MakeText(0))", "Contracts.IText.Convert"),
+        ] {
+            assert_eq!(source.matches(call).count(), 1);
+            let start = source.find(call).unwrap();
+            let facts = call_facts_at(&built, "Runner.cs", start);
+            assert_eq!(facts.len(), 1, "retain original outer invocation");
+            assert_eq!(facts[0].from, "Runner.Run");
+            let extraction = built
+                .extractions
+                .iter()
+                .find(|file| file.path.ends_with("Runner.cs"))
+                .unwrap();
+            assert_eq!(
+                native_call_span(extraction, facts[0]),
+                Some((start, start + call.len()))
+            );
+            let (nodes, edges) = graph_from_call_sites(&built, "Runner.cs", &[start]);
+            let original: BTreeSet<_> = built
+                .nodes
+                .iter()
+                .filter(|node| node.node_type == NodeType::Function)
+                .map(|node| node.id)
+                .collect();
+            let projected: BTreeSet<_> = nodes
+                .iter()
+                .filter(|node| node.node_type == NodeType::Function)
+                .map(|node| node.id)
+                .collect();
+            assert_eq!(
+                projected, original,
+                "projection retains all source declarations"
+            );
+            let caller = method(&nodes, "Runner.Run").id;
+            let actual: BTreeSet<_> = edges
+                .iter()
+                .filter(|edge| edge.edge_type == EdgeType::Calls && edge.from == caller)
+                .map(|edge| edge.to)
+                .collect();
+            let permitted = BTreeSet::from([method(&nodes, target).id]);
+            assert!(
+                actual.is_subset(&permitted),
+                "unknown arguments cannot select another contract, implementation or decoy: {actual:?}"
+            );
+        }
+        let caller = method(&built.nodes, "Runner.Run").id;
+        let actual: BTreeSet<_> = built
+            .edges
+            .iter()
+            .filter(|edge| edge.edge_type == EdgeType::Calls && edge.from == caller)
+            .map(|edge| edge.to)
+            .collect();
+        let required = BTreeSet::from([
+            method(&built.nodes, "Runner.MakeInt").id,
+            method(&built.nodes, "Runner.MakeText").id,
+        ]);
+        let mut permitted = required.clone();
+        permitted.insert(method(&built.nodes, "Contracts.IInt.Convert").id);
+        permitted.insert(method(&built.nodes, "Contracts.IText.Convert").id);
+        assert!(
+            required.is_subset(&actual),
+            "factory calls remain executable"
+        );
+        assert!(
+            actual.is_subset(&permitted),
+            "no wrong additional source targets"
+        );
+    }
+
+    #[test]
+    fn unknown_arguments_across_known_bounds_never_choose_an_arbitrary_contract() {
+        let files = &[
+            (
+                "Runner.cs",
+                r#"class Runner { static int MakeInt(int seed) { return 7; } static string MakeText(int seed) { return "text"; } static void Run<T>(T receiver) where T : Contracts.IText, Contracts.IInt { receiver.Convert(MakeInt(0)); receiver.Convert(MakeText(0)); } }"#,
+            ),
+            (
+                "Contracts.cs",
+                r#"namespace Contracts { public interface IInt { void Convert(int value); } public interface IText { void Convert(string value); } public sealed class Worker : IInt, IText { public void Convert(int value) {} public void Convert(string value) {} } }"#,
+            ),
+            (
+                "Decoy.cs",
+                r#"class Noise { public void Convert(int value) {} public void Convert(string value) {} }"#,
+            ),
+        ];
+        unknown_argument_contract(
+            files,
+            &[
+                "Runner.Run",
+                "Runner.MakeInt",
+                "Runner.MakeText",
+                "Contracts.IInt.Convert",
+                "Contracts.IText.Convert",
+                "Contracts.Worker.Convert",
+                "Contracts.Worker.Convert",
+                "Noise.Convert",
+                "Noise.Convert",
+            ],
+        );
+    }
+
+    #[test]
+    fn related_bounds_keep_applicable_inherited_overloads_as_well_as_derived_members() {
+        let files = &[
+            (
+                "Runner.cs",
+                r#"class Runner { static void Run<T>(T receiver) where T : Contracts.IParent, Contracts.IChild { receiver.Convert(7); receiver.Convert("text"); } }"#,
+            ),
+            (
+                "Contracts.cs",
+                r#"namespace Contracts { public interface IParent { void Convert(int value); } public interface IChild : IParent { void Convert(string value); } }"#,
+            ),
+        ];
+        check(
+            files,
+            &[
+                "Runner.Run",
+                "Contracts.IParent.Convert",
+                "Contracts.IChild.Convert",
+            ],
+            &[
+                ("receiver.Convert(7)", &["Contracts.IParent.Convert"]),
+                (r#"receiver.Convert("text")"#, &["Contracts.IChild.Convert"]),
+            ],
+        );
+    }
+
+    #[test]
+    fn inherited_interface_union_preserves_unknown_argument_uncertainty() {
+        let files = &[
+            (
+                "Runner.cs",
+                r#"class Runner { static int MakeInt(int seed) { return 7; } static string MakeText(int seed) { return "text"; } static void Run<T>(T receiver) where T : Contracts.ICombined, Contracts.IMarker { receiver.Convert(MakeInt(0)); receiver.Convert(MakeText(0)); } }"#,
+            ),
+            (
+                "Contracts.cs",
+                r#"namespace Contracts { public interface IInt { void Convert(int value); } public interface IText { void Convert(string value); } public interface ICombined : IInt, IText {} public interface IMarker {} }"#,
+            ),
+        ];
+        unknown_argument_contract(
+            files,
+            &[
+                "Runner.Run",
+                "Runner.MakeInt",
+                "Runner.MakeText",
+                "Contracts.IInt.Convert",
+                "Contracts.IText.Convert",
+            ],
+        );
+    }
+
+    #[test]
+    fn derived_applicable_family_precedes_a_better_ranked_parent_overload() {
+        let files = &[
+            (
+                "Runner.cs",
+                r#"class Runner { static void Run<T>(T receiver) where T : Contracts.IParent, Contracts.IChild { receiver.Convert("text"); } }"#,
+            ),
+            (
+                "Contracts.cs",
+                r#"namespace Contracts { public interface IParent { void Convert(string value); } public interface IChild : IParent { void Convert(object value); } }"#,
+            ),
+        ];
+        check(
+            files,
+            &[
+                "Runner.Run",
+                "Contracts.IParent.Convert",
+                "Contracts.IChild.Convert",
+            ],
+            &[(r#"receiver.Convert("text")"#, &["Contracts.IChild.Convert"])],
+        );
+    }
+}
+
+mod further_constraint_precedence_contract {
+    use super::*;
+
+    fn source_site(
+        built: &AcceptanceGraph,
+        source: &str,
+        invocation: &str,
+    ) -> (Vec<Node>, Vec<Edge>) {
+        assert_eq!(source.matches(invocation).count(), 1);
+        let start = source.find(invocation).unwrap();
+        let facts = call_facts_at(built, "Runner.cs", start);
+        assert_eq!(facts.len(), 1, "exact original native invocation");
+        assert_eq!(facts[0].from, "Runner.Run");
+        let extraction = built
+            .extractions
+            .iter()
+            .find(|file| file.path.ends_with("Runner.cs"))
+            .unwrap();
+        assert_eq!(
+            native_call_span(extraction, facts[0]),
+            Some((start, start + invocation.len()))
+        );
+        let graph = graph_from_call_sites(built, "Runner.cs", &[start]);
+        let original: BTreeSet<_> = built
+            .nodes
+            .iter()
+            .filter(|node| node.node_type == NodeType::Function)
+            .map(|node| node.id)
+            .collect();
+        let projected: BTreeSet<_> = graph
+            .0
+            .iter()
+            .filter(|node| node.node_type == NodeType::Function)
+            .map(|node| node.id)
+            .collect();
+        assert_eq!(projected, original, "all declarations survive projection");
+        graph
+    }
+
+    fn exact_inventory(built: &AcceptanceGraph, names: &[&str], calls: usize) {
+        let expected: BTreeSet<_> = names
+            .iter()
+            .map(|name| method(&built.nodes, name).id)
+            .collect();
+        let actual: BTreeSet<_> = built
+            .nodes
+            .iter()
+            .filter(|node| node.node_type == NodeType::Function)
+            .map(|node| node.id)
+            .collect();
+        assert_eq!(
+            actual, expected,
+            "no phantom or missing callable declarations"
+        );
+        let native = built
+            .extractions
+            .iter()
+            .flat_map(|file| &file.relations)
+            .filter(|relation| relation.relation_type == rgctl_plugin_api::RelationType::Calls)
+            .count();
+        assert_eq!(native, calls, "retain the full original invocation count");
+    }
+
+    #[test]
+    fn unknown_derived_overload_does_not_hide_a_potentially_applicable_parent() {
+        let files = &[
+            (
+                "Runner.cs",
+                r#"class Runner { static int MakeInt(int seed) { return 7; } static string MakeText(int seed) { return "text"; } static void Run<T>(T receiver) where T : Contracts.IInt, Contracts.IText { receiver.Convert(MakeInt(0)); receiver.Convert(MakeText(0)); } }"#,
+            ),
+            (
+                "Contracts.cs",
+                r#"namespace Contracts { public interface IInt { void Convert(int value); } public interface IText : IInt { void Convert(string value); } }"#,
+            ),
+        ];
+        let source = files[0].1;
+        let built = graph_with_facts(files);
+        exact_inventory(
+            &built,
+            &[
+                "Runner.Run",
+                "Runner.MakeInt",
+                "Runner.MakeText",
+                "Contracts.IInt.Convert",
+                "Contracts.IText.Convert",
+            ],
+            4,
+        );
+        for (invocation, expected, uncertain) in [
+            ("MakeInt(0)", "Runner.MakeInt", false),
+            ("MakeText(0)", "Runner.MakeText", false),
+            (
+                "receiver.Convert(MakeInt(0))",
+                "Contracts.IInt.Convert",
+                true,
+            ),
+            (
+                "receiver.Convert(MakeText(0))",
+                "Contracts.IText.Convert",
+                true,
+            ),
+        ] {
+            let (nodes, edges) = source_site(&built, source, invocation);
+            let caller = method(&nodes, "Runner.Run");
+            let target = method(&nodes, expected);
+            if uncertain {
+                let actual: BTreeSet<_> = edges
+                    .iter()
+                    .filter(|edge| edge.edge_type == EdgeType::Calls && edge.from == caller.id)
+                    .map(|edge| edge.to)
+                    .collect();
+                assert!(
+                    actual.is_subset(&BTreeSet::from([target.id])),
+                    "uncertain applicability cannot select the other hierarchy tier"
+                );
+            } else {
+                exact_calls(&nodes, &edges, caller, &[target]);
+            }
+        }
+        let actual: BTreeSet<_> = built
+            .edges
+            .iter()
+            .filter(|edge| {
+                edge.edge_type == EdgeType::Calls
+                    && edge.from == method(&built.nodes, "Runner.Run").id
+            })
+            .map(|edge| edge.to)
+            .collect();
+        let required = BTreeSet::from([
+            method(&built.nodes, "Runner.MakeInt").id,
+            method(&built.nodes, "Runner.MakeText").id,
+        ]);
+        let mut permitted = required.clone();
+        permitted.insert(method(&built.nodes, "Contracts.IInt.Convert").id);
+        permitted.insert(method(&built.nodes, "Contracts.IText.Convert").id);
+        assert!(required.is_subset(&actual) && actual.is_subset(&permitted));
+    }
+
+    #[test]
+    fn applicable_class_bound_precedes_a_better_ranked_interface_member() {
+        let files = &[
+            (
+                "Runner.cs",
+                r#"class Runner { static void Run<T>(T receiver) where T : Contracts.Parent, Contracts.IText { receiver.Convert("text"); } }"#,
+            ),
+            (
+                "Contracts.cs",
+                r#"namespace Contracts { public class Parent { public void Convert(object value) {} } public interface IText { void Convert(string value); } }"#,
+            ),
+        ];
+        let source = files[0].1;
+        let built = graph_with_facts(files);
+        exact_inventory(
+            &built,
+            &[
+                "Runner.Run",
+                "Contracts.Parent.Convert",
+                "Contracts.IText.Convert",
+            ],
+            1,
+        );
+        let (nodes, edges) = source_site(&built, source, r#"receiver.Convert("text")"#);
+        exact_calls(
+            &nodes,
+            &edges,
+            method(&nodes, "Runner.Run"),
+            &[method(&nodes, "Contracts.Parent.Convert")],
+        );
+        exact_calls(
+            &built.nodes,
+            &built.edges,
+            method(&built.nodes, "Runner.Run"),
+            &[method(&built.nodes, "Contracts.Parent.Convert")],
+        );
+    }
+
+    #[test]
+    fn inapplicable_class_member_allows_the_interface_contract() {
+        let files = &[
+            (
+                "Runner.cs",
+                r#"class Runner { static void Run<T>(T receiver) where T : Contracts.Parent, Contracts.IText { receiver.Convert("text"); } }"#,
+            ),
+            (
+                "Contracts.cs",
+                r#"namespace Contracts { public class Parent { public void Convert(int value) {} } public interface IText { void Convert(string value); } }"#,
+            ),
+        ];
+        let source = files[0].1;
+        let built = graph_with_facts(files);
+        exact_inventory(
+            &built,
+            &[
+                "Runner.Run",
+                "Contracts.Parent.Convert",
+                "Contracts.IText.Convert",
+            ],
+            1,
+        );
+        let (nodes, edges) = source_site(&built, source, r#"receiver.Convert("text")"#);
+        exact_calls(
+            &nodes,
+            &edges,
+            method(&nodes, "Runner.Run"),
+            &[method(&nodes, "Contracts.IText.Convert")],
+        );
+        exact_calls(
+            &built.nodes,
+            &built.edges,
+            method(&built.nodes, "Runner.Run"),
+            &[method(&built.nodes, "Contracts.IText.Convert")],
+        );
+    }
+}
+
+mod missing_external_ancestor_contract {
+    use super::*;
+    const RUNNER: &str = r#"class Runner { static void Run<T>(T receiver) where T : Contracts.ICombined, Contracts.IMarker { receiver.Convert("text"); } }"#;
+    const CONTRACTS: &str = r#"namespace Contracts { public interface IObject { void Convert(object value); } public interface ICombined : IObject, External.IText {} public interface IMarker {} }"#;
+    const EXTERNAL: &str =
+        r#"namespace External { public interface IText { void Convert(string value); } }"#;
+    const CALL: &str = r#"receiver.Convert("text")"#;
+
+    fn fixture(include_external: bool) -> AcceptanceGraph {
+        let mut files = vec![("Runner.cs", RUNNER), ("Contracts.cs", CONTRACTS)];
+        if include_external {
+            files.push(("External.cs", EXTERNAL));
+        }
+        graph_with_facts(&files)
+    }
+
+    fn assert_contract(built: &AcceptanceGraph, include_external: bool) {
+        let caller = method(&built.nodes, "Runner.Run");
+        let object = method(&built.nodes, "Contracts.IObject.Convert");
+        let mut declared = BTreeSet::from([caller.id, object.id]);
+        let expected = if include_external {
+            let target = method(&built.nodes, "External.IText.Convert");
+            declared.insert(target.id);
+            vec![target]
+        } else {
+            Vec::new()
+        };
+        let inventory: BTreeSet<_> = built
+            .nodes
+            .iter()
+            .filter(|node| node.node_type == NodeType::Function)
+            .map(|node| node.id)
+            .collect();
+        assert_eq!(
+            inventory, declared,
+            "exact source callable inventory; no external methods invented"
+        );
+        let all_calls: Vec<_> = built
+            .extractions
+            .iter()
+            .flat_map(|file| &file.relations)
+            .filter(|fact| fact.relation_type == rgctl_plugin_api::RelationType::Calls)
+            .collect();
+        assert_eq!(all_calls.len(), 1, "retain the actual original invocation");
+        assert_eq!(RUNNER.matches(CALL).count(), 1);
+        let start = RUNNER.find(CALL).unwrap();
+        let facts = call_facts_at(built, "Runner.cs", start);
+        assert_eq!(facts.len(), 1);
+        assert_eq!(facts[0].from, caller.qualified_name.as_deref().unwrap());
+        let extraction = built
+            .extractions
+            .iter()
+            .find(|file| file.path.ends_with("Runner.cs"))
+            .unwrap();
+        assert_eq!(
+            native_call_span(extraction, facts[0]),
+            Some((start, start + CALL.len()))
+        );
+        let (nodes, edges) = graph_from_call_sites(built, "Runner.cs", &[start]);
+        let projected: BTreeSet<_> = nodes
+            .iter()
+            .filter(|node| node.node_type == NodeType::Function)
+            .map(|node| node.id)
+            .collect();
+        assert_eq!(
+            projected, declared,
+            "site projection preserves original source declarations"
+        );
+        exact_calls(&nodes, &edges, caller, &expected);
+        exact_calls(&built.nodes, &built.edges, caller, &expected);
+    }
+
+    #[test]
+    fn unavailable_external_ancestor_cannot_authorize_the_known_object_overload() {
+        // Roslyn selects External.IText.Convert(string) for this valid program;
+        // that source is intentionally absent from this graph. The known object
+        // overload is applicable but cannot prove the target of this invocation.
+        assert_contract(&fixture(false), false);
+    }
+
+    #[test]
+    fn source_complete_ancestor_set_selects_the_exact_string_contract() {
+        assert_contract(&fixture(true), true);
+    }
+}
+
+mod missing_external_ancestor_storage_contract {
+    use super::*;
+    const RUNNER: &str = r#"class Runner { static void Run<T>(T receiver) where T : Contracts.ICombined, Contracts.IMarker { receiver.Convert("text"); } }"#;
+    const CONTRACTS: &str = r#"namespace Contracts { public interface IObject { void Convert(object value); } public interface ICombined : IObject, External.IText {} public interface IMarker {} }"#;
+    const EXTERNAL: &str =
+        r#"namespace External { public interface IText { void Convert(string value); } }"#;
+
+    #[test]
+    fn incomplete_and_complete_ancestry_agree_across_memory_spill_and_real_warm_cache() {
+        for include_external in [false, true] {
+            let repository = tempfile::tempdir().unwrap();
+            let root = repository.path();
+            std::fs::create_dir_all(root.join(".rgctl")).unwrap();
+            let mut files = vec![("Runner.cs", RUNNER), ("Contracts.cs", CONTRACTS)];
+            if include_external {
+                files.push(("External.cs", EXTERNAL));
+            }
+            for (file, source) in &files {
+                std::fs::write(root.join(file), source).unwrap();
+            }
+            let extractor = Extractor::new(Arc::clone(acceptance_registry())).with_repo_root(root);
+            let extractions: Vec<_> = files
+                .iter()
+                .map(|(file, source)| {
+                    extractor
+                        .extract_file_with_source(&root.join(file), source.as_bytes().to_vec())
+                        .unwrap()
+                })
+                .collect();
+            let calls: Vec<_> = extractions
+                .iter()
+                .flat_map(|file| &file.relations)
+                .filter(|relation| relation.relation_type == rgctl_plugin_api::RelationType::Calls)
+                .collect();
+            assert_eq!(calls.len(), 1, "one original native invocation");
+            assert_eq!(calls[0].from, "Runner.Run");
+            let runner = extractions
+                .iter()
+                .find(|file| file.path.ends_with("Runner.cs"))
+                .unwrap();
+            let invocation = r#"receiver.Convert("text")"#;
+            let start = RUNNER.find(invocation).unwrap();
+            assert_eq!(
+                native_call_span(runner, calls[0]),
+                Some((start, start + invocation.len()))
+            );
+            let mut builder = GraphBuilder::new();
+            extractor
+                .populate_graph(&extractions, &mut builder)
+                .unwrap();
+            let (nodes, edges) = builder.into_graph();
+            let caller = method(&nodes, "Runner.Run");
+            let object = method(&nodes, "Contracts.IObject.Convert");
+            let mut expected_inventory = BTreeSet::from([caller.id, object.id]);
+            let expected_calls = if include_external {
+                let target = method(&nodes, "External.IText.Convert");
+                expected_inventory.insert(target.id);
+                BTreeSet::from([(caller.id, target.id)])
+            } else {
+                BTreeSet::new()
+            };
+            let actual_inventory: BTreeSet<_> = nodes
+                .iter()
+                .filter(|node| node.node_type == NodeType::Function)
+                .map(|node| node.id)
+                .collect();
+            assert_eq!(
+                actual_inventory, expected_inventory,
+                "memory retains only actual callable declarations"
+            );
+            let actual_calls: BTreeSet<_> = edges
+                .iter()
+                .filter(|edge| edge.edge_type == EdgeType::Calls)
+                .map(|edge| (edge.from, edge.to))
+                .collect();
+            assert_eq!(
+                actual_calls, expected_calls,
+                "memory cannot infer through absent ancestry"
+            );
+            let snapshot_path = root.join(".rgctl").join(rgctl_graph::SNAPSHOT_FILE);
+            let mut digest = None;
+            for facts_cache in [false, true, true] {
+                let pipeline = rgctl_pipeline::ProcessingPipeline::with_config(
+                    Arc::clone(acceptance_registry()),
+                    rgctl_pipeline::PipelineConfig {
+                        facts_cache,
+                        thread_count: Some(1),
+                        show_progress: false,
+                        ..Default::default()
+                    },
+                );
+                let (stats, _) = pipeline
+                    .process_repository_to_snapshot(root, &snapshot_path, None)
+                    .unwrap();
+                assert_eq!(stats.files_discovered, files.len());
+                assert_eq!(stats.files_failed, 0);
+                let snapshot = rgctl_graph::SnapshotNodeStore::open(&snapshot_path).unwrap();
+                let mut inventory = BTreeSet::new();
+                snapshot
+                    .for_each_node_of_type(NodeType::Function, |node| {
+                        inventory.insert(node.id);
+                    })
+                    .unwrap();
+                assert_eq!(
+                    inventory, expected_inventory,
+                    "spill retains exact source method inventory"
+                );
+                let mut calls = BTreeSet::new();
+                snapshot
+                    .for_each_edge(|from, to, kind| {
+                        if kind == EdgeType::Calls {
+                            calls.insert((from, to));
+                        }
+                        Ok(())
+                    })
+                    .unwrap();
+                assert_eq!(
+                    calls, expected_calls,
+                    "spill/cache cannot choose the known but wrong overload"
+                );
+                let current = snapshot.content_digest().unwrap().to_owned();
+                if let Some(expected) = &digest {
+                    assert_eq!(
+                        &current, expected,
+                        "cold/warm snapshot topology is deterministic"
+                    );
+                } else {
+                    digest = Some(current);
+                }
+            }
+            let cache = Arc::new(rgctl_extraction::FactsCache::load(root));
+            assert_eq!(cache.len(), files.len());
+            let cached_extractor = Extractor::new(Arc::clone(acceptance_registry()))
+                .with_repo_root(root)
+                .with_facts_cache(Arc::clone(&cache));
+            for (file, source) in &files {
+                let cached = cached_extractor
+                    .extract_file_with_source(&root.join(file), source.as_bytes().to_vec())
+                    .unwrap();
+                let native = extractions
+                    .iter()
+                    .find(|file| file.path == cached.path)
+                    .unwrap();
+                assert_eq!(
+                    cached.relations, native.relations,
+                    "persisted cache retains all original ancestry and call facts"
+                );
+            }
+            assert_eq!(cache.hit_count(), files.len() as u64);
+            assert_eq!(cache.miss_count(), 0);
+        }
+    }
+}

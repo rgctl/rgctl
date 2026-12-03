@@ -233,6 +233,11 @@ fn type_cost(
     if !actual.type_parameters.is_empty() {
         return None;
     }
+    // C# keyword types establish this reference conversion without guessing
+    // the identity or inheritance of a user-defined nominal type.
+    if dialect == SignatureDialect::CSharp && expected == "object" && found == "string" {
+        return Some((0, 1, false));
+    }
     if dialect == SignatureDialect::Java {
         if expected == "java.lang.Object" && !primitive(&found) {
             return Some((0, 1, false));

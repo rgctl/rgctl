@@ -1,13 +1,14 @@
 //! Scala term/type namespaces, source owners, and case-pattern visibility.
 use rgctl_plugin_api::{
-    BindingVisibility, CallNamespace, Error, LanguageSemantics, LexicalCallTargets,
-    QualifiedNameOrigin, Relation, RelationType, Result, ScopeKind, SinglePassCtx, SymbolType,
+    BindingVisibility, CallBinding, CallDispatch, CallNamespace, DispatchKind, Error,
+    LanguageSemantics, LexicalCallTargets, QualifiedNameOrigin, Relation, RelationType, Result,
+    ScopeKind, SinglePassCtx, SymbolType,
 };
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
 pub(crate) static SEMANTICS: LanguageSemantics = LanguageSemantics {
-    version: 5,
+    version: 6,
     dispatch_policy: rgctl_plugin_api::DispatchPolicy::RightmostMixins,
     ..LanguageSemantics::new("scala", CallNamespace::Values, true, observe_bindings)
 };
@@ -30,6 +31,8 @@ pub(crate) struct SourceNamespaces {
     local_occurrences: HashMap<(usize, String, String), usize>,
     parameter_types: HashMap<(usize, usize), Option<String>>,
     package_scopes: Vec<(usize, String)>,
+    type_bounds: HashMap<String, Vec<Option<String>>>,
+    bound_scopes: Vec<(usize, usize, Vec<String>)>,
 }
 struct ObjectOwner {
     name: String,
@@ -79,6 +82,7 @@ impl SourceNamespaces {
                 self.package_scopes.push((end, namespace));
             }
         }
+        self.observe_type_bounds(node, source);
         self.observe_parameter(node, source);
         while self
             .object_scopes
@@ -186,6 +190,103 @@ impl SourceNamespaces {
         Ok(())
     }
 
+    // Capture type-parameter proof while its declaration is visited. Every
+    // binder, including an unbounded one, shadows outer bounds of the same name.
+    fn observe_type_bounds(&mut self, node: Node<'_>, source: &[u8]) {
+        while self
+            .bound_scopes
+            .last()
+            .is_some_and(|(start, end, _)| node.start_byte() < *start || node.end_byte() > *end)
+        {
+            if let Some((_, _, names)) = self.bound_scopes.pop() {
+                for name in names {
+                    if let Some(bounds) = self.type_bounds.get_mut(&name) {
+                        bounds.pop();
+                        if bounds.is_empty() {
+                            self.type_bounds.remove(&name);
+                        }
+                    }
+                }
+            }
+        }
+        if node.kind() == "type_parameters" {
+            return;
+        }
+        let mut header_cursor = node.walk();
+        let Some(parameters) = node
+            .named_children(&mut header_cursor)
+            .find(|child| child.kind() == "type_parameters")
+        else {
+            return;
+        };
+        let mut bindings = Vec::new();
+        let mut current: Option<(String, Option<String>)> = None;
+        let mut cursor = parameters.walk();
+        for child in parameters.named_children(&mut cursor) {
+            if matches!(
+                child.kind(),
+                "identifier" | "operator_identifier" | "wildcard"
+            ) {
+                if let Some(binding) = current.take() {
+                    bindings.push(binding);
+                }
+                current = child
+                    .utf8_text(source)
+                    .ok()
+                    .map(|name| (name.to_owned(), None));
+            } else if child.kind() == "upper_bound" {
+                if let Some((_, bound)) = current.as_mut() {
+                    *bound = child
+                        .child_by_field_name("type")
+                        .and_then(|type_| nominal_type(type_, source));
+                }
+            } else if matches!(
+                child.kind(),
+                "covariant_type_parameter" | "contravariant_type_parameter"
+            ) {
+                if let Some(binding) = current.take() {
+                    bindings.push(binding);
+                }
+                if let Some(name) = child
+                    .child_by_field_name("name")
+                    .and_then(|name| name.utf8_text(source).ok())
+                {
+                    let mut child_cursor = child.walk();
+                    let bound = child
+                        .children_by_field_name("bound", &mut child_cursor)
+                        .find(|bound| bound.kind() == "upper_bound")
+                        .and_then(|bound| bound.child_by_field_name("type"))
+                        .and_then(|type_| nominal_type(type_, source));
+                    bindings.push((name.to_owned(), bound));
+                }
+            }
+        }
+        if let Some(binding) = current {
+            bindings.push(binding);
+        }
+        let mut names = Vec::with_capacity(bindings.len());
+        for (name, bound) in bindings {
+            // A bound may name an outer generic parameter; resolve only proof
+            // already visible at this declaration, never another file's binder.
+            let bound = bound.and_then(|bound| {
+                self.type_bounds
+                    .get(&bound)
+                    .and_then(|bounds| bounds.last())
+                    .cloned()
+                    .unwrap_or(Some(bound))
+            });
+            self.type_bounds
+                .entry(name.clone())
+                .or_default()
+                .push(bound);
+            names.push(name);
+        }
+        if !names.is_empty() {
+            self.bound_scopes
+                .push((node.start_byte(), node.end_byte(), names));
+        }
+    }
+
     fn observe_parameter(&mut self, node: Node<'_>, source: &[u8]) {
         if !matches!(node.kind(), "parameter" | "binding") {
             return;
@@ -210,17 +311,16 @@ impl SourceNamespaces {
         let Some(name) = node.child_by_field_name("name") else {
             return;
         };
-        let Some(mut type_) = node.child_by_field_name("type") else {
+        let Some(type_) = node.child_by_field_name("type") else {
             return;
         };
-        if type_.kind() == "generic_type" {
-            if let Some(base) = type_.child_by_field_name("type") {
-                type_ = base;
-            }
-        }
-        let nominal = matches!(type_.kind(), "type_identifier" | "stable_type_identifier")
-            .then(|| type_.utf8_text(source).ok().map(str::to_owned))
-            .flatten();
+        let nominal = nominal_type(type_, source).and_then(|name| {
+            self.type_bounds
+                .get(&name)
+                .and_then(|bounds| bounds.last())
+                .cloned()
+                .unwrap_or(Some(name))
+        });
         self.parameter_types
             .insert((name.start_byte(), name.end_byte()), nominal);
     }
@@ -241,21 +341,24 @@ impl SourceNamespaces {
         &self,
         node: Node<'tree>,
         source: &[u8],
-    ) -> Option<(usize, Node<'tree>)> {
+    ) -> Option<(Option<usize>, Node<'tree>)> {
         let (receiver, _) = field_access(node)?;
         if receiver.kind() != "identifier" {
             return None;
         }
         let name = unquote(receiver.utf8_text(source).ok()?);
-        self.visible_objects
-            .get(name)
-            .and_then(|values| values.last())
-            .map(|&owner| (owner, receiver))
+        Some((
+            self.visible_objects
+                .get(name)
+                .and_then(|values| values.last())
+                .copied(),
+            receiver,
+        ))
     }
 
     pub fn bind_object_receiver(
         &self,
-        binding: (usize, Node<'_>),
+        binding: (Option<usize>, Node<'_>),
         call: Node<'_>,
         source: &[u8],
         visibility: &BindingVisibility<'_>,
@@ -283,6 +386,12 @@ impl SourceNamespaces {
                         .iter_mut()
                         .filter(|relation| relation.relation_type == RelationType::Calls)
                     {
+                        relation.call_binding = CallBinding::Receiver;
+                        relation.dispatch = Some(Box::new(CallDispatch {
+                            kind: DispatchKind::Receiver,
+                            owner: type_.clone().into(),
+                            selector: None,
+                        }));
                         relation.to_type_hint = Some(type_.clone());
                         relation.to_qualified_hint = Some(format!("{type_}.{member}"));
                         relation.to_qualified_hint_origin = QualifiedNameOrigin::Native;
@@ -293,13 +402,25 @@ impl SourceNamespaces {
                 }
                 // A genuine but non-nominal typed parameter retains native
                 // evidence; this adapter does not evaluate type expressions.
-                Some(None) => {}
+                Some(None) => {
+                    for relation in relations
+                        .iter_mut()
+                        .filter(|relation| relation.relation_type == RelationType::Calls)
+                    {
+                        relation.dispatch = None;
+                        relation.to_type_hint = None;
+                        relation.to_qualified_hint = None;
+                        relation.to_identity_discriminator = None;
+                        relation.inferred_callable_owner = false;
+                    }
+                }
                 None => {
                     for relation in relations
                         .iter_mut()
                         .filter(|relation| relation.relation_type == RelationType::Calls)
                     {
                         relation.indirect_call = true;
+                        relation.dispatch = None;
                         relation.to_type_hint = None;
                         relation.to_qualified_hint = None;
                         relation.to_identity_discriminator = None;
@@ -312,11 +433,15 @@ impl SourceNamespaces {
         let Ok(member) = member.utf8_text(source) else {
             return;
         };
+        let Some(owner) = owner else {
+            return;
+        };
         let object = &self.objects[owner];
         for relation in relations
             .iter_mut()
             .filter(|relation| relation.relation_type == RelationType::Calls)
         {
+            relation.call_binding = CallBinding::Qualified;
             relation.to_qualified_hint = Some(format!("{}.{}", object.qualified_name, member));
             relation.to_qualified_hint_origin = object.origin;
             relation.to_type_hint = Some(object.qualified_name.clone());
@@ -397,6 +522,23 @@ impl SourceNamespaces {
     }
 }
 
+fn nominal_type(mut node: Node<'_>, source: &[u8]) -> Option<String> {
+    if node.kind() == "generic_type" {
+        node = node.child_by_field_name("type")?;
+    }
+    matches!(node.kind(), "type_identifier" | "stable_type_identifier")
+        .then(|| node.utf8_text(source).ok().map(str::to_owned))
+        .flatten()
+}
+
+pub(crate) fn call_binding(node: Node<'_>) -> CallBinding {
+    if field_access(node).is_some() {
+        CallBinding::Receiver
+    } else {
+        CallBinding::Named
+    }
+}
+
 fn unquote(name: &str) -> &str {
     name.strip_prefix('`')
         .and_then(|name| name.strip_suffix('`'))
@@ -404,11 +546,13 @@ fn unquote(name: &str) -> &str {
 }
 
 fn field_access(node: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
-    let field = if node.kind() == "field_expression" {
-        node
-    } else {
-        node.child_by_field_name("function")?
-    };
+    let mut field = node;
+    for _ in 0..2048 {
+        if !matches!(field.kind(), "call_expression" | "generic_function") {
+            break;
+        }
+        field = field.child_by_field_name("function")?;
+    }
     if field.kind() != "field_expression" {
         return None;
     }

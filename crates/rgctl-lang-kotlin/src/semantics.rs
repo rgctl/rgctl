@@ -7,7 +7,7 @@ use std::collections::HashMap;
 use tree_sitter::Node;
 
 pub(crate) static SEMANTICS: LanguageSemantics = LanguageSemantics {
-    version: 4,
+    version: 6,
     signature_matcher: Some(match_signature),
     ..LanguageSemantics::new("kotlin", CallNamespace::Values, true, observe_bindings)
 };
@@ -200,6 +200,7 @@ impl<'a> CompanionCalls<'a> {
             .iter_mut()
             .filter(|relation| relation.relation_type == RelationType::Calls)
         {
+            relation.call_binding = rgctl_plugin_api::CallBinding::Qualified;
             relation.to = (*target).to_owned();
             relation.to_qualified_hint = Some((*target).to_owned());
             relation.to_qualified_hint_origin = QualifiedNameOrigin::Native;
@@ -283,7 +284,7 @@ pub(crate) fn call_relations(
             let indirect = visibility
                 .binding_at(head.utf8_text(source).unwrap_or(""), head.start_byte())
                 .is_some();
-            rgctl_plugin_api::push_call_relation_from_indexed_head(
+            rgctl_plugin_api::push_call_relation_from_indexed_head_with_binding(
                 node,
                 source,
                 file,
@@ -292,13 +293,23 @@ pub(crate) fn call_relations(
                 owner,
                 "kotlin",
                 (head, indirect),
+                crate::signature::Index::binding(node),
                 relations,
             );
         } else {
-            rgctl_plugin_api::push_call_relation_from_indexed(
-                node, source, file, symbols, &index, owner, "kotlin", relations,
+            rgctl_plugin_api::push_call_relation_from_indexed_with_binding(
+                node,
+                source,
+                file,
+                symbols,
+                &index,
+                owner,
+                "kotlin",
+                crate::signature::Index::binding(node),
+                relations,
             );
         }
+        signatures.receiver(node, source, owner, &visibility, &mut relations[start..]);
         companions.apply(node, source, &visibility, &mut relations[start..]);
         rgctl_plugin_helpers::callable_identity::call(
             node,
@@ -310,7 +321,9 @@ pub(crate) fn call_relations(
         signatures.annotate(node, source, owner, &visibility, &mut relations[start..]);
         if let Some(call) = import_call(&imports, &visibility, node, source) {
             for (offset, relation) in relations[start..].iter().enumerate() {
-                if relation.relation_type == RelationType::Calls {
+                if relation.relation_type == RelationType::Calls
+                    && (relation.dispatch.is_none() || relation.extension_receiver_type.is_some())
+                {
                     import_calls.push((start + offset, call.clone()));
                 }
             }
@@ -420,7 +433,7 @@ pub(crate) fn import_call(
         });
     let at = u32::try_from(node.start_byte()).ok()?;
     if visibility.binding_at(local, node.start_byte()).is_some() {
-        return None;
+        return member.and_then(|member| index.select(member, None, at));
     }
     index.select(local, member, at)
 }

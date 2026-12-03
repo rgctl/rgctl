@@ -146,7 +146,13 @@ struct PendingCall<'a> {
 }
 
 enum Visit<'a> {
-    Pre(Node<'a>, usize, Option<String>, ExecutionContext),
+    Pre(
+        Node<'a>,
+        usize,
+        Option<String>,
+        ExecutionContext,
+        Option<std::rc::Rc<str>>,
+    ),
     LeaveScope,
     LeaveGuard,
 }
@@ -174,7 +180,7 @@ pub fn extract_all_single_pass(
     let mut lambda_identities = crate::semantics::LambdaIdentities::default();
     let mut depth_warned = false;
 
-    let mut stack = vec![Visit::Pre(root, 0, None, ExecutionContext::ROOT)];
+    let mut stack = vec![Visit::Pre(root, 0, None, ExecutionContext::ROOT, None)];
 
     while let Some(visit) = stack.pop() {
         match visit {
@@ -187,7 +193,7 @@ pub fn extract_all_single_pass(
                 ctx.scopes.leave_branch();
                 let _ = ctx.leave_scope();
             }
-            Visit::Pre(node, depth, scope, execution) => {
+            Visit::Pre(node, depth, scope, execution, import_owner) => {
                 if depth > AST_MAX_DEPTH {
                     if !depth_warned {
                         tracing::warn!(
@@ -207,7 +213,13 @@ pub fn extract_all_single_pass(
                 if mask.is_passive() {
                     for i in (0..node.child_count()).rev() {
                         if let Some(child) = node.child(i) {
-                            stack.push(Visit::Pre(child, depth + 1, scope.clone(), execution));
+                            stack.push(Visit::Pre(
+                                child,
+                                depth + 1,
+                                scope.clone(),
+                                execution,
+                                import_owner.clone(),
+                            ));
                         }
                     }
                     continue;
@@ -231,6 +243,7 @@ pub fn extract_all_single_pass(
                 let scope_for_fn = child_scope.as_deref();
 
                 let mut pushed_scope = false;
+                let first_symbol = ctx.symbols.len();
                 match kind {
                     "function_definition" | "declaration" => {
                         let is_prototype =
@@ -515,8 +528,7 @@ pub fn extract_all_single_pass(
                             symbol_type: SymbolType::Import,
                             import_binding: crate::semantics::import_binding(node, source).map(
                                 |mut binding| {
-                                    binding.scope_owner =
-                                        crate::semantics::import_scope_owner(&ctx);
+                                    binding.scope_owner = import_owner.as_deref().map(Into::into);
                                     binding
                                 },
                             ),
@@ -541,8 +553,7 @@ pub fn extract_all_single_pass(
                             symbol_type: SymbolType::Import,
                             import_binding: crate::semantics::import_binding(node, source).map(
                                 |mut binding| {
-                                    binding.scope_owner =
-                                        crate::semantics::import_scope_owner(&ctx);
+                                    binding.scope_owner = import_owner.as_deref().map(Into::into);
                                     binding
                                 },
                             ),
@@ -630,7 +641,7 @@ pub fn extract_all_single_pass(
                             &ctx.scopes,
                         ) {
                             if let Some(binding) = sym.import_binding.as_mut() {
-                                binding.scope_owner = crate::semantics::import_scope_owner(&ctx);
+                                binding.scope_owner = import_owner.as_deref().map(Into::into);
                             }
                             ctx.symbols.push(sym);
                         }
@@ -728,6 +739,14 @@ pub fn extract_all_single_pass(
                     }
                 }
 
+                let child_import_owner = crate::semantics::child_import_owner(
+                    import_owner.as_deref(),
+                    node,
+                    source,
+                    ctx.symbols.get(first_symbol),
+                )
+                .or(import_owner);
+
                 if pushed_scope {
                     stack.push(Visit::LeaveScope);
                 }
@@ -759,6 +778,7 @@ pub fn extract_all_single_pass(
                         depth + 1,
                         child_scope.clone(),
                         execution.for_child(node, child, callable_owner),
+                        child_import_owner.clone(),
                     ));
                 }
             }

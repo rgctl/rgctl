@@ -138,8 +138,19 @@ impl GraphBuilder {
     }
     /// Typed receiver/owner facts never bind through a globally unique suffix.
     fn resolve_exact_dispatch_type(&self, name: &str, file: Option<&str>) -> Option<Uuid> {
+        self.resolve_exact_dispatch_type_for_call(name, file, None)
+    }
+
+    fn resolve_exact_dispatch_type_for_call(
+        &self,
+        name: &str,
+        file: Option<&str>,
+        proof: Option<&Relation>,
+    ) -> Option<Uuid> {
         let eligible = |id: &Uuid| {
-            self.dispatch_type_kinds.contains_key(id) && !self.external_stub_ids.contains(id)
+            self.dispatch_type_kinds.contains_key(id)
+                && !self.external_stub_ids.contains(id)
+                && proof.is_none_or(|relation| self.call_language_compatible(id, relation))
         };
         if let Some(ids) = self.symbols_by_qualified.get(name) {
             if let Some(file) = file
@@ -287,13 +298,146 @@ impl GraphBuilder {
         self.override_resolver.add_base(child, parent, role);
         self.dispatch_ready = false;
     }
-    pub(super) fn resolve_dispatch_call(&self, relation: &Relation) -> Option<Option<Uuid>> {
-        let dispatch = relation.dispatch.as_deref()?;
-        let Some(owner) =
-            self.resolve_exact_dispatch_type(&dispatch.owner, Some(&relation.location.file))
-        else {
-            return Some(None);
+    fn resolve_receiver_type_lookup(
+        &self,
+        lookup: &rgctl_plugin_api::ReceiverTypeLookup,
+        relation: &Relation,
+    ) -> Option<Uuid> {
+        for scope in &lookup.scopes {
+            let mut selected = None;
+            for name in scope {
+                if let Some(ids) = self.symbols_by_qualified.get(name.as_ref()) {
+                    for id in ids.iter().filter(|id| {
+                        self.dispatch_type_kinds.contains_key(id)
+                            && !self.external_stub_ids.contains(id)
+                            && self.call_language_compatible(id, relation)
+                    }) {
+                        if selected.is_some_and(|previous| previous != *id) {
+                            return None;
+                        }
+                        selected = Some(*id);
+                    }
+                }
+            }
+            if selected.is_some() {
+                return selected;
+            }
+        }
+        None
+    }
+
+    /// Resolve only the declared bound family. Missing or ambiguous bounds
+    /// leave the call uncertain; runtime implementations never enter this set.
+    fn resolve_csharp_constraint_call(
+        &self,
+        constraints: &[rgctl_plugin_api::ReceiverTypeLookup],
+        relation: &Relation,
+    ) -> Option<Uuid> {
+        let mut owners = Vec::with_capacity(constraints.len());
+        for constraint in constraints {
+            owners.push(self.resolve_receiver_type_lookup(constraint, relation)?);
+        }
+        owners.sort_unstable();
+        owners.dedup();
+        let method = relation
+            .to
+            .rsplit(['.', '#'])
+            .next()
+            .unwrap_or(&relation.to);
+        let method = method.rsplit("::").next().unwrap_or(method);
+        let mut candidates = Vec::new();
+        for owner in &owners {
+            // Reuse the authoritative prepared hierarchy. Every inherited
+            // overload remains available until applicability is established.
+            for ancestor in self.override_resolver.chain(*owner) {
+                if self.csharp_incomplete_bases.contains(ancestor) {
+                    // Known bounds alone do not prove that their inherited
+                    // overload families are complete. Preserve uncertainty.
+                    return None;
+                }
+                candidates
+                    .extend_from_slice(self.override_resolver.direct_methods(*ancestor, method));
+            }
+        }
+        candidates.sort_unstable();
+        candidates.dedup();
+        candidates.retain(|id| self.dispatch_candidate_eligible(id, relation));
+        let (Some(call), Some(matcher)) = (
+            relation.call_signature.as_deref(),
+            self.signature_matchers.get(&relation.location.file),
+        ) else {
+            return unique_matching(&candidates, |_| true);
         };
+        let mut applicable = Vec::with_capacity(candidates.len());
+        for id in candidates {
+            let declaration = self.callable_signatures.get(&id)?;
+            match matcher(declaration, call) {
+                rgctl_plugin_api::SignatureMatch::Applicable(_) => applicable.push(id),
+                rgctl_plugin_api::SignatureMatch::Inapplicable => {}
+                // Unknown applicability could change which hierarchy tier wins.
+                // Neither a sole derived candidate nor a first inherited family
+                // proves the target in that case.
+                rgctl_plugin_api::SignatureMatch::Possible(_) => return None,
+            }
+        }
+        let mut hidden_owners = FxHashSet::default();
+        let mut applicable_owners = FxHashSet::default();
+        for id in &applicable {
+            applicable_owners.insert(self.override_resolver.method(*id)?.owner);
+        }
+        let class_applies = applicable_owners
+            .iter()
+            .any(|owner| self.dispatch_type_kinds.get(owner) == Some(&DispatchTypeKind::Class));
+        for owner in &applicable_owners {
+            hidden_owners.extend(
+                self.override_resolver
+                    .chain(*owner)
+                    .iter()
+                    .copied()
+                    .filter(|ancestor| ancestor != owner),
+            );
+        }
+        applicable.retain(|id| {
+            self.override_resolver.method(*id).is_some_and(|method| {
+                !hidden_owners.contains(&method.owner)
+                    && (!class_applies
+                        || self.dispatch_type_kinds.get(&method.owner)
+                            != Some(&DispatchTypeKind::Interface))
+            })
+        });
+        self.select_signature_candidate(&applicable, relation, |_| true)
+            .unwrap_or_else(|| unique_matching(&applicable, |_| true))
+    }
+
+    pub(super) fn resolve_dispatch_call(&self, relation: &Relation) -> Option<Option<Uuid>> {
+        if let Some(constraints) = relation.receiver_type_constraints.as_deref() {
+            return Some(if relation.language_str() == Some("csharp") {
+                self.resolve_csharp_constraint_call(constraints, relation)
+            } else {
+                // Applicability-tier inheritance policy is language-specific.
+                None
+            });
+        }
+        let dispatch = relation.dispatch.as_deref();
+        let lookup = relation.receiver_type_lookup.as_deref();
+        if dispatch.is_none() && lookup.is_none() {
+            return None;
+        }
+        let owner = if let Some(lookup) = lookup {
+            self.resolve_receiver_type_lookup(lookup, relation)
+        } else {
+            dispatch.and_then(|dispatch| {
+                self.resolve_exact_dispatch_type_for_call(
+                    &dispatch.owner,
+                    Some(&relation.location.file),
+                    Some(relation),
+                )
+            })
+        };
+        let Some(owner) = owner else {
+            return relation.extension_receiver_type.is_none().then_some(None);
+        };
+        let kind = dispatch.map_or(DispatchKind::Receiver, |dispatch| dispatch.kind);
         let method = relation
             .to
             .rsplit(['.', '#'])
@@ -301,18 +445,23 @@ impl GraphBuilder {
             .unwrap_or(&relation.to);
         let method = method.rsplit("::").next().unwrap_or(method);
         let selected = dispatch
-            .selector
-            .as_deref()
-            .and_then(|name| self.resolve_exact_dispatch_type(name, Some(&relation.location.file)));
+            .and_then(|dispatch| dispatch.selector.as_deref())
+            .and_then(|name| {
+                self.resolve_exact_dispatch_type_for_call(
+                    name,
+                    Some(&relation.location.file),
+                    Some(relation),
+                )
+            });
         if matches!(
-            dispatch.kind,
+            kind,
             DispatchKind::NamedParent | DispatchKind::TraitImplementation
         ) && selected.is_none()
         {
             return Some(None);
         }
-        let skip_self = dispatch.kind == DispatchKind::Parent;
-        let start = if dispatch.kind == DispatchKind::NamedParent {
+        let skip_self = kind == DispatchKind::Parent;
+        let start = if kind == DispatchKind::NamedParent {
             let selected = selected?;
             if !self.override_resolver.chain(owner).contains(&selected) {
                 return Some(None);
@@ -321,7 +470,7 @@ impl GraphBuilder {
         } else {
             owner
         };
-        let candidates = if dispatch.kind == DispatchKind::TraitImplementation {
+        let candidates = if kind == DispatchKind::TraitImplementation {
             let selected = selected?;
             let implementations: Vec<_> = self
                 .override_resolver
@@ -341,6 +490,34 @@ impl GraphBuilder {
             } else {
                 implementations
             }
+        } else if relation.language_str() == Some("ruby")
+            && let Some(instance) = relation
+                .to_qualified_hint
+                .as_deref()
+                .filter(|name| name.contains('#') || name.contains('.'))
+                .map(|name| name.contains('#'))
+        {
+            // Side is supplied by Ruby lexical/receiver proof. An unrelated
+            // singleton method must neither win nor hide an inherited instance
+            // method with the same selector (and vice versa).
+            self.override_resolver
+                .chain(start)
+                .iter()
+                .skip(usize::from(skip_self))
+                .find_map(|ancestor| {
+                    let methods: Vec<_> = self
+                        .override_resolver
+                        .direct_methods(*ancestor, method)
+                        .iter()
+                        .copied()
+                        .filter(|id| {
+                            self.ruby_method_sides.get(id) == Some(&instance)
+                                && self.dispatch_candidate_eligible(id, relation)
+                        })
+                        .collect();
+                    (!methods.is_empty()).then_some(methods)
+                })
+                .unwrap_or_default()
         } else if relation.language_str() == Some("java") && relation.call_signature.is_some() {
             let chain = self.override_resolver.chain(start);
             let chain = if skip_self {
@@ -353,8 +530,14 @@ impl GraphBuilder {
             self.override_resolver
                 .visible_methods(start, method, skip_self)
         };
+        let candidates: Vec<_> = candidates
+            .into_iter()
+            .filter(|id| self.dispatch_candidate_eligible(id, relation))
+            .collect();
         if candidates.is_empty() {
-            return Some(None);
+            // An absent member permits the language-proven extension family.
+            // A present but ambiguous/inapplicable family remains terminal.
+            return relation.extension_receiver_type.is_none().then_some(None);
         }
         if self.override_resolver.policy(start) == Some(DispatchPolicy::GoPromotion)
             && candidates.len() != 1
@@ -367,9 +550,10 @@ impl GraphBuilder {
         }
         if let Some(identity) = relation.to_identity_discriminator_str()
             && let Some(chosen) = unique_matching(&candidates, |id| {
-                self.method_identities
+                self.callable_identities
                     .get(id)
-                    .map(String::as_str)
+                    .map(AsRef::as_ref)
+                    .or_else(|| self.method_identities.get(id).map(String::as_str))
                     .unwrap_or("")
                     == identity
             })

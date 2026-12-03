@@ -1367,6 +1367,14 @@ pub fn extract_all_single_pass(
                 .push((index, symbol));
         }
     }
+    // Direct member declarations are a complete source family even when a
+    // nominal declaration and its extension have distinct preserved type nodes.
+    let declared_functions: std::collections::HashSet<&str> = ctx
+        .symbols
+        .iter()
+        .filter(|symbol| symbol.symbol_type == SymbolType::Function)
+        .filter_map(|symbol| symbol.qualified_name.as_deref())
+        .collect();
     let mut private_calls = Vec::new();
     for pending in pending_calls {
         let identity_relation_start = relations.len();
@@ -1423,6 +1431,34 @@ pub fn extract_all_single_pass(
             .qualified_name
             .clone()
             .unwrap_or_else(|| from_fn.name.clone());
+        // Classify syntax before same-name lookup can claim a member selector.
+        let call_target = swift_call_target(pending.node);
+        let receiver_node = call_target
+            .filter(|node| matches!(node.kind(), "navigation_expression" | "member_expression"))
+            .and_then(|node| {
+                node.child_by_field_name("target")
+                    .or_else(|| node.named_child(0))
+            });
+        let receiver = receiver_node
+            .and_then(|node| node.utf8_text(source).ok())
+            .map(str::trim);
+        let static_owner = receiver.and_then(|name| {
+            let node = receiver_node?;
+            if value_visibility
+                .binding_at(name, node.start_byte())
+                .is_some()
+            {
+                return None;
+            }
+            lexical_type(name, pending.lexical_owner.as_deref(), &dispatch_types)
+        });
+        let binding = if static_owner.is_some() {
+            CallBinding::Qualified
+        } else if receiver_node.is_some() {
+            CallBinding::Receiver
+        } else {
+            CallBinding::Named
+        };
         let (to_type_hint, to_qualified_hint, inferred_owner) =
             swift_call_type_hint(pending.node, source, &type_names, from_fn, &callee);
         let same_file = functions_by_name
@@ -1431,15 +1467,16 @@ pub fn extract_all_single_pass(
             .unwrap_or(&[]);
         let to = match same_file {
             [(_, only)]
-                if to_type_hint.as_deref().is_none_or(|hint_ty| {
-                    let Some(qn) = only.qualified_name.as_deref() else {
-                        return true;
-                    };
-                    let Some((owner_prefix, _)) = qn.rsplit_once('.') else {
-                        return true;
-                    };
-                    owner_prefix == hint_ty
-                }) =>
+                if binding == CallBinding::Named
+                    && to_type_hint.as_deref().is_none_or(|hint_ty| {
+                        let Some(qn) = only.qualified_name.as_deref() else {
+                            return true;
+                        };
+                        let Some((owner_prefix, _)) = qn.rsplit_once('.') else {
+                            return true;
+                        };
+                        owner_prefix == hint_ty
+                    }) =>
             {
                 only.qualified_name
                     .clone()
@@ -1451,6 +1488,7 @@ pub fn extract_all_single_pass(
             from,
             to,
             relation_type: RelationType::Calls,
+            call_binding: binding,
             location: node_to_location(pending.node, &file_path_str),
             metadata: serde_json::Value::Null,
             to_qualified_hint: to_qualified_hint.or(Some(callee)),
@@ -1459,15 +1497,15 @@ pub fn extract_all_single_pass(
             inferred_callable_owner: inferred_owner,
             ..Default::default()
         };
-        let call_target = swift_call_target(pending.node);
-        let receiver = call_target
-            .filter(|node| matches!(node.kind(), "navigation_expression" | "member_expression"))
-            .and_then(|node| {
-                node.child_by_field_name("target")
-                    .or_else(|| node.named_child(0))
-            })
-            .and_then(|node| node.utf8_text(source).ok())
-            .map(str::trim);
+        if let Some(owner) = static_owner {
+            rel.to_qualified_hint = Some(format!("{owner}.{}", rel.to));
+            rel.to_type_hint = Some(owner.into());
+        } else if binding == CallBinding::Receiver {
+            // Textual signature hints are not receiver provenance; typed lexical
+            // parameter evidence below supplies the authorized declared owner.
+            rel.to_type_hint = None;
+            rel.to_qualified_hint = None;
+        }
         if let (Some(receiver), Some(owner)) = (receiver, pending.lexical_owner.as_deref()) {
             let kind = match receiver {
                 "super" => Some(DispatchKind::Parent),
@@ -1493,22 +1531,49 @@ pub fn extract_all_single_pass(
                 if let Some(evidence) =
                     typed_calls.receiver_type(receiver, source, pending.from_symbol_idx)
                 {
-                    if evidence.type_parameters.is_empty() {
-                        let name = evidence
-                            .spelling
+                    let contract = if evidence.type_parameters.is_empty() {
+                        Some(evidence.spelling.as_ref())
+                    } else {
+                        // A direct type-parameter receiver is authorized by its
+                        // one written bound, never by all runtime conformers.
+                        match evidence.type_parameters.as_slice() {
+                            [parameter] if parameter.name == evidence.spelling => {
+                                match parameter.bounds.as_slice() {
+                                    [bound] => Some(bound.as_ref()),
+                                    _ => None,
+                                }
+                            }
+                            _ => None,
+                        }
+                    };
+                    if let Some(contract) = contract {
+                        let name = contract
                             .split('<')
                             .next()
-                            .unwrap_or(&evidence.spelling)
+                            .unwrap_or(contract)
                             .trim_matches(['?', '!'])
                             .trim();
                         let owner =
                             lexical_type(name, pending.lexical_owner.as_deref(), &dispatch_types)
                                 .unwrap_or(name);
-                        rel.dispatch = Some(Box::new(CallDispatch {
-                            kind: DispatchKind::Receiver,
-                            owner: owner.into(),
-                            selector: None,
-                        }));
+                        let qualified = format!("{owner}.{}", rel.to);
+                        if dispatch_types.contains_key(owner)
+                            && declared_functions.contains(qualified.as_str())
+                        {
+                            // The receiver's winning parameter binding and its
+                            // nominal type/bound prove this direct source family.
+                            // Resolve overloads within it, without choosing a
+                            // conformer or requiring one unique extension node.
+                            rel.call_binding = CallBinding::Qualified;
+                            rel.to_qualified_hint = Some(qualified);
+                            rel.to_type_hint = Some(owner.into());
+                        } else {
+                            rel.dispatch = Some(Box::new(CallDispatch {
+                                kind: DispatchKind::Receiver,
+                                owner: owner.into(),
+                                selector: None,
+                            }));
+                        }
                     }
                 }
             }

@@ -475,7 +475,7 @@ pub fn extract_all_single_pass_in_repo(
         let Some(from_fn) = ctx.symbols.get(pending.from_symbol_idx) else {
             continue;
         };
-        push_call_relation_from_indexed(
+        push_call_relation_from_indexed_with_binding(
             pending.node,
             source,
             file_path,
@@ -483,6 +483,7 @@ pub fn extract_all_single_pass_in_repo(
             &call_file_index,
             from_fn,
             "python",
+            crate::semantics::call_binding(pending.node),
             &mut relations,
         );
         if let Some(target) = instantiation_target(pending.node, source, &class_names) {
@@ -570,11 +571,20 @@ pub fn extract_all_single_pass_in_repo(
     let values = lexical_targets.value_visibility();
     lexical_targets.apply(file_path, &result.symbols, &mut result.relations);
     let import_index = rgctl_plugin_api::ImportCallIndex::new(&result.symbols);
+    let receiver_index =
+        crate::semantics::ReceiverBindings::new(root, source, &result.symbols, &values);
     for (node, owner, range) in import_call_sites {
         crate::semantics::annotate_import_call(
             node,
             source,
             &import_index,
+            &values,
+            &result.symbols[owner],
+            &mut result.relations[range.clone()],
+        );
+        receiver_index.annotate(
+            node,
+            source,
             &values,
             &result.symbols[owner],
             &mut result.relations[range],

@@ -397,6 +397,31 @@ pub fn extract_all_single_pass(
 
                 lexical_targets.observe(node, source);
                 cascade_types.observe(node, source);
+                // Bodiless class methods are signatures inside a declaration,
+                // rather than method_declaration nodes in the pinned grammar.
+                if node.kind() == "function_signature"
+                    && node
+                        .parent()
+                        .is_some_and(|parent| parent.kind() == "declaration")
+                    && ctx.scopes.current_type().is_some()
+                {
+                    if let Some(name) = node
+                        .child_by_field_name("name")
+                        .and_then(|name| name.utf8_text(source).ok())
+                    {
+                        push_function(
+                            &mut ctx,
+                            node,
+                            source,
+                            &file_path_str,
+                            name.to_owned(),
+                            "method",
+                        );
+                        stack.push(Visit::LeaveScope);
+                        push_children(&mut stack, node, depth, cascade_receiver);
+                        continue;
+                    }
+                }
                 let mask = rgctl_plugin_api::dispatch_lookup_tracked(dispatch, node.kind_id());
                 if mask.is_passive() {
                     push_children(&mut stack, node, depth, cascade_receiver);
@@ -800,11 +825,23 @@ pub fn extract_all_single_pass(
     let member_families =
         crate::semantics::MemberFamilies::new(&ctx.symbols, &relations, &requests);
     let call_file_index = CallFileIndex::new(file_path, &ctx.symbols);
+    let declared_types: std::collections::HashSet<&str> = ctx
+        .symbols
+        .iter()
+        .filter(|symbol| {
+            matches!(
+                symbol.symbol_type,
+                SymbolType::Class | SymbolType::Interface | SymbolType::Enum
+            )
+        })
+        .filter_map(|symbol| symbol.qualified_name.as_deref())
+        .collect();
     for pending in pending_calls {
         let identity_relation_start = relations.len();
         let Some(from_fn) = ctx.symbols.get(pending.from_symbol_idx) else {
             continue;
         };
+        let binding = crate::semantics::call_binding(pending.node);
         if pending.node.kind() == "cascade_call_expression" {
             // The pinned grammar exposes a simple cascade method in property,
             // with no ordinary function/receiver node. Keep its actual site.
@@ -819,7 +856,7 @@ pub fn extract_all_single_pass(
                 })
                 .or_else(|| pending.node.child_by_field_name("function"))
             {
-                push_call_relation_from_indexed_head(
+                push_call_relation_from_indexed_head_with_binding(
                     pending.node,
                     source,
                     file_path,
@@ -828,11 +865,12 @@ pub fn extract_all_single_pass(
                     from_fn,
                     "dart",
                     (head, true),
+                    binding,
                     &mut relations,
                 );
             }
         } else {
-            push_call_relation_from_indexed(
+            push_call_relation_from_indexed_with_binding(
                 pending.node,
                 source,
                 file_path,
@@ -840,13 +878,29 @@ pub fn extract_all_single_pass(
                 &call_file_index,
                 from_fn,
                 "dart",
+                binding,
                 &mut relations,
             );
+        }
+        if binding == CallBinding::Receiver {
+            for relation in &mut relations[identity_relation_start..] {
+                relation.to_qualified_hint = None;
+                relation.to_type_hint = None;
+                relation.to_identity_discriminator = None;
+                relation.inferred_callable_owner = false;
+            }
         }
         imports.annotate(
             pending.node,
             source,
             &visibility,
+            &mut relations[identity_relation_start..],
+        );
+        crate::semantics::annotate_qualified_type(
+            pending.node,
+            source,
+            &visibility,
+            &declared_types,
             &mut relations[identity_relation_start..],
         );
         rgctl_plugin_helpers::callable_identity::call(
@@ -884,6 +938,7 @@ pub fn extract_all_single_pass(
     lexical_targets.apply(file_path, &ctx.symbols, &mut relations);
     Ok(ExtractAllResult::from_parts(ctx.symbols, relations))
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1101,6 +1101,7 @@ impl TypeScriptPlugin {
             .collect();
         let mut lexical_targets =
             rgctl_plugin_api::LexicalCallTargets::with_semantics(&crate::semantics::SEMANTICS);
+        let call_file_index = CallFileIndex::new(file_path, symbols);
         let mut stack = vec![(root, 0usize)];
         let mut import_call_sites = Vec::new();
 
@@ -1114,47 +1115,16 @@ impl TypeScriptPlugin {
                 && let Some(from_fn) = containing_function(node, &function_symbols)
             {
                 let before = relations.len();
-                let callee = node
-                    .child_by_field_name("function")
-                    .and_then(|n| callee_name(n, source))
-                    .or_else(|| callee_name(node, source));
-                if let Some(callee) = callee.filter(|c| !c.is_empty()) {
-                    let from = from_fn
-                        .qualified_name
-                        .clone()
-                        .unwrap_or_else(|| from_fn.name.clone());
-                    let (to_type_hint, to_qualified_hint) =
-                        self.infer_ts_call_hints(node, source, from_fn, &class_fields);
-                    let mut meta = serde_json::json!({ "language": "typescript" });
-                    if self.is_unresolved_call(node, source) {
-                        meta["unresolved"] = serde_json::Value::Bool(true);
-                    }
-                    let same_file_matches: Vec<_> = symbols
-                        .iter()
-                        .filter(|s| {
-                            s.name == callee
-                                && s.symbol_type == SymbolType::Function
-                                && s.location.file == file_path.to_string_lossy()
-                        })
-                        .collect();
-                    let local_target = match same_file_matches.as_slice() {
-                        [only] => only
-                            .qualified_name
-                            .clone()
-                            .unwrap_or_else(|| callee.clone()),
-                        _ => to_qualified_hint.clone().unwrap_or_else(|| callee.clone()),
-                    };
-                    relations.push(Relation {
-                        from,
-                        to: local_target,
-                        relation_type: RelationType::Calls,
-                        location: source_location(node, &file_path.to_string_lossy()),
-                        metadata: meta,
-                        to_qualified_hint,
-                        to_type_hint,
-                        ..Default::default()
-                    });
-                }
+                self.emit_ts_call(
+                    node,
+                    source,
+                    file_path,
+                    symbols,
+                    &call_file_index,
+                    from_fn,
+                    &class_fields,
+                    relations,
+                );
                 import_call_sites.push((node, before..relations.len()));
             }
 
@@ -1164,7 +1134,12 @@ impl TypeScriptPlugin {
                 stack.push((child, depth + 1));
             }
         }
-        let contracts = crate::member_contracts::CallContracts::new(symbols);
+        let contracts = crate::member_contracts::CallContracts::new(
+            symbols,
+            root,
+            source,
+            rgctl_plugin_helpers::qualified_names::file_module(file_path),
+        );
         let values = lexical_targets.value_visibility();
         lexical_targets.apply(file_path, symbols, relations);
         let import_index = rgctl_plugin_api::ImportCallIndex::new(symbols);
@@ -1609,52 +1584,36 @@ impl TypeScriptPlugin {
         source: &[u8],
         file_path: &Path,
         symbols: &[Symbol],
+        call_file_index: &CallFileIndex<'_>,
         from_fn: &Symbol,
         class_fields: &HashMap<String, Vec<Field>>,
         relations: &mut Vec<Relation>,
     ) {
-        let callee = node
-            .child_by_field_name("function")
-            .and_then(|n| callee_name(n, source))
-            .or_else(|| callee_name(node, source));
-        let Some(callee) = callee.filter(|c| !c.is_empty()) else {
-            return;
-        };
-        let from = from_fn
-            .qualified_name
-            .clone()
-            .unwrap_or_else(|| from_fn.name.clone());
-        let (to_type_hint, to_qualified_hint) =
-            self.infer_ts_call_hints(node, source, from_fn, class_fields);
-        let mut meta = serde_json::json!({ "language": "typescript" });
-        if self.is_unresolved_call(node, source) {
-            meta["unresolved"] = serde_json::Value::Bool(true);
+        let binding = crate::semantics::call_binding(node);
+        let start = relations.len();
+        push_call_relation_from_indexed_with_binding(
+            node,
+            source,
+            file_path,
+            symbols,
+            call_file_index,
+            from_fn,
+            "typescript",
+            binding,
+            relations,
+        );
+        if binding == CallBinding::Receiver {
+            let (type_hint, qualified_hint) =
+                self.infer_ts_call_hints(node, source, from_fn, class_fields);
+            for relation in &mut relations[start..] {
+                relation.to_type_hint.clone_from(&type_hint);
+                relation.to_qualified_hint.clone_from(&qualified_hint);
+                relation.inferred_callable_owner = false;
+                if self.is_unresolved_call(node, source) {
+                    relation.metadata["unresolved"] = serde_json::Value::Bool(true);
+                }
+            }
         }
-        let same_file_matches: Vec<_> = symbols
-            .iter()
-            .filter(|s| {
-                s.name == callee
-                    && s.symbol_type == SymbolType::Function
-                    && s.location.file == file_path.to_string_lossy()
-            })
-            .collect();
-        let local_target = match same_file_matches.as_slice() {
-            [only] => only
-                .qualified_name
-                .clone()
-                .unwrap_or_else(|| callee.clone()),
-            _ => to_qualified_hint.clone().unwrap_or_else(|| callee.clone()),
-        };
-        relations.push(Relation {
-            from,
-            to: local_target,
-            relation_type: RelationType::Calls,
-            location: source_location(node, &file_path.to_string_lossy()),
-            metadata: meta,
-            to_qualified_hint,
-            to_type_hint,
-            ..Default::default()
-        });
     }
 }
 

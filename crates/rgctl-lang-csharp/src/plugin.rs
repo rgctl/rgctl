@@ -934,8 +934,9 @@ impl CSharpPlugin {
                                     && s.location.file == file_path.to_string_lossy()
                             })
                             .collect();
+                        let binding = crate::semantics::call_binding(node);
                         let local_target = match same_file_matches.as_slice() {
-                            [only] => only
+                            [only] if binding == rgctl_plugin_api::CallBinding::Named => only
                                 .qualified_name
                                 .clone()
                                 .unwrap_or_else(|| callee.clone()),
@@ -950,6 +951,7 @@ impl CSharpPlugin {
                             metadata: serde_json::json!({ "language": "csharp" }),
                             to_qualified_hint,
                             to_type_hint,
+                            call_binding: binding,
                             ..Default::default()
                         });
                         pending_calls.push((
@@ -969,7 +971,7 @@ impl CSharpPlugin {
                 stack.push((child, depth + 1));
             }
         }
-        local_callables.index_fields(symbols);
+        local_callables.index_fields(root, source, symbols);
         let signatures = crate::signature::Index::new(root, source, symbols);
         let imports = rgctl_plugin_api::ImportCallIndex::new(symbols);
         let visibility = lexical_targets.value_visibility();
@@ -984,6 +986,7 @@ impl CSharpPlugin {
                 },
                 &visibility,
                 &signatures,
+                &imports,
                 &mut relations[start..end],
             );
             rgctl_plugin_helpers::callable_identity::call(
@@ -1006,7 +1009,7 @@ impl CSharpPlugin {
         for (index, call) in import_calls {
             if let Some(relation) = relations.get_mut(index) {
                 if !relation.indirect_call {
-                    relation.import_call = Some(Box::new(call));
+                    local_callables.attach_import_call(call, relation);
                 }
             }
         }

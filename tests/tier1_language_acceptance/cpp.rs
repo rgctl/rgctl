@@ -763,3 +763,250 @@ int qualified_call() { return Utility::flush(); }
         }
     }
 }
+
+mod distinct_import_owner_contract {
+    use super::*;
+
+    const FILE: &str = "src/distinct_import_owners.cpp";
+    const FULL_FILE: &str = "/repo/src/distinct_import_owners.cpp";
+    const SOURCE: &str = "namespace First { struct Base { using value = int; }; struct Derived : Base { using Base::value; }; }\nnamespace Second { struct Base { using value = int; }; struct Derived : Base { using Base::value; }; }\n";
+
+    fn expected_sites(source: &str) -> Vec<(u32, u32, &'static str)> {
+        let sites: Vec<_> = source
+            .match_indices("using Base::value;")
+            .zip(["First::Derived", "Second::Derived"])
+            .map(|((start, text), owner)| (start as u32, (start + text.len()) as u32, owner))
+            .collect();
+        assert_eq!(source.matches("using Base::value;").count(), 2);
+        assert_eq!(sites.len(), 2);
+        sites
+    }
+
+    fn exact_native_import_sites(symbols: &[rgctl_plugin_api::Symbol], source: &str) {
+        let mut imports: Vec<_> = symbols
+            .iter()
+            .filter(|symbol| symbol.symbol_type == rgctl_plugin_api::SymbolType::Import)
+            .collect();
+        assert_eq!(
+            imports.len(),
+            2,
+            "both source using declarations survive extraction"
+        );
+        imports.sort_by_key(|symbol| symbol.start_byte);
+        for (symbol, (start, end, owner)) in imports.iter().zip(expected_sites(source)) {
+            assert_eq!(symbol.start_byte, Some(start));
+            assert_eq!(symbol.end_byte, Some(end));
+            assert_eq!(&source[start as usize..end as usize], "using Base::value;");
+            let binding = symbol
+                .import_binding
+                .as_deref()
+                .expect("native using binding");
+            assert_eq!(binding.local.as_ref(), "value");
+            assert_eq!(binding.target.as_ref(), "Base::value");
+            assert_eq!(binding.module.as_deref(), Some("Base"));
+            assert_eq!(binding.imported.as_deref(), Some("value"));
+            assert_eq!(binding.scope_owner.as_deref(), Some(owner));
+        }
+    }
+
+    fn exact_persisted_import_sites(
+        graph: &AcceptanceGraph,
+        source: &str,
+    ) -> Vec<(String, String)> {
+        let mut imports: Vec<_> = graph
+            .nodes
+            .iter()
+            .filter(|node| node.node_type == NodeType::Import)
+            .collect();
+        assert_eq!(
+            imports.len(),
+            2,
+            "different namespace/class owners retain two graph nodes"
+        );
+        imports.sort_by_key(|node| node.start_byte);
+        let ids: BTreeSet<_> = imports.iter().map(|node| node.id).collect();
+        assert_eq!(
+            ids.len(),
+            2,
+            "distinct source owners must have distinct UUIDs"
+        );
+        let mut owner_ids = Vec::new();
+        for (node, (start, end, owner)) in imports.iter().zip(expected_sites(source)) {
+            assert_eq!(node.start_byte, Some(start));
+            assert_eq!(node.end_byte, Some(end));
+            assert_eq!(node.name.as_str(), "value");
+            assert_eq!(node.qualified_name.as_deref(), Some("Base::value"));
+            assert!(
+                node.file_path
+                    .as_deref()
+                    .is_some_and(|path| path.ends_with(FILE))
+            );
+            owner_ids.push((owner.to_owned(), node.id.to_string()));
+        }
+        owner_ids
+    }
+
+    #[test]
+    fn using_declarations_in_distinct_namespace_class_owners_keep_native_and_graph_identity() {
+        let registry = acceptance_registry();
+        let plugin = registry.get_plugin_for_file(Path::new(FULL_FILE)).unwrap();
+        let mut stable_owner_ids = None;
+        for source in [SOURCE.to_owned(), format!("\n \n{SOURCE}")] {
+            // Public APIs are independently exercised. Neither result is
+            // manufactured from the other extraction path.
+            let single = plugin
+                .extract_all(Path::new(FULL_FILE), source.as_bytes())
+                .unwrap();
+            exact_native_import_sites(&single.symbols, &source);
+            let split = plugin
+                .extract_symbols(Path::new(FULL_FILE), source.as_bytes())
+                .unwrap();
+            exact_native_import_sites(&split, &source);
+
+            // Existing acceptance helper preserves native declarations and facts
+            // through the normal graph producer; no filtered/fake declarations.
+            let graph = graph_with_facts(&[(FILE, &source)]);
+            exact_native_import_sites(&graph.extractions[0].symbols, &source);
+            let owner_ids = exact_persisted_import_sites(&graph, &source);
+            if let Some(expected) = &stable_owner_ids {
+                assert_eq!(
+                    &owner_ids, expected,
+                    "unrelated whitespace must not change binding IDs"
+                );
+            } else {
+                stable_owner_ids = Some(owner_ids);
+            }
+        }
+    }
+
+    fn role_sites(source: &str) -> Vec<(u32, u32, bool)> {
+        [
+            ("using typename Base<T>::value;", true),
+            ("using Base<T>::value;", false),
+        ]
+        .into_iter()
+        .map(|(text, type_only)| {
+            assert_eq!(source.matches(text).count(), 1);
+            let start = source.find(text).unwrap() as u32;
+            (start, start + text.len() as u32, type_only)
+        })
+        .collect()
+    }
+
+    fn exact_native_import_roles(symbols: &[rgctl_plugin_api::Symbol], source: &str) {
+        let mut imports: Vec<_> = symbols
+            .iter()
+            .filter(|symbol| symbol.symbol_type == rgctl_plugin_api::SymbolType::Import)
+            .collect();
+        assert_eq!(
+            imports.len(),
+            2,
+            "both AST using roles retain source evidence"
+        );
+        imports.sort_by_key(|symbol| symbol.start_byte);
+        for (symbol, (start, end, type_only)) in imports.iter().zip(role_sites(source)) {
+            assert_eq!(symbol.start_byte, Some(start));
+            assert_eq!(symbol.end_byte, Some(end));
+            let binding = symbol
+                .import_binding
+                .as_deref()
+                .expect("native using binding");
+            assert_eq!(binding.local.as_ref(), "value");
+            assert_eq!(binding.target.as_ref(), "Base<T>::value");
+            assert_eq!(binding.module.as_deref(), Some("Base<T>"));
+            assert_eq!(binding.imported.as_deref(), Some("value"));
+            assert_eq!(binding.scope_owner.as_deref(), Some("Derived"));
+            assert_eq!(
+                binding.type_only, type_only,
+                "typename and unresolved using have different native roles"
+            );
+        }
+    }
+
+    fn exact_persisted_import_roles(graph: &AcceptanceGraph, source: &str) -> Vec<(bool, String)> {
+        let mut imports: Vec<_> = graph
+            .nodes
+            .iter()
+            .filter(|node| node.node_type == NodeType::Import)
+            .collect();
+        assert_eq!(
+            imports.len(),
+            2,
+            "distinct type/unresolved using roles retain both source nodes"
+        );
+        imports.sort_by_key(|node| node.start_byte);
+        assert_ne!(
+            imports[0].id, imports[1].id,
+            "distinct source import roles must not share a UUID"
+        );
+        imports
+            .iter()
+            .zip(role_sites(source))
+            .map(|(node, (start, end, type_only))| {
+                assert_eq!(node.start_byte, Some(start));
+                assert_eq!(node.end_byte, Some(end));
+                assert_eq!(node.name.as_str(), "value");
+                assert_eq!(node.qualified_name.as_deref(), Some("Base<T>::value"));
+                assert!(
+                    node.file_path
+                        .as_deref()
+                        .is_some_and(|path| path.ends_with(FILE))
+                );
+                (type_only, node.id.to_string())
+            })
+            .collect()
+    }
+
+    // C++17 accepts this fixture; pinned tree-sitter-cpp 0.23.4 recovers
+    // typename using with an ERROR node. Preserve its actual native extraction,
+    // including preps and relations, through the normal graph producer without
+    // the generic harness syntax precondition. Only the typename test uses this.
+    fn compiler_valid_typename_using_graph(source: &str) -> AcceptanceGraph {
+        let extractor = acceptance_extractor();
+        let extractions = vec![extractor
+            .extract_file_with_source(Path::new(FULL_FILE), source.as_bytes().to_vec())
+            .expect("extract compiler-valid typename using fixture")];
+        let mut builder = GraphBuilder::new();
+        builder.set_materialize_fields(true);
+        extractor
+            .populate_graph(&extractions, &mut builder)
+            .expect("populate graph from actual native using facts");
+        let (nodes, edges) = builder.into_graph();
+        AcceptanceGraph {
+            nodes,
+            edges,
+            extractions,
+        }
+    }
+
+    #[test]
+    fn typename_and_unresolved_using_in_one_owner_keep_distinct_source_roles_and_identity() {
+        // Valid C++17, checked independently with clang++ -fsyntax-only.
+        // This contract concerns different AST roles, not identical same-kind repeats.
+        let original = "template<class T> struct Base { using value = int; };\ntemplate<class T> struct Derived : Base<T> { using typename Base<T>::value; using Base<T>::value; };\n";
+        let registry = acceptance_registry();
+        let plugin = registry.get_plugin_for_file(Path::new(FULL_FILE)).unwrap();
+        let mut stable_role_ids = None;
+        for source in [original.to_owned(), format!("\n \n{original}")] {
+            let single = plugin
+                .extract_all(Path::new(FULL_FILE), source.as_bytes())
+                .unwrap();
+            exact_native_import_roles(&single.symbols, &source);
+            let split = plugin
+                .extract_symbols(Path::new(FULL_FILE), source.as_bytes())
+                .unwrap();
+            exact_native_import_roles(&split, &source);
+            let graph = compiler_valid_typename_using_graph(&source);
+            exact_native_import_roles(&graph.extractions[0].symbols, &source);
+            let role_ids = exact_persisted_import_roles(&graph, &source);
+            if let Some(expected) = &stable_role_ids {
+                assert_eq!(
+                    &role_ids, expected,
+                    "unrelated whitespace must not change import role IDs"
+                );
+            } else {
+                stable_role_ids = Some(role_ids);
+            }
+        }
+    }
+}

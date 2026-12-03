@@ -38,6 +38,27 @@ fn type_parameters(node: Node<'_>, source: &[u8], owner: &str) -> Vec<SignatureT
     ) else {
         return Vec::new();
     };
+    // Constraints belong to this declaration, so a nested or sibling generic
+    // parameter with the same spelling cannot supply its receiver contract.
+    let mut constraints = HashMap::new();
+    let mut cursor = node.walk();
+    for clause in node
+        .named_children(&mut cursor)
+        .filter(|child| child.kind() == "type_parameter_constraints_clause")
+    {
+        let Some(name) = child(clause, "identifier").and_then(|name| name.utf8_text(source).ok())
+        else {
+            continue;
+        };
+        let mut cursor = clause.walk();
+        let bounds: Vec<Box<str>> = clause
+            .named_children(&mut cursor)
+            .filter(|constraint| constraint.kind() == "type_parameter_constraint")
+            .filter_map(|constraint| constraint.child_by_field_name("type"))
+            .filter_map(|ty| ty.utf8_text(source).ok().map(Into::into))
+            .collect();
+        constraints.insert(name, bounds);
+    }
     let mut cursor = list.walk();
     list.named_children(&mut cursor)
         .filter(|n| n.kind() == "type_parameter")
@@ -47,7 +68,7 @@ fn type_parameters(node: Node<'_>, source: &[u8], owner: &str) -> Vec<SignatureT
                 .or_else(|| child(p, "identifier"))?
                 .utf8_text(source)
                 .ok()?;
-            let mut bounds = Vec::new();
+            let mut bounds = constraints.remove(name).unwrap_or_default();
             if KOTLIN {
                 let mut cursor = p.walk();
                 bounds.extend(

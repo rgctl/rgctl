@@ -2,7 +2,7 @@
 use rgctl_plugin_api::{CallNamespace, LanguageSemantics, no_additional_bindings};
 pub(crate) static SEMANTICS: LanguageSemantics = LanguageSemantics {
     dispatch_policy: rgctl_plugin_api::DispatchPolicy::CppLeftmost,
-    version: 5,
+    version: 6,
     ..LanguageSemantics::new("cpp", CallNamespace::Values, true, no_additional_bindings)
 };
 
@@ -48,6 +48,10 @@ pub(crate) fn import_binding(
         .trim()
         .trim_end_matches(';')
         .trim();
+    let type_only = node.kind() == "using_declaration"
+        && text
+            .strip_prefix("using ")
+            .is_some_and(|target| target.trim_start().starts_with("typename "));
     let (local, target, imported) = if node.kind() == "namespace_alias_definition" {
         let (left, right) = text.strip_prefix("namespace ")?.split_once('=')?;
         (left.trim(), right.trim().trim_start_matches("::"), None)
@@ -77,6 +81,7 @@ pub(crate) fn import_binding(
         module,
         imported: imported.map(Into::into),
         scope: binding_scope(node),
+        type_only,
         ..Default::default()
     }))
 }
@@ -107,39 +112,73 @@ pub(crate) fn import_call(
     index.select(local, member, at)
 }
 
-/// Stable source declaration owner for binding identity; visibility coordinates
-/// are deliberately excluded. Canonical overload facets distinguish callables.
-pub(crate) fn import_scope_owner(ctx: &rgctl_plugin_api::SinglePassCtx) -> Option<Box<str>> {
-    let frame = [
-        ctx.scopes.current_function(),
-        ctx.scopes.current_type(),
-        ctx.scopes.current_module(),
-    ]
-    .into_iter()
-    .flatten()
-    .max_by_key(|frame| frame.depth)?;
-    if frame.qualified_prefix.is_empty() {
-        return None;
-    }
-    let mut owner = frame.qualified_prefix.clone();
-    if let Some(symbol) = frame.symbol_idx.and_then(|index| ctx.symbols.get(index)) {
-        if let Some(namespace) = symbol.resolution_namespace.as_deref() {
-            if !owner
-                .strip_prefix(namespace)
-                .is_some_and(|suffix| suffix.starts_with('.'))
-            {
-                owner = format!("{namespace}.{owner}");
-            }
+/// Carry lexical import identity alongside the bounded extraction walk. Display
+/// names may omit namespaces; import owners retain every enclosing declaration.
+/// Template wrappers defer to their actual type/function child, avoiding a second
+/// owner component for the same source declaration.
+pub(crate) fn child_import_owner(
+    parent: Option<&str>,
+    node: tree_sitter::Node<'_>,
+    source: &[u8],
+    symbol: Option<&rgctl_plugin_api::Symbol>,
+) -> Option<std::rc::Rc<str>> {
+    let callable = matches!(node.kind(), "function_definition" | "lambda_expression");
+    let name = match node.kind() {
+        "namespace_definition" => node
+            .child_by_field_name("name")
+            .and_then(|name| name.utf8_text(source).ok())
+            .unwrap_or("anonymous"),
+        "class_specifier" | "struct_specifier" | "union_specifier" | "enum_specifier" => {
+            node.child_by_field_name("name")?.utf8_text(source).ok()?
         }
+        "function_definition" | "lambda_expression" => {
+            let symbol = symbol?;
+            // An out-of-line member's declarator carries the owner absent from
+            // its lexical namespace. Walk only the bounded declarator chain.
+            let mut declarator = node.child_by_field_name("declarator");
+            let mut qualified = None;
+            for _ in 0..512 {
+                let Some(current) = declarator else { break };
+                if current.kind() == "qualified_identifier" {
+                    qualified = current.utf8_text(source).ok();
+                    break;
+                }
+                declarator = current.child_by_field_name("declarator");
+            }
+            qualified.unwrap_or_else(|| {
+                symbol
+                    .qualified_name
+                    .as_deref()
+                    .and_then(|name| name.rsplit("::").next())
+                    .unwrap_or(&symbol.name)
+            })
+        }
+        _ => return None,
+    };
+    let mut owner = if name.starts_with("::") {
+        name.trim_start_matches("::").to_owned()
+    } else if let Some(parent) = parent.filter(|parent| !parent.is_empty()) {
+        if name
+            .strip_prefix(parent)
+            .is_some_and(|suffix| suffix.starts_with("::"))
+        {
+            name.to_owned()
+        } else {
+            format!("{parent}::{name}")
+        }
+    } else {
+        name.to_owned()
+    };
+    if callable {
         if let Some(identity) = symbol
-            .identity_discriminator_str()
+            .and_then(|symbol| symbol.identity_discriminator_str())
             .filter(|identity| !identity.is_empty())
         {
             owner.push('\u{1f}');
             owner.push_str(identity);
         }
     }
-    Some(owner.into_boxed_str())
+    Some(owner.into())
 }
 
 /// Runtime evidence travels with the existing bounded AST walk. Lexical scopes

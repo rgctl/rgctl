@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
 pub(crate) static SEMANTICS: LanguageSemantics = LanguageSemantics {
-    version: 4,
+    version: 8,
     signature_matcher: Some(match_signature),
     ..LanguageSemantics::new(
         "csharp",
@@ -17,14 +17,52 @@ pub(crate) static SEMANTICS: LanguageSemantics = LanguageSemantics {
     )
 };
 
+/// A member selector requires receiver proof before direct graph resolution.
+pub(crate) fn call_binding(node: Node<'_>) -> rgctl_plugin_api::CallBinding {
+    match node.child_by_field_name("function").map(|head| head.kind()) {
+        Some("member_access_expression" | "member_binding_expression") => {
+            rgctl_plugin_api::CallBinding::Receiver
+        }
+        _ => rgctl_plugin_api::CallBinding::Named,
+    }
+}
+
 /// Source identity allocation and indexed receiver evidence. Lexical call
 /// lookup is supplied by the shared native binding collector.
+type NominalConstraintBounds = Option<Vec<Box<str>>>;
+type DeclarationConstraintBounds = HashMap<Box<str>, NominalConstraintBounds>;
+
 #[derive(Default)]
 pub(crate) struct LocalCallables<'source> {
     ordinals: HashMap<(usize, &'source str), u32>,
     fields: HashMap<String, HashMap<String, Option<String>>>,
     types: HashMap<String, rgctl_plugin_api::SymbolType>,
     partial_types: HashSet<String>,
+    constraint_bounds: HashMap<u32, DeclarationConstraintBounds>,
+    namespace_scopes: Vec<NamespaceScope>,
+    namespace_prefixes: Vec<Vec<Vec<Box<str>>>>,
+    direct_namespace_prefixes: Vec<Vec<Vec<Box<str>>>>,
+    type_contexts: HashMap<u32, TypeContext>,
+    alias_targets: HashMap<u32, AliasTarget>,
+    nested_types: HashMap<String, HashMap<String, String>>,
+    nested_type_names: HashSet<String>,
+}
+
+#[derive(Default)]
+struct NamespaceScope {
+    prefix: String,
+    parent: Option<usize>,
+    imports: Vec<String>,
+}
+
+struct TypeContext {
+    namespace: usize,
+    owners: Vec<String>,
+}
+
+struct AliasTarget {
+    spelling: String,
+    namespace: usize,
 }
 
 pub(crate) struct CallOwner<'a> {
@@ -33,7 +71,132 @@ pub(crate) struct CallOwner<'a> {
 }
 
 impl<'source> LocalCallables<'source> {
-    pub(crate) fn index_fields(&mut self, symbols: &[Symbol]) {
+    pub(crate) fn index_fields(&mut self, root: Node<'_>, source: &[u8], symbols: &[Symbol]) {
+        // Scope ownership and using directives are indexed once. Type lookup
+        // later emits exact candidate groups without scanning declarations.
+        self.namespace_scopes.push(NamespaceScope::default());
+        let type_names: HashMap<_, _> = symbols
+            .iter()
+            .filter_map(|symbol| {
+                Some((
+                    symbol.start_byte? as usize,
+                    symbol.qualified_name.as_deref()?,
+                ))
+            })
+            .collect();
+        let mut stack = vec![(root, 0usize)];
+        let mut namespaces = vec![(root.end_byte(), 0usize)];
+        let mut types: Vec<(usize, String)> = Vec::new();
+        while let Some((node, depth)) = stack.pop() {
+            if depth > 2048 {
+                continue;
+            }
+            while namespaces.len() > 1
+                && namespaces
+                    .last()
+                    .is_some_and(|(end, _)| *end <= node.start_byte())
+            {
+                namespaces.pop();
+            }
+            while types
+                .last()
+                .is_some_and(|(end, _)| *end <= node.start_byte())
+            {
+                types.pop();
+            }
+            let mut namespace = namespaces.last().map_or(0, |(_, namespace)| *namespace);
+            if matches!(
+                node.kind(),
+                "namespace_declaration" | "file_scoped_namespace_declaration"
+            ) {
+                if let Some(name) = crate::plugin::namespace_name(node, source) {
+                    for part in name.split('.') {
+                        let parent = &self.namespace_scopes[namespace].prefix;
+                        let prefix = if parent.is_empty() {
+                            part.to_owned()
+                        } else {
+                            format!("{parent}.{part}")
+                        };
+                        let index = self.namespace_scopes.len();
+                        self.namespace_scopes.push(NamespaceScope {
+                            prefix,
+                            parent: Some(namespace),
+                            imports: Vec::new(),
+                        });
+                        namespace = index;
+                    }
+                    let end = if node.kind() == "file_scoped_namespace_declaration" {
+                        root.end_byte()
+                    } else {
+                        node.end_byte()
+                    };
+                    namespaces.push((end, namespace));
+                }
+            } else if matches!(
+                node.kind(),
+                "class_declaration"
+                    | "struct_declaration"
+                    | "record_declaration"
+                    | "interface_declaration"
+            ) {
+                if let Some(name) = type_names.get(&node.start_byte()) {
+                    if let Some((_, owner)) = types.last()
+                        && let Some(local) = node
+                            .child_by_field_name("name")
+                            .and_then(|name| name.utf8_text(source).ok())
+                    {
+                        self.nested_types
+                            .entry(owner.clone())
+                            .or_default()
+                            .insert(local.to_owned(), (*name).to_owned());
+                        self.nested_type_names.insert((*name).to_owned());
+                    }
+                    types.push((node.end_byte(), (*name).to_owned()));
+                }
+                if let Ok(start) = u32::try_from(node.start_byte()) {
+                    self.type_contexts.insert(
+                        start,
+                        TypeContext {
+                            namespace,
+                            owners: types.iter().rev().map(|(_, name)| name.clone()).collect(),
+                        },
+                    );
+                }
+            } else if node.kind() == "using_directive" {
+                if let Ok(raw) = node.utf8_text(source) {
+                    let text = raw.trim().strip_prefix("global ").unwrap_or(raw.trim());
+                    if let Some(text) = text.strip_prefix("using ") {
+                        let text = text.trim().trim_end_matches(';').trim();
+                        if let Some((_, target)) = text.split_once('=') {
+                            if let Ok(start) = u32::try_from(node.start_byte()) {
+                                self.alias_targets.insert(
+                                    start,
+                                    AliasTarget {
+                                        spelling: target.trim().to_owned(),
+                                        namespace,
+                                    },
+                                );
+                            }
+                        } else if !text.starts_with("static ") && !text.is_empty() {
+                            self.namespace_scopes[namespace]
+                                .imports
+                                .push(text.to_owned());
+                        }
+                    }
+                }
+            }
+            for index in (0..node.named_child_count()).rev() {
+                if let Some(child) = node.named_child(index) {
+                    stack.push((child, depth + 1));
+                }
+            }
+        }
+        self.namespace_prefixes = (0..self.namespace_scopes.len())
+            .map(|scope| self.build_namespace_lookup("", scope, true))
+            .collect();
+        self.direct_namespace_prefixes = (0..self.namespace_scopes.len())
+            .map(|scope| self.build_namespace_lookup("", scope, false))
+            .collect();
         for symbol in symbols.iter().filter(|symbol| {
             matches!(
                 symbol.symbol_type,
@@ -51,6 +214,31 @@ impl<'source> LocalCallables<'source> {
                 {
                     self.partial_types.insert(name.clone());
                 }
+            }
+        }
+
+        // Expand generic-parameter chains once per declaration. Each call only
+        // looks up its receiver's already-flattened nominal contract bounds.
+        for symbol in symbols {
+            let Some((start, signature)) =
+                symbol.start_byte.zip(symbol.callable_signature.as_deref())
+            else {
+                continue;
+            };
+            let parameters = signature
+                .type_parameters
+                .iter()
+                .chain(&signature.owner_type_parameters);
+            let bounds = parameters
+                .map(|parameter| {
+                    (
+                        parameter.name.clone(),
+                        nominal_constraint_bounds(signature, parameter),
+                    )
+                })
+                .collect::<HashMap<_, _>>();
+            if !bounds.is_empty() {
+                self.constraint_bounds.insert(start, bounds);
             }
         }
 
@@ -119,6 +307,211 @@ impl<'source> LocalCallables<'source> {
         self.types.contains_key(raw).then(|| raw.to_owned())
     }
 
+    fn qualified(prefix: &str, raw: &str) -> Box<str> {
+        if prefix.is_empty() {
+            raw.into()
+        } else if raw.is_empty() {
+            prefix.into()
+        } else {
+            format!("{prefix}.{raw}").into()
+        }
+    }
+
+    fn build_namespace_lookup(
+        &self,
+        raw: &str,
+        namespace: usize,
+        include_imports: bool,
+    ) -> Vec<Vec<Box<str>>> {
+        if let Some(global) = raw.strip_prefix("global::") {
+            return vec![vec![global.into()]];
+        }
+        let mut groups = Vec::new();
+        let mut scope = Some(namespace);
+        while let Some(index) = scope {
+            let current = &self.namespace_scopes[index];
+            groups.push(vec![Self::qualified(&current.prefix, raw)]);
+            if include_imports && !current.imports.is_empty() {
+                // Directives at one lexical namespace level are equal-priority
+                // candidates. Relative namespace paths are expanded at their
+                // declaration scope, never by a repository basename search.
+                let mut import_scope = Some(index);
+                let mut imported = Vec::new();
+                while let Some(import_index) = import_scope {
+                    let import_context = &self.namespace_scopes[import_index];
+                    for target in &current.imports {
+                        if let Some(global) = target.strip_prefix("global::") {
+                            if import_index == index {
+                                imported.push(Self::qualified(global, raw));
+                            }
+                        } else {
+                            let prefix = Self::qualified(&import_context.prefix, target);
+                            imported.push(Self::qualified(&prefix, raw));
+                        }
+                    }
+                    import_scope = import_context.parent;
+                }
+                imported.sort();
+                imported.dedup();
+                if !imported.is_empty() {
+                    groups.push(imported);
+                }
+            }
+            scope = current.parent;
+        }
+        groups
+    }
+
+    fn namespace_lookup(
+        &self,
+        raw: &str,
+        namespace: usize,
+        include_imports: bool,
+    ) -> Vec<Vec<Box<str>>> {
+        if let Some(global) = raw.strip_prefix("global::") {
+            return vec![vec![global.into()]];
+        }
+        let prefixes = if include_imports {
+            &self.namespace_prefixes[namespace]
+        } else {
+            &self.direct_namespace_prefixes[namespace]
+        };
+        prefixes
+            .iter()
+            .map(|group| {
+                group
+                    .iter()
+                    .map(|prefix| Self::qualified(prefix, raw))
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Only source-authorized namespace/type families enter pass-2 lookup.
+    fn source_type_lookup(
+        &self,
+        raw: &str,
+        receiver: Option<&Symbol>,
+        imports: &rgctl_plugin_api::ImportCallIndex<'_>,
+        at: usize,
+    ) -> Option<Box<rgctl_plugin_api::ReceiverTypeLookup>> {
+        let raw = raw.trim();
+        let raw = raw.split('<').next().unwrap_or(raw).trim();
+        if raw.is_empty() || matches!(raw, "dynamic" | "var") || raw.contains(['[', ']', '?', '('])
+        {
+            return None;
+        }
+        if let Some(global) = raw.strip_prefix("global::") {
+            return Some(Box::new(rgctl_plugin_api::ReceiverTypeLookup {
+                scopes: vec![vec![global.into()]],
+            }));
+        }
+        let (local, suffix) = raw.split_once('.').unwrap_or((raw, ""));
+        let context = receiver
+            .and_then(|receiver| receiver.start_byte)
+            .and_then(|start| self.type_contexts.get(&start));
+        let mut scopes = Vec::new();
+        if let Some(context) = context {
+            for owner in &context.owners {
+                if let Some(nested) = self
+                    .nested_types
+                    .get(owner)
+                    .and_then(|types| types.get(local))
+                {
+                    let nested = if suffix.is_empty() {
+                        nested.clone().into_boxed_str()
+                    } else {
+                        Self::qualified(nested, suffix)
+                    };
+                    // Existing nested declaration QNames may omit outer types.
+                    // This is exact AST ownership, not a basename guess.
+                    scopes.push(vec![nested]);
+                    return Some(Box::new(rgctl_plugin_api::ReceiverTypeLookup { scopes }));
+                }
+                scopes.push(vec![Self::qualified(owner, raw)]);
+            }
+        }
+        if let Some(alias) = imports.select(local, None, u32::try_from(at).ok()?) {
+            let target = self.alias_targets.get(&alias.binding_start)?;
+            let mut namespace = Some(context.map_or(0, |context| context.namespace));
+            while let Some(index) = namespace {
+                if index == target.namespace {
+                    break;
+                }
+                let current = &self.namespace_scopes[index];
+                let count = 1 + usize::from(!current.imports.is_empty());
+                for group in self.namespace_prefixes[index].iter().take(count) {
+                    scopes.push(
+                        group
+                            .iter()
+                            .map(|prefix| Self::qualified(prefix, raw))
+                            .collect(),
+                    );
+                }
+                namespace = current.parent;
+            }
+            if !alias.unresolved {
+                scopes.extend(self.alias_lookup(alias.binding_start, suffix)?.scopes);
+            }
+            return Some(Box::new(rgctl_plugin_api::ReceiverTypeLookup { scopes }));
+        }
+        scopes.extend(self.namespace_lookup(
+            raw,
+            context.map_or(0, |context| context.namespace),
+            true,
+        ));
+        Some(Box::new(rgctl_plugin_api::ReceiverTypeLookup { scopes }))
+    }
+
+    fn alias_lookup(
+        &self,
+        start: u32,
+        suffix: &str,
+    ) -> Option<Box<rgctl_plugin_api::ReceiverTypeLookup>> {
+        let target = self.alias_targets.get(&start)?;
+        let spelling = if suffix.is_empty() {
+            target.spelling.clone()
+        } else {
+            format!("{}.{suffix}", target.spelling)
+        };
+        Some(Box::new(rgctl_plugin_api::ReceiverTypeLookup {
+            scopes: self.namespace_lookup(&spelling, target.namespace, false),
+        }))
+    }
+
+    pub(crate) fn attach_import_call(
+        &self,
+        call: rgctl_plugin_api::ImportCall,
+        relation: &mut Relation,
+    ) {
+        let suffix = call
+            .member
+            .as_deref()
+            .and_then(|member| member.rsplit_once('.'))
+            .map_or("", |(prefix, _)| prefix);
+        if relation
+            .receiver_type_lookup
+            .as_ref()
+            .and_then(|lookup| lookup.scopes.first())
+            .is_some_and(|group| {
+                group.len() == 1 && self.nested_type_names.contains(group[0].as_ref())
+            })
+        {
+            // A lexical nested type hides the namespace alias entirely.
+            return;
+        }
+        if relation.receiver_type_lookup.is_none() {
+            relation.receiver_type_lookup = (!call.unresolved)
+                .then(|| self.alias_lookup(call.binding_start, suffix))
+                .flatten();
+        }
+        relation.call_binding = rgctl_plugin_api::CallBinding::Receiver;
+        relation.dispatch = None;
+        relation.to_identity_discriminator = None;
+        relation.import_call = Some(Box::new(call));
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn annotate_call(
         &self,
         node: Node<'_>,
@@ -126,6 +519,7 @@ impl<'source> LocalCallables<'source> {
         owner: CallOwner<'_>,
         visibility: &rgctl_plugin_api::BindingVisibility<'_>,
         signatures: &crate::signature::Index,
+        imports: &rgctl_plugin_api::ImportCallIndex<'_>,
         relations: &mut [Relation],
     ) {
         let explicit_field = node
@@ -232,27 +626,88 @@ impl<'source> LocalCallables<'source> {
                             .any(|parameter| parameter.name == ty.spelling)
                     });
                     if generic_receiver {
-                        // A declared generic variable is not a nominal source type
-                        // merely because a class has the same spelling.
+                        // A type variable authorizes its declared contract only,
+                        // never a nominal type named T or runtime implementations.
+                        let bounds = owner
+                            .from
+                            .start_byte
+                            .and_then(|start| self.constraint_bounds.get(&start))
+                            .and_then(|parameters| {
+                                binding.and_then(|ty| parameters.get(ty.spelling.as_ref()))
+                            })
+                            .and_then(Option::as_deref);
+                        let contracts = bounds.and_then(|bounds| {
+                            bounds
+                                .iter()
+                                .map(|bound| {
+                                    self.source_type_lookup(
+                                        bound,
+                                        owner.receiver,
+                                        imports,
+                                        node.start_byte(),
+                                    )
+                                    .map(|lookup| *lookup)
+                                })
+                                .collect::<Option<Vec<_>>>()
+                        });
+                        relation.to = method.clone();
                         relation.dispatch = None;
+                        relation.receiver_type_lookup = None;
+                        relation.receiver_type_constraints = None;
+                        if let Some(mut contracts) = contracts {
+                            if contracts.len() == 1 {
+                                relation.receiver_type_lookup = contracts.pop().map(Box::new);
+                            } else if !contracts.is_empty() {
+                                relation.receiver_type_constraints =
+                                    Some(contracts.into_boxed_slice());
+                            }
+                        }
                         relation.to_type_hint = None;
                         relation.to_qualified_hint = None;
                         relation.to_identity_discriminator = None;
-                        relation.indirect_call = true;
+                        relation.indirect_call = false;
                         relation.exact_callable_resolution = true;
                     } else if let Some(ty) = binding
                         .map(|ty| ty.spelling.as_ref())
-                        .or(relation.to_type_hint.as_deref())
-                        && let Some(declared_owner) = self.declared_type(ty, owner.receiver)
+                        .or_else(|| {
+                            visibility
+                                .binding_at(expression, node.start_byte())
+                                .is_none()
+                                .then_some(*expression)
+                                .filter(|name| {
+                                    self.declared_type(name, owner.receiver).is_some()
+                                        || imports
+                                            .select(
+                                                name.split('.').next().unwrap_or(name),
+                                                None,
+                                                u32::try_from(node.start_byte())
+                                                    .unwrap_or(u32::MAX),
+                                            )
+                                            .is_some()
+                                })
+                        })
+                        .or_else(|| {
+                            (!relation.inferred_callable_owner)
+                                .then_some(relation.to_type_hint.as_deref())
+                                .flatten()
+                        })
+                        && let Some(lookup) =
+                            self.source_type_lookup(ty, owner.receiver, imports, node.start_byte())
                     {
-                        relation.to_type_hint = Some(declared_owner.clone());
-                        relation.to_qualified_hint = Some(format!("{declared_owner}.{method}"));
-                        if !self.partial_types.contains(&declared_owner) {
-                            relation.dispatch = Some(Box::new(rgctl_plugin_api::CallDispatch {
-                                kind: rgctl_plugin_api::DispatchKind::Receiver,
-                                owner: declared_owner.into(),
-                                selector: None,
-                            }));
+                        let partial = self
+                            .declared_type(ty, owner.receiver)
+                            .filter(|owner| self.partial_types.contains(owner));
+                        relation.to = method.clone();
+                        // Retain native source hints for extraction consumers;
+                        // the ordered lookup proof alone authorizes the owner.
+                        relation.to_identity_discriminator = None;
+                        relation.dispatch = None;
+                        if let Some(partial) = partial {
+                            relation.call_binding = rgctl_plugin_api::CallBinding::Qualified;
+                            relation.to_qualified_hint = Some(format!("{partial}.{method}"));
+                            relation.receiver_type_lookup = None;
+                        } else {
+                            relation.receiver_type_lookup = Some(lookup);
                         }
                     } else if matches!(*expression, "parent" | "super") {
                         // These are ordinary C# identifiers, not parent-call syntax.
@@ -263,6 +718,53 @@ impl<'source> LocalCallables<'source> {
             }
         }
     }
+}
+
+/// Expand conjunctions such as `T : U` / `U : ILeft, IRight` without
+/// treating a type parameter as a nominal source type named U. Parameter owners
+/// retain lexical scope; a method parameter must not supply a class constraint.
+fn nominal_constraint_bounds(
+    signature: &rgctl_plugin_api::CallableSignature,
+    parameter: &rgctl_plugin_api::SignatureTypeParameter,
+) -> Option<Vec<Box<str>>> {
+    let mut pending = vec![(parameter, 0usize)];
+    let mut expanded = HashSet::new();
+    let mut nominal = Vec::new();
+    while let Some((parameter, depth)) = pending.pop() {
+        if depth > 2048 || parameter.bounds.is_empty() {
+            return None;
+        }
+        if !expanded.insert((parameter.owner.as_ref(), parameter.name.as_ref())) {
+            continue;
+        }
+        for bound in &parameter.bounds {
+            let same_owner = signature
+                .type_parameters
+                .iter()
+                .chain(&signature.owner_type_parameters)
+                .find(|candidate| candidate.name == *bound && candidate.owner == parameter.owner);
+            let inherited = signature
+                .owner_type_parameters
+                .iter()
+                .find(|candidate| candidate.name == *bound);
+            if let Some(parameter) = same_owner.or(inherited) {
+                pending.push((parameter, depth + 1));
+            } else if signature
+                .type_parameters
+                .iter()
+                .any(|candidate| candidate.name == *bound)
+            {
+                // The matching spelling belongs to a different lexical owner.
+                // Missing owner evidence cannot authorize a nominal fallback.
+                return None;
+            } else {
+                nominal.push(bound.clone());
+            }
+        }
+    }
+    nominal.sort_unstable();
+    nominal.dedup();
+    (!nominal.is_empty()).then_some(nominal)
 }
 
 /// Parent selection is authoritative; a later local signature guess may

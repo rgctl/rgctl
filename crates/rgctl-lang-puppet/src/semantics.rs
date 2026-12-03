@@ -1,7 +1,7 @@
 //! puppet ownership and lexical-binding policy. Syntax-specific rules live here.
 use rgctl_plugin_api::{CallNamespace, LanguageSemantics, no_additional_bindings};
 pub(crate) static SEMANTICS: LanguageSemantics = LanguageSemantics {
-    version: 4,
+    version: 5,
     ..LanguageSemantics::new(
         "puppet",
         CallNamespace::NamedCallables,
@@ -9,6 +9,88 @@ pub(crate) static SEMANTICS: LanguageSemantics = LanguageSemantics {
         no_additional_bindings,
     )
 };
+
+/// Identify the function named by an explicit invocation. Inspect only its
+/// callee head: an identifier in the argument list cannot supply a target.
+/// Dot syntax names the same function as a bare call and supplies the left
+/// expression as its implicit first argument; it is not receiver dispatch.
+pub(crate) fn function_name(node: tree_sitter::Node<'_>, source: &[u8]) -> Option<String> {
+    let mut cursor = node.walk();
+    let mut head = node
+        .named_children(&mut cursor)
+        .find(|child| !child.is_extra())?;
+    for _ in 0..2048 {
+        match head.kind() {
+            "identifier" | "class_identifier" => {
+                let name = head.utf8_text(source).ok()?;
+                return (!name.starts_with('$')).then(|| name.to_owned());
+            }
+            "expression" | "parenthesized_expression" => {
+                let mut cursor = head.walk();
+                let mut children = head
+                    .named_children(&mut cursor)
+                    .filter(|child| !child.is_extra());
+                let inner = children.next()?;
+                if children.next().is_some() {
+                    return None;
+                }
+                head = inner;
+            }
+            "field_expression" => {
+                let mut cursor = head.walk();
+                head = head
+                    .named_children(&mut cursor)
+                    .filter(|child| !child.is_extra())
+                    .last()?;
+                if !matches!(head.kind(), "identifier" | "class_identifier") {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// Bare Puppet declarations retain file-qualified graph identities. Preserve
+/// that identity when the actual source spelling proves a global function;
+/// namespaced homonyms and synthetic class CFG hosts are not candidates.
+pub(crate) fn bind_global_functions(
+    symbols: &[rgctl_plugin_api::Symbol],
+    relations: &mut [rgctl_plugin_api::Relation],
+) {
+    use rgctl_plugin_api::{CallBinding, RelationType, SymbolType};
+    let mut globals = std::collections::HashMap::new();
+    for symbol in symbols {
+        if symbol.symbol_type != SymbolType::Function
+            || symbol.name.contains("::")
+            || symbol
+                .qualified_name
+                .as_deref()
+                .is_some_and(|name| name.starts_with("cfg:"))
+        {
+            continue;
+        }
+        globals
+            .entry(symbol.name.as_str())
+            .and_modify(|candidate| *candidate = None)
+            .or_insert(Some(symbol));
+    }
+    for relation in relations {
+        if relation.relation_type != RelationType::Calls
+            || relation.call_binding != CallBinding::Named
+            || relation.to.contains("::")
+        {
+            continue;
+        }
+        let Some(Some(target)) = globals.get(relation.to.as_str()) else {
+            continue;
+        };
+        relation.to_qualified_hint = target.qualified_name.clone();
+        relation.to_qualified_hint_origin = target.qualified_name_origin;
+        relation.call_binding = CallBinding::Qualified;
+    }
+}
 
 /// Resource identity is the declared type and title, not a statement ordinal.
 pub(crate) fn resource_name(resource_type: &str, title: &str) -> String {

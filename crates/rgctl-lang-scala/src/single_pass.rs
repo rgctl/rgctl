@@ -119,7 +119,7 @@ fn dispatch() -> &'static KindDispatchTable {
 struct PendingCall<'a> {
     node: Node<'a>,
     from_symbol_idx: usize,
-    object_receiver: Option<(usize, Node<'a>)>,
+    object_receiver: Option<(Option<usize>, Node<'a>)>,
     dispatch: Option<CallDispatch>,
 }
 
@@ -842,7 +842,7 @@ pub fn extract_all_single_pass(
         let Some(from_fn) = ctx.symbols.get(pending.from_symbol_idx) else {
             continue;
         };
-        push_call_relation_from_indexed(
+        push_call_relation_from_indexed_with_binding(
             pending.node,
             source,
             file_path,
@@ -850,6 +850,7 @@ pub fn extract_all_single_pass(
             &call_file_index,
             from_fn,
             "scala",
+            crate::semantics::call_binding(pending.node),
             &mut relations,
         );
         if let Some(binding) = pending.object_receiver {

@@ -2,9 +2,9 @@
 
 use crate::single_pass::{extract_all_single_pass, puppet_ast_handlers};
 use rgctl_plugin_api::{
-    AstHandlerTable, ComplexityMetrics, Error, ExtractAllResult, Field, LanguagePlugin, Parameter,
-    Relation, RelationType, Result, SourceLocation, Symbol, SymbolType, complexity_from_metadata,
-    parse_with_pool,
+    AstHandlerTable, CallBinding, ComplexityMetrics, Error, ExtractAllResult, Field,
+    LanguagePlugin, Parameter, Relation, RelationType, Result, SourceLocation, Symbol, SymbolType,
+    complexity_from_metadata, parse_with_pool,
 };
 use rgctl_plugin_helpers::{ComplexityCalculator, record_symbol_spans};
 use std::borrow::Cow;
@@ -720,16 +720,9 @@ impl PuppetPlugin {
                 let _ = stmts;
             }
             "function_call" => {
-                // First identifier-like child is callee
-                let mut callee = None;
-                let mut c = node.walk();
-                for child in node.children(&mut c) {
-                    if matches!(child.kind(), "identifier" | "class_identifier") {
-                        callee = Self::ident_text(child, source);
-                        break;
-                    }
-                }
-                if let Some(to) = callee {
+                // A chained Puppet call is a named function invocation whose
+                // first argument is the expression before the dot.
+                if let Some(to) = crate::semantics::function_name(node, source) {
                     let mut meta = serde_json::json!({ "language": "puppet" });
                     if to == "lookup" || to == "hiera" || to == "hiera_hash" {
                         meta["unresolved"] = serde_json::Value::Bool(true);
@@ -740,6 +733,12 @@ impl PuppetPlugin {
                         relation_type: RelationType::Calls,
                         location: Self::loc(node, file_path),
                         metadata: meta,
+                        call_binding: if to.contains("::") {
+                            CallBinding::Qualified
+                        } else {
+                            CallBinding::Named
+                        },
+                        language: Some("puppet".into()),
                         to_qualified_hint: Some(to.clone()),
                         to_type_hint: Some("function".to_string()),
                         ..Default::default()

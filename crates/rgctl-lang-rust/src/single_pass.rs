@@ -566,7 +566,7 @@ pub fn extract_all_single_pass(
         let Some(from_fn) = ctx.symbols.get(pending.from_symbol_idx) else {
             continue;
         };
-        push_call_relation_from_indexed(
+        push_call_relation_from_indexed_with_binding(
             pending.node,
             source,
             file_path,
@@ -574,6 +574,7 @@ pub fn extract_all_single_pass(
             &call_file_index,
             from_fn,
             "rust",
+            crate::dispatch::DispatchIndex::call_binding(pending.node),
             &mut relations,
         );
         crate::semantics::annotate_import_call(
@@ -601,6 +602,7 @@ pub fn extract_all_single_pass(
             pending.node,
             source,
             from_fn,
+            &visibility,
             &mut relations[identity_relation_start..],
         );
     }

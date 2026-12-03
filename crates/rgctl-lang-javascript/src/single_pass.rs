@@ -471,8 +471,10 @@ pub fn extract_all_single_pass_in_repo(
     );
     let values = lexical_targets.value_visibility();
     lexical_targets.apply(file_path, &result.symbols, &mut result.relations);
+    let receivers = crate::semantics::ReceiverTargets::new(root, source, &result.symbols, &values);
     let import_index = rgctl_plugin_api::ImportCallIndex::new(&result.symbols);
     for (node, range) in import_call_sites {
+        receivers.annotate(node, source, &values, &mut result.relations[range.clone()]);
         crate::semantics::annotate_import_call(
             node,
             source,

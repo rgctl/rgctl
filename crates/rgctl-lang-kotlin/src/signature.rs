@@ -3,7 +3,10 @@ use rgctl_plugin_api::{
     BindingVisibility, CallSignature, CallableSignature, Relation, RelationType, SignatureArgument,
     SignatureParameter, SignatureTypeParameter, Symbol, TypeEvidence,
 };
-use std::collections::HashMap;
+use std::{
+    cell::RefCell,
+    collections::{HashMap, HashSet},
+};
 use tree_sitter::Node;
 
 const KOTLIN: bool = true;
@@ -245,10 +248,95 @@ pub(crate) fn declaration(
     })
 }
 
+/// Canonical nominal receiver names are shared by declaration and invocation
+/// facts. Unknown generic arguments stay textual rather than guessing subtyping.
+fn canonical_type(
+    raw: &str,
+    types: &HashMap<String, Option<String>>,
+    imports: &HashMap<String, String>,
+    package: Option<&str>,
+) -> String {
+    let raw: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
+    let split = raw.find(['<', '?']).unwrap_or(raw.len());
+    let (base, suffix) = raw.split_at(split);
+    let nominal = if let Some(known) = types
+        .get(base)
+        .and_then(Option::as_ref)
+        .or_else(|| imports.get(base))
+    {
+        known.clone()
+    } else if matches!(
+        base,
+        "String"
+            | "CharSequence"
+            | "Int"
+            | "Long"
+            | "Short"
+            | "Byte"
+            | "Char"
+            | "Boolean"
+            | "Float"
+            | "Double"
+            | "Any"
+            | "Unit"
+            | "Nothing"
+    ) {
+        format!("kotlin.{base}")
+    } else if base.contains('.') || package.is_none_or(str::is_empty) {
+        base.to_owned()
+    } else {
+        format!("{}.{base}", package.unwrap_or_default())
+    };
+    format!("{nominal}{suffix}")
+}
+
+pub(crate) fn qualify_extensions(symbols: &mut [Symbol], package: Option<&str>) {
+    let types = symbols
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.symbol_type,
+                rgctl_plugin_api::SymbolType::Class
+                    | rgctl_plugin_api::SymbolType::Interface
+                    | rgctl_plugin_api::SymbolType::Enum
+            )
+        })
+        .filter_map(|s| {
+            s.qualified_name
+                .as_ref()
+                .map(|q| (s.name.clone(), Some(q.clone())))
+        })
+        .collect();
+    let imports = symbols
+        .iter()
+        .filter_map(|s| {
+            s.import_binding
+                .as_deref()
+                .map(|b| (b.local.to_string(), b.target.to_string()))
+        })
+        .collect();
+    for symbol in symbols {
+        if let Some(raw) = symbol.extension_receiver_type.as_deref() {
+            symbol.extension_receiver_type =
+                Some(canonical_type(raw, &types, &imports, package).into());
+        }
+    }
+}
+
+type ScopedExtension = (usize, usize, String);
+type ExtensionIndex = HashMap<(String, String), Vec<ScopedExtension>>;
+
 /// Header-token index built once per file; a winning shadow binder cannot inherit
 /// the type of an outer parameter merely because its spelling is the same.
 pub(crate) struct Index {
     parameters: HashMap<(usize, usize), TypeEvidence>,
+    types: HashMap<String, Option<String>>,
+    extensions: ExtensionIndex,
+    imports: HashMap<String, String>,
+    package: Option<String>,
+    members: HashSet<(String, String)>,
+    bases: HashMap<String, Vec<String>>,
+    member_cache: RefCell<HashMap<(String, String), bool>>,
 }
 impl Index {
     pub(crate) fn new(root: Node<'_>, source: &[u8], symbols: &[Symbol]) -> Self {
@@ -256,11 +344,147 @@ impl Index {
             .iter()
             .filter_map(|s| Some(((s.start_byte? as usize, s.end_byte? as usize), s)))
             .collect();
+        let mut types = HashMap::new();
+        let mut imports = HashMap::new();
+        for symbol in symbols {
+            if matches!(
+                symbol.symbol_type,
+                rgctl_plugin_api::SymbolType::Class
+                    | rgctl_plugin_api::SymbolType::Interface
+                    | rgctl_plugin_api::SymbolType::Enum
+            ) {
+                if let Some(qualified) = &symbol.qualified_name {
+                    for name in [&symbol.name, qualified] {
+                        types
+                            .entry(name.clone())
+                            .and_modify(|value: &mut Option<String>| {
+                                if value.as_ref() != Some(qualified) {
+                                    *value = None;
+                                }
+                            })
+                            .or_insert_with(|| Some(qualified.clone()));
+                    }
+                }
+            }
+            if let Some(binding) = symbol.import_binding.as_deref() {
+                imports.insert(binding.local.to_string(), binding.target.to_string());
+            }
+        }
+        let package = child(root, "package_header")
+            .and_then(|n| n.named_child(0))
+            .and_then(|n| n.utf8_text(source).ok())
+            .map(str::to_owned);
+        let members = symbols
+            .iter()
+            .filter(|s| s.extension_receiver_type.is_none())
+            .filter_map(|s| {
+                s.qualified_name
+                    .as_deref()
+                    .and_then(|q| q.rsplit_once('.'))
+                    .map(|(owner, selector)| (owner.to_owned(), selector.to_owned()))
+            })
+            .collect();
+        let mut bases = HashMap::new();
+        let mut extensions = HashMap::new();
         let mut parameters_index = HashMap::new();
         let mut stack = vec![(root, 0usize)];
         while let Some((node, depth)) = stack.pop() {
             if depth > 2048 {
                 continue;
+            }
+            if node.kind() == "delegation_specifier" {
+                let mut parent = node.parent();
+                for _ in 0..2048 {
+                    let Some(ancestor) = parent else { break };
+                    if ancestor.kind() == "class_declaration" {
+                        if let Some(owner) = owners
+                            .get(&(ancestor.start_byte(), ancestor.end_byte()))
+                            .and_then(|s| s.qualified_name.as_ref())
+                        {
+                            let mut pending = vec![(node, 0)];
+                            while let Some((part, depth)) = pending.pop() {
+                                if depth > 2048 {
+                                    continue;
+                                }
+                                if part.kind() == "user_type" {
+                                    if let Ok(raw) = part.utf8_text(source) {
+                                        let base = canonical_type(
+                                            raw,
+                                            &types,
+                                            &imports,
+                                            package.as_deref(),
+                                        );
+                                        bases
+                                            .entry(owner.clone())
+                                            .or_insert_with(Vec::new)
+                                            .push(base);
+                                    }
+                                    continue;
+                                }
+                                let mut cursor = part.walk();
+                                pending.extend(
+                                    part.named_children(&mut cursor).map(|n| (n, depth + 1)),
+                                );
+                            }
+                        }
+                        break;
+                    }
+                    parent = ancestor.parent();
+                }
+            }
+            if node.kind() == "function_declaration" {
+                if let (Some(name), Some(symbol)) = (
+                    node.child_by_field_name("name"),
+                    owners.get(&(node.start_byte(), node.end_byte())),
+                ) {
+                    let mut cursor = node.walk();
+                    if let Some(receiver) = node.named_children(&mut cursor).find(|n| {
+                        n.end_byte() < name.start_byte()
+                            && matches!(n.kind(), "user_type" | "nullable_type")
+                    }) {
+                        if let (Ok(receiver), Some(qualified)) =
+                            (receiver.utf8_text(source), symbol.qualified_name.as_ref())
+                        {
+                            let key = (
+                                canonical_type(
+                                    receiver.trim(),
+                                    &types,
+                                    &imports,
+                                    package.as_deref(),
+                                ),
+                                symbol.name.clone(),
+                            );
+                            // Local and member extensions require their lexical
+                            // dispatch scope. They cannot become file-wide
+                            // candidates merely because the receiver matches.
+                            let mut scope = node.parent();
+                            for _ in 0..2048 {
+                                let Some(current) = scope else { break };
+                                if matches!(
+                                    current.kind(),
+                                    "source_file"
+                                        | "program"
+                                        | "class_body"
+                                        | "enum_class_body"
+                                        | "block"
+                                ) {
+                                    let start = if current.kind() == "block" {
+                                        node.start_byte()
+                                    } else {
+                                        current.start_byte()
+                                    };
+                                    extensions.entry(key).or_insert_with(Vec::new).push((
+                                        start,
+                                        current.end_byte(),
+                                        qualified.clone(),
+                                    ));
+                                    break;
+                                }
+                                scope = current.parent();
+                            }
+                        }
+                    }
+                }
             }
             if let Some(signature) = owners
                 .get(&(node.start_byte(), node.end_byte()))
@@ -291,6 +515,13 @@ impl Index {
         let _ = source;
         Self {
             parameters: parameters_index,
+            types,
+            extensions,
+            imports,
+            package,
+            members,
+            bases,
+            member_cache: RefCell::new(HashMap::new()),
         }
     }
     fn expression(
@@ -366,6 +597,198 @@ impl Index {
         };
         Some(evidence(ty, vars))
     }
+    fn has_member(&self, owner: &str, selector: &str) -> bool {
+        let key = (owner.to_owned(), selector.to_owned());
+        if let Some(found) = self.member_cache.borrow().get(&key) {
+            return *found;
+        }
+        let mut pending = vec![owner];
+        let mut seen = HashSet::new();
+        while let Some(owner) = pending.pop() {
+            if !seen.insert(owner) {
+                continue;
+            }
+            if self
+                .members
+                .contains(&(owner.to_owned(), selector.to_owned()))
+            {
+                self.member_cache.borrow_mut().insert(key, true);
+                return true;
+            }
+            if let Some(bases) = self.bases.get(owner) {
+                pending.extend(bases.iter().map(String::as_str));
+            }
+        }
+        self.member_cache.borrow_mut().insert(key, false);
+        false
+    }
+
+    /// Member syntax enters extraction without selector preselection. Only a
+    /// visible parameter type, applicable extension, or written namespace path
+    /// can authorize its eventual declaration family.
+    pub(crate) fn binding(node: Node<'_>) -> rgctl_plugin_api::CallBinding {
+        if node
+            .named_child(0)
+            .is_some_and(|n| n.kind() == "navigation_expression")
+        {
+            rgctl_plugin_api::CallBinding::Receiver
+        } else {
+            rgctl_plugin_api::CallBinding::Named
+        }
+    }
+
+    pub(crate) fn receiver(
+        &self,
+        node: Node<'_>,
+        source: &[u8],
+        owner: &Symbol,
+        visibility: &BindingVisibility<'_>,
+        relations: &mut [Relation],
+    ) {
+        use rgctl_plugin_api::{CallBinding, CallDispatch, DispatchKind, QualifiedNameOrigin};
+        let Some(navigation) = node
+            .named_child(0)
+            .filter(|n| n.kind() == "navigation_expression")
+        else {
+            return;
+        };
+        let (Some(receiver), Some(selector)) = (
+            navigation.named_child(0),
+            navigation.named_child(navigation.named_child_count().saturating_sub(1)),
+        ) else {
+            return;
+        };
+        let (Ok(receiver_text), Ok(selector_text)) =
+            (receiver.utf8_text(source), selector.utf8_text(source))
+        else {
+            return;
+        };
+        let receiver_text = receiver_text.trim();
+        let selector_text = selector_text.trim();
+        let vars: Vec<_> = owner
+            .callable_signature
+            .as_deref()
+            .map(|s| {
+                s.type_parameters
+                    .iter()
+                    .chain(&s.owner_type_parameters)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let ty = self.expression(receiver, source, visibility, &vars);
+        let bound = ty
+            .as_ref()
+            .and_then(|ty| ty.type_parameters.iter().find(|p| p.name == ty.spelling))
+            .and_then(|p| (p.bounds.len() == 1).then(|| p.bounds[0].as_ref()));
+        let nominal = ty.as_ref().map(|ty| bound.unwrap_or(ty.spelling.as_ref()));
+        let lexical_type = owner
+            .qualified_name
+            .as_deref()
+            .and_then(|name| name.rsplit_once('.'))
+            .map(|(parent, _)| parent)
+            .filter(|parent| self.types.get(*parent).and_then(Option::as_deref).is_some());
+        let canonical_receiver = nominal
+            .map(|name| canonical_type(name, &self.types, &self.imports, self.package.as_deref()));
+        // These Any contracts are members of every Kotlin value type;
+        // an imported extension cannot replace them.
+        let builtin_member = matches!(selector_text, "toString" | "hashCode" | "equals");
+        let declared_owner = nominal
+            .and_then(|name| {
+                self.types
+                    .get(name)
+                    .and_then(Option::as_deref)
+                    .or_else(|| self.imports.get(name).map(String::as_str))
+            })
+            .or_else(|| {
+                builtin_member
+                    .then_some(canonical_receiver.as_deref())
+                    .flatten()
+            })
+            .or_else(|| {
+                matches!(receiver_text, "this" | "super")
+                    .then_some(lexical_type)
+                    .flatten()
+            });
+        let extension = canonical_receiver.as_deref().and_then(|name| {
+            let candidates = self
+                .extensions
+                .get(&(name.to_owned(), selector_text.to_owned()))?;
+            let visible = |entry: &&(usize, usize, String)| {
+                entry.0 <= node.start_byte() && node.end_byte() <= entry.1
+            };
+            let selected = candidates
+                .iter()
+                .filter(visible)
+                .min_by_key(|entry| entry.1 - entry.0)?;
+            candidates
+                .iter()
+                .filter(visible)
+                .filter(|entry| entry.1 - entry.0 == selected.1 - selected.0)
+                .all(|entry| entry.2 == selected.2)
+                .then_some(selected.2.as_str())
+        });
+        for relation in relations
+            .iter_mut()
+            .filter(|r| r.relation_type == RelationType::Calls)
+        {
+            relation.call_binding = CallBinding::Receiver;
+            relation.to_identity_discriminator = None;
+            relation.inferred_callable_owner = false;
+            let extension_target = extension.or_else(|| {
+                nominal.and_then(|_| self.imports.get(selector_text).map(String::as_str))
+            });
+            let has_member = builtin_member
+                || declared_owner.is_some_and(|owner| self.has_member(owner, selector_text));
+            if let Some(owner) = declared_owner.filter(|_| has_member || extension_target.is_none())
+            {
+                relation.dispatch = Some(Box::new(CallDispatch {
+                    kind: if receiver_text == "super" {
+                        DispatchKind::Parent
+                    } else if receiver_text == "this" {
+                        DispatchKind::SelfReceiver
+                    } else {
+                        DispatchKind::Receiver
+                    },
+                    owner: owner.into(),
+                    selector: None,
+                }));
+                relation.to = selector_text.to_owned();
+                relation.to_qualified_hint = Some(format!("{owner}.{selector_text}"));
+                relation.to_type_hint = Some(owner.to_owned());
+            } else if let Some(target) = extension_target {
+                // The imported family is provisional. Shared resolution must
+                // prove an extension declaration with this receiver signature.
+                relation.extension_receiver_type = canonical_receiver.as_deref().map(Into::into);
+                // Keep the declared owner so the shared hierarchy can give
+                // cross-file inherited members priority over this extension.
+                relation.dispatch = declared_owner.map(|owner| {
+                    Box::new(CallDispatch {
+                        kind: DispatchKind::Receiver,
+                        owner: owner.into(),
+                        selector: None,
+                    })
+                });
+                relation.call_binding = CallBinding::Qualified;
+                relation.to = selector_text.to_owned();
+                relation.to_qualified_hint = Some(target.to_owned());
+                relation.to_qualified_hint_origin = QualifiedNameOrigin::Native;
+                relation.to_type_hint = None;
+            } else if ty.is_none()
+                && !visibility.contains(receiver_text, receiver.start_byte())
+                && !matches!(receiver_text, "this" | "super")
+            {
+                // No value binding exists: Kotlin's explicit package/type path
+                // retains the whole written path and never drops its prefix.
+                let target = navigation.utf8_text(source).unwrap_or("").trim();
+                relation.call_binding = CallBinding::Qualified;
+                relation.to = target.to_owned();
+                relation.to_qualified_hint = Some(target.to_owned());
+                relation.to_qualified_hint_origin = QualifiedNameOrigin::Native;
+            }
+        }
+    }
+
     pub(crate) fn annotate(
         &self,
         node: Node<'_>,

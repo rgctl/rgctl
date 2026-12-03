@@ -182,9 +182,9 @@ impl CppPlugin {
         initial_scope: Option<String>,
     ) -> Result<()> {
         const MAX_DEPTH: usize = 2048;
-        let mut stack = vec![(root, 0usize, initial_scope, None::<usize>)];
+        let mut stack = vec![(root, 0usize, initial_scope, None::<std::rc::Rc<str>>)];
 
-        while let Some((node, depth, scope, owner)) = stack.pop() {
+        while let Some((node, depth, scope, import_owner)) = stack.pop() {
             if depth > MAX_DEPTH {
                 tracing::warn!(
                     file = %file_path,
@@ -350,50 +350,27 @@ impl CppPlugin {
                 _ => {}
             }
 
-            let binding_owner = owner
-                .and_then(|index| symbols.get(index))
-                .map(|symbol| {
-                    let mut name = symbol
-                        .qualified_name
-                        .as_deref()
-                        .unwrap_or(&symbol.name)
-                        .to_owned();
-                    if let Some(identity) = symbol
-                        .identity_discriminator_str()
-                        .filter(|identity| !identity.is_empty())
-                    {
-                        name.push('\u{1f}');
-                        name.push_str(identity);
-                    }
-                    name.into_boxed_str()
-                })
-                .or_else(|| {
-                    active_scope
-                        .filter(|scope| !scope.is_empty())
-                        .map(Into::into)
-                });
             for symbol in &mut symbols[first_symbol..] {
                 if let Some(binding) = symbol.import_binding.as_mut() {
-                    binding.scope_owner = binding_owner.clone();
+                    binding.scope_owner = import_owner.as_deref().map(Into::into);
                 }
             }
-            let child_owner = (first_symbol..symbols.len())
-                .rev()
-                .find(|&index| {
-                    matches!(
-                        symbols[index].symbol_type,
-                        SymbolType::Function
-                            | SymbolType::Method
-                            | SymbolType::Class
-                            | SymbolType::Struct
-                            | SymbolType::Enum
-                    )
-                })
-                .or(owner);
+            let child_import_owner = crate::semantics::child_import_owner(
+                import_owner.as_deref(),
+                node,
+                source,
+                symbols.get(first_symbol),
+            )
+            .or(import_owner);
             let mut cursor = node.walk();
             let children: Vec<Node> = node.children(&mut cursor).collect();
             for child in children.into_iter().rev() {
-                stack.push((child, depth + 1, child_scope.clone(), child_owner));
+                stack.push((
+                    child,
+                    depth + 1,
+                    child_scope.clone(),
+                    child_import_owner.clone(),
+                ));
             }
         }
         Ok(())

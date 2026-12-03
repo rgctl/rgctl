@@ -334,6 +334,7 @@ pub fn extract_all_single_pass(
     relations.retain(|relation| resource_types.retain(relation));
 
     plugin.maybe_module_from_metadata(file_path, &mut ctx.symbols, &mut relations);
+    crate::semantics::bind_global_functions(&ctx.symbols, &mut relations);
     rgctl_plugin_helpers::callable_identity::finish(
         rgctl_plugin_helpers::callable_identity::Policy::Puppet,
         &mut ctx.symbols,

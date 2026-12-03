@@ -1,5 +1,8 @@
 //! Rust source dispatch facts; declaration identities remain owned by the identity helper.
-use rgctl_plugin_api::{CallDispatch, DispatchKind, Relation, RelationType, Symbol, SymbolType};
+use rgctl_plugin_api::{
+    BindingVisibility, CallBinding, CallDispatch, DispatchKind, Relation, RelationType, Symbol,
+    SymbolType,
+};
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
@@ -22,6 +25,7 @@ pub(crate) struct DispatchIndex<'source> {
     type_visibility: Option<rgctl_plugin_api::BindingVisibility<'source>>,
     declared_types: HashMap<(usize, usize), Option<Box<str>>>,
     generic_tokens: HashSet<(usize, usize)>,
+    value_types: HashMap<(usize, usize), (Box<str>, usize)>,
     scopes: HashMap<u32, CallableScope>,
     inherent: HashMap<Box<str>, HashMap<Box<str>, Option<ExactTarget>>>,
     methods: HashMap<Box<str>, HashSet<Box<str>>>,
@@ -181,6 +185,24 @@ impl<'source> DispatchIndex<'source> {
                     owner.end_byte(),
                 );
             }
+            if matches!(node.kind(), "parameter" | "let_declaration")
+                && let Some(pattern) = node.child_by_field_name("pattern")
+                && let Some(identifier) = Self::plain_binding(pattern)
+            {
+                let ty = node.child_by_field_name("type").or_else(|| {
+                    node.child_by_field_name("value")
+                        .filter(|value| value.kind() == "struct_expression")
+                        .and_then(|value| value.child_by_field_name("name"))
+                });
+                if let Some(ty) = ty.and_then(Self::receiver_type_node)
+                    && let Ok(spelling) = ty.utf8_text(source)
+                {
+                    index.value_types.insert(
+                        (identifier.start_byte(), identifier.end_byte()),
+                        (spelling.into(), ty.start_byte()),
+                    );
+                }
+            }
             if matches!(node.kind(), "function_item" | "function_signature_item") {
                 if let Some(symbol) = u32::try_from(node.start_byte())
                     .ok()
@@ -329,11 +351,122 @@ impl<'source> DispatchIndex<'source> {
             .unwrap_or(Receiver::Unknown)
     }
 
+    fn plain_binding(mut pattern: Node<'_>) -> Option<Node<'_>> {
+        for _ in 0..MAX_DEPTH {
+            match pattern.kind() {
+                "identifier" => return Some(pattern),
+                "mut_pattern" | "ref_pattern" | "reference_pattern" => {
+                    pattern = pattern.named_child(0)?;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn receiver_type_node(mut ty: Node<'_>) -> Option<Node<'_>> {
+        for _ in 0..MAX_DEPTH {
+            if matches!(ty.kind(), "reference_type" | "generic_type") {
+                ty = ty.child_by_field_name("type")?;
+            } else {
+                return Some(ty);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn call_binding(call: Node<'_>) -> CallBinding {
+        let Some(mut function) = call.child_by_field_name("function") else {
+            return CallBinding::Named;
+        };
+        for _ in 0..MAX_DEPTH {
+            if function.kind() != "generic_function" {
+                return if function.kind() == "field_expression" {
+                    CallBinding::Receiver
+                } else {
+                    CallBinding::Named
+                };
+            }
+            let Some(inner) = function.child_by_field_name("function") else {
+                break;
+            };
+            function = inner;
+        }
+        CallBinding::Unresolved
+    }
+
+    fn annotate_dot(
+        &self,
+        function: Node<'_>,
+        source: &[u8],
+        from: &Symbol,
+        visibility: &BindingVisibility<'_>,
+        relations: &mut [Relation],
+    ) {
+        let Some(method) = function
+            .child_by_field_name("field")
+            .and_then(|field| field.utf8_text(source).ok())
+        else {
+            return;
+        };
+        let receiver = function.child_by_field_name("value").and_then(|value| {
+            let spelling = value.utf8_text(source).ok()?;
+            if value.kind() == "self" {
+                return from.dispatch_owner.clone().map(Receiver::Concrete);
+            }
+            if value.kind() != "identifier" {
+                return None;
+            }
+            let binding = visibility.binding_at(spelling, function.start_byte())?;
+            // Bound-but-untyped locals deliberately mask outer parameter types.
+            let token = binding.identifier?;
+            let (ty, at) = self.value_types.get(&token)?;
+            Some(self.receiver_type(ty, from, *at))
+        });
+        let owner = match receiver {
+            Some(Receiver::Concrete(owner)) => Some(owner),
+            Some(Receiver::Generic(bounds)) => {
+                let mut targets = bounds.into_iter().filter(|owner| {
+                    self.methods
+                        .get(owner.as_ref())
+                        .is_some_and(|methods| methods.contains(method))
+                });
+                let first = targets.next();
+                if targets.next().is_none() {
+                    first
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        for relation in relations
+            .iter_mut()
+            .filter(|relation| relation.relation_type == RelationType::Calls)
+        {
+            relation.call_binding = CallBinding::Receiver;
+            relation.to = method.into();
+            relation.to_identity_discriminator = None;
+            relation.to_qualified_hint = None;
+            relation.lexical_callable_target = false;
+            relation.inferred_callable_owner = false;
+            relation.indirect_call = false;
+            relation.dispatch = owner.as_ref().map(|owner| {
+                Box::new(CallDispatch {
+                    kind: DispatchKind::Receiver,
+                    owner: owner.clone(),
+                    selector: None,
+                })
+            });
+        }
+    }
+
     pub(crate) fn annotate(
         &self,
         call: Node<'_>,
         source: &[u8],
         from: &Symbol,
+        visibility: &BindingVisibility<'_>,
         relations: &mut [Relation],
     ) {
         let Some(mut function) = call.child_by_field_name("function") else {
@@ -347,6 +480,10 @@ impl<'source> DispatchIndex<'source> {
                 return;
             };
             function = inner;
+        }
+        if function.kind() == "field_expression" {
+            self.annotate_dot(function, source, from, visibility, relations);
+            return;
         }
         if function.kind() != "scoped_identifier" {
             return;

@@ -1,7 +1,7 @@
 //! elixir ownership and lexical-binding policy. Syntax-specific rules live here.
 use rgctl_plugin_api::{CallNamespace, LanguageSemantics, no_additional_bindings};
 pub(crate) static SEMANTICS: LanguageSemantics = LanguageSemantics {
-    version: 4,
+    version: 5,
     signature_matcher: Some(match_signature),
     ..LanguageSemantics::new(
         "elixir",

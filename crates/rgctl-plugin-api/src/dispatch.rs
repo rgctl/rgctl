@@ -107,3 +107,32 @@ pub struct CallDispatch {
     /// Qualified selected base/trait for NamedParent or TraitImplementation.
     pub selector: Option<Box<str>>,
 }
+
+/// Language-owned authorization for resolving one source call.
+/// Written member syntax is not evidence that a same-named free declaration is
+/// its target. Proven owners use `CallDispatch`; proven qualified bindings keep
+/// their full declaration family instead of falling back to a bare selector.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CallBinding {
+    /// A language-authorized named function/static/module lookup.
+    #[default]
+    Named,
+    /// A member call; requires declared receiver or exact lexical binding proof.
+    Receiver,
+    /// A source-proven qualified declaration family; no bare-name fallback.
+    Qualified,
+    /// Invocation evidence is retained, but no named target is authorized.
+    Unresolved,
+}
+impl CallBinding {
+    pub fn is_named(&self) -> bool {
+        *self == Self::Named
+    }
+}
+
+/// Language-owned nominal type lookup scopes, ordered from nearest to farthest.
+/// Names within a scope have equal priority; ambiguity is preserved in pass 2.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReceiverTypeLookup {
+    pub scopes: Vec<Vec<Box<str>>>,
+}

@@ -1,8 +1,8 @@
 //! Shared helpers for extracting `Calls` relations from tree-sitter ASTs.
 
 use crate::{
-    QualifiedNameOrigin, Relation, RelationType, ScopeStack, SourceLocation, Symbol, SymbolType,
-    intern_language_cow,
+    CallBinding, QualifiedNameOrigin, Relation, RelationType, ScopeStack, SourceLocation, Symbol,
+    SymbolType, intern_language_cow,
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -425,7 +425,16 @@ pub fn push_call_relation_from(
     relations: &mut Vec<Relation>,
 ) {
     push_call_relation_from_opt_index(
-        node, source, file_path, symbols, None, from_fn, language, None, relations,
+        node,
+        source,
+        file_path,
+        symbols,
+        None,
+        from_fn,
+        language,
+        None,
+        CallBinding::Named,
+        relations,
     );
 }
 
@@ -450,6 +459,7 @@ pub fn push_call_relation_from_indexed(
         from_fn,
         language,
         None,
+        CallBinding::Named,
         relations,
     );
 }
@@ -477,6 +487,62 @@ pub fn push_call_relation_from_indexed_head(
         from_fn,
         language,
         Some(head),
+        CallBinding::Named,
+        relations,
+    );
+}
+
+/// Emit a call after the language adapter classified its binding intent.
+#[allow(clippy::too_many_arguments)]
+pub fn push_call_relation_from_indexed_with_binding(
+    node: Node,
+    source: &[u8],
+    file_path: &Path,
+    symbols: &[Symbol],
+    file_index: &CallFileIndex<'_>,
+    from_fn: &Symbol,
+    language: &str,
+    binding: CallBinding,
+    relations: &mut Vec<Relation>,
+) {
+    push_call_relation_from_opt_index(
+        node,
+        source,
+        file_path,
+        symbols,
+        Some(file_index),
+        from_fn,
+        language,
+        None,
+        binding,
+        relations,
+    );
+}
+
+/// Retain an adapter-selected callable head without guessing a member target.
+#[allow(clippy::too_many_arguments)]
+pub fn push_call_relation_from_indexed_head_with_binding(
+    node: Node,
+    source: &[u8],
+    file_path: &Path,
+    symbols: &[Symbol],
+    file_index: &CallFileIndex<'_>,
+    from_fn: &Symbol,
+    language: &str,
+    head: (Node<'_>, bool),
+    binding: CallBinding,
+    relations: &mut Vec<Relation>,
+) {
+    push_call_relation_from_opt_index(
+        node,
+        source,
+        file_path,
+        symbols,
+        Some(file_index),
+        from_fn,
+        language,
+        Some(head),
+        binding,
         relations,
     );
 }
@@ -491,6 +557,7 @@ fn push_call_relation_from_opt_index(
     from_fn: &Symbol,
     language: &str,
     head: Option<(Node<'_>, bool)>,
+    binding: CallBinding,
     relations: &mut Vec<Relation>,
 ) {
     let callee = head
@@ -637,7 +704,7 @@ fn push_call_relation_from_opt_index(
     // Prefer a unique same-file match unless an MRO type hint points to a different owner
     // (otherwise an unrelated `Other.save` in the same file would hijack `this.save()`
     // on `Impl extends Base` when `Base` lives in another file).
-    let unique_only: Option<&Symbol> = if indirect_call {
+    let unique_only: Option<&Symbol> = if indirect_call || binding != CallBinding::Named {
         None
     } else if let Some(idx) = file_index {
         idx.unique_same_file_fn(&callee)
@@ -700,6 +767,7 @@ fn push_call_relation_from_opt_index(
         call_site_byte_len,
         language: Some(intern_language_cow(language)),
         inferred_callable_owner: inferred_owner,
+        call_binding: binding,
         ..Default::default()
     });
 }

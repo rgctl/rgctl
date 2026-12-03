@@ -4,7 +4,7 @@ use tree_sitter::Node;
 
 pub(crate) static SEMANTICS: LanguageSemantics = {
     let mut rules = LanguageSemantics::new("swift", CallNamespace::Values, true, observe_bindings);
-    rules.version = 5;
+    rules.version = 6;
     rules.signature_matcher = Some(|declaration, call| {
         rgctl_plugin_api::match_call(rgctl_plugin_api::SignatureDialect::Swift, declaration, call)
     });
@@ -228,7 +228,11 @@ pub(crate) fn callable_signature(
                     signature.type_parameters.push(SignatureTypeParameter {
                         name: name.into(),
                         owner: owner.clone().into(),
-                        bounds: Vec::new(),
+                        bounds: parameter
+                            .child_by_field_name("name")
+                            .and_then(|bound| bound.utf8_text(source).ok())
+                            .map(|bound| bound.split('&').map(|part| part.trim().into()).collect())
+                            .unwrap_or_default(),
                     });
                 }
             }

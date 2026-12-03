@@ -1,13 +1,17 @@
 //! Ruby ownership and dispatch policy, shared by native and legacy extraction.
 use rgctl_plugin_api::{
-    CallFileIndex, CallNamespace, LanguageSemantics, QualifiedNameOrigin, Relation, Symbol,
-    no_additional_bindings, push_call_relation_from_indexed, ruby_call_callee,
+    CallBinding, CallDispatch, CallFileIndex, CallNamespace, DispatchKind, LanguageSemantics,
+    QualifiedNameOrigin, Relation, Symbol, SymbolType, no_additional_bindings,
+    push_call_relation_from_indexed_with_binding, ruby_call_callee,
 };
-use std::path::Path;
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 use tree_sitter::Node;
 
 pub(crate) static SEMANTICS: LanguageSemantics = LanguageSemantics {
-    version: 3,
+    version: 4,
     dispatch_policy: rgctl_plugin_api::DispatchPolicy::RubyModules,
     ..LanguageSemantics::new(
         "ruby",
@@ -99,8 +103,221 @@ fn own_receiver(from: &Symbol, callee: &str) -> (Option<String>, Option<String>)
     )
 }
 
+/// Source-ordered constructor/local association, independent of repository-wide
+/// selector matches or the caller's unrelated `Instantiates` relations.
+#[derive(Default)]
+pub(crate) struct ReceiverBindings {
+    owners: HashMap<usize, String>,
+}
+
+impl ReceiverBindings {
+    pub(crate) fn new(root: Node<'_>, source: &[u8], symbols: &[Symbol]) -> Self {
+        struct Scope<'s> {
+            locals: HashMap<&'s str, String>,
+            namespace: String,
+        }
+        enum Visit<'t, 's> {
+            Enter(Node<'t>, usize),
+            Assign(&'s str, Option<String>),
+            LeaveScope,
+            ClearLocals,
+        }
+        let declared: HashSet<_> = symbols
+            .iter()
+            .filter(|symbol| matches!(symbol.symbol_type, SymbolType::Class | SymbolType::Module))
+            .filter_map(|symbol| symbol.qualified_name.as_deref())
+            .collect();
+        let mut bindings = Self::default();
+        let mut scopes = vec![Scope {
+            locals: HashMap::new(),
+            namespace: String::new(),
+        }];
+        let mut stack = vec![Visit::Enter(root, 0)];
+        while let Some(visit) = stack.pop() {
+            match visit {
+                Visit::LeaveScope => {
+                    scopes.pop();
+                }
+                Visit::ClearLocals => {
+                    if let Some(scope) = scopes.last_mut() {
+                        scope.locals.clear();
+                    }
+                }
+                Visit::Assign(name, owner) => {
+                    if let Some(scope) = scopes.last_mut() {
+                        if let Some(owner) = owner {
+                            scope.locals.insert(name, owner);
+                        } else {
+                            scope.locals.remove(name);
+                        }
+                    }
+                }
+                Visit::Enter(node, depth) => {
+                    if depth > 2048 {
+                        continue;
+                    }
+                    let Some(scope) = scopes.last_mut() else {
+                        continue;
+                    };
+                    let kind = node.kind();
+                    if matches!(
+                        kind,
+                        "class"
+                            | "module"
+                            | "method"
+                            | "singleton_method"
+                            | "singleton_class"
+                            | "lambda"
+                            | "block"
+                            | "do_block"
+                    ) {
+                        let mut namespace = scope.namespace.clone();
+                        if matches!(kind, "class" | "module") {
+                            if let Some(name) = node
+                                .child_by_field_name("name")
+                                .and_then(|name| name.utf8_text(source).ok())
+                            {
+                                namespace = if name.starts_with("::") || namespace.is_empty() {
+                                    name.trim_start_matches("::").to_owned()
+                                } else {
+                                    format!("{namespace}::{name}")
+                                };
+                            }
+                        }
+                        // Blocks can mutate captured Ruby locals. Do not carry
+                        // their writes or shadowed parameters across scopes.
+                        if matches!(kind, "lambda" | "block" | "do_block") {
+                            scope.locals.clear();
+                        }
+                        scopes.push(Scope {
+                            locals: HashMap::new(),
+                            namespace,
+                        });
+                        stack.push(Visit::LeaveScope);
+                    }
+                    let Some(scope) = scopes.last_mut() else {
+                        continue;
+                    };
+                    if matches!(
+                        kind,
+                        "if" | "unless"
+                            | "case"
+                            | "when"
+                            | "in"
+                            | "else"
+                            | "elsif"
+                            | "while"
+                            | "until"
+                            | "for"
+                            | "rescue"
+                            | "ensure"
+                            | "conditional"
+                            | "if_modifier"
+                            | "unless_modifier"
+                            | "while_modifier"
+                            | "until_modifier"
+                    ) {
+                        // No branch/loop join is claimed as a proven value.
+                        scope.locals.clear();
+                        stack.push(Visit::ClearLocals);
+                    }
+                    if matches!(kind, "assignment" | "operator_assignment") {
+                        if let Some(left) = node.child_by_field_name("left") {
+                            let mut lefts = vec![left];
+                            while let Some(left) = lefts.pop() {
+                                if left.kind() == "identifier" {
+                                    if let Ok(name) = left.utf8_text(source) {
+                                        scope.locals.remove(name);
+                                    }
+                                } else if matches!(
+                                    left.kind(),
+                                    "left_assignment_list"
+                                        | "destructured_left_assignment"
+                                        | "rest_assignment"
+                                ) {
+                                    for i in (0..left.named_child_count()).rev() {
+                                        if let Some(child) = left.named_child(i) {
+                                            lefts.push(child);
+                                        }
+                                    }
+                                }
+                            }
+                            if kind == "assignment" && left.kind() == "identifier" {
+                                if let Ok(name) = left.utf8_text(source) {
+                                    let owner =
+                                        node.child_by_field_name("right").and_then(|right| {
+                                            constructor_owner(
+                                                right,
+                                                source,
+                                                &scope.namespace,
+                                                &declared,
+                                            )
+                                        });
+                                    // The right-hand side executes before the local is bound.
+                                    stack.push(Visit::Assign(name, owner));
+                                }
+                            }
+                        }
+                    }
+                    if kind == "call" {
+                        if let Some(receiver) = node.child_by_field_name("receiver") {
+                            let owner = if receiver.kind() == "identifier" {
+                                receiver
+                                    .utf8_text(source)
+                                    .ok()
+                                    .and_then(|name| scope.locals.get(name))
+                                    .cloned()
+                            } else {
+                                constructor_owner(receiver, source, &scope.namespace, &declared)
+                            };
+                            if let Some(owner) = owner {
+                                bindings.owners.insert(node.id(), owner);
+                            }
+                        }
+                    }
+                    for i in (0..node.named_child_count()).rev() {
+                        if let Some(child) = node.named_child(i) {
+                            stack.push(Visit::Enter(child, depth + 1));
+                        }
+                    }
+                }
+            }
+        }
+        bindings
+    }
+}
+
+fn constructor_owner(
+    call: Node<'_>,
+    source: &[u8],
+    namespace: &str,
+    declared: &HashSet<&str>,
+) -> Option<String> {
+    if call.kind() != "call" || ruby_call_callee(call, source).as_deref() != Some("new") {
+        return None;
+    }
+    let receiver = call.child_by_field_name("receiver")?;
+    if !matches!(receiver.kind(), "constant" | "scope_resolution") {
+        return None;
+    }
+    let written = receiver.utf8_text(source).ok()?.trim();
+    if written.starts_with("::") {
+        return Some(written.trim_start_matches("::").to_owned());
+    }
+    let mut enclosing = namespace;
+    while !enclosing.is_empty() {
+        let candidate = format!("{enclosing}::{written}");
+        if declared.contains(candidate.as_str()) {
+            return Some(candidate);
+        }
+        enclosing = enclosing.rsplit_once("::").map_or("", |(parent, _)| parent);
+    }
+    Some(written.to_owned())
+}
+
 /// Reuse shared call span/metadata mechanics, then supply native Ruby evidence
 /// before callable finalization. The per-file index avoids symbol scans per call.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_call(
     node: Node<'_>,
     source: &[u8],
@@ -108,15 +325,38 @@ pub(crate) fn emit_call(
     symbols: &[Symbol],
     index: &CallFileIndex<'_>,
     from: &Symbol,
+    receivers: &ReceiverBindings,
     relations: &mut Vec<Relation>,
 ) {
     let Some(callee) = ruby_call_callee(node, source) else {
         return;
     };
+    let binding = match node.child_by_field_name("receiver") {
+        None => CallBinding::Named,
+        Some(receiver) if receiver.kind() == "self" => CallBinding::Named,
+        Some(receiver) if matches!(receiver.kind(), "constant" | "scope_resolution") => {
+            CallBinding::Qualified
+        }
+        Some(_) => CallBinding::Receiver,
+    };
     let first = relations.len();
-    push_call_relation_from_indexed(node, source, file, symbols, index, from, "ruby", relations);
+    push_call_relation_from_indexed_with_binding(
+        node, source, file, symbols, index, from, "ruby", binding, relations,
+    );
     for relation in &mut relations[first..] {
-        let (owner, target) = call_hints(node, source, from, &callee);
+        let (owner, target) = if let Some(owner) = receivers.owners.get(&node.id()) {
+            relation.dispatch = Some(Box::new(CallDispatch {
+                kind: DispatchKind::Receiver,
+                owner: owner.clone().into_boxed_str(),
+                selector: None,
+            }));
+            (
+                Some(owner.clone()),
+                Some(method_name(owner, &callee, false)),
+            )
+        } else {
+            call_hints(node, source, from, &callee)
+        };
         relation.to_type_hint = owner;
         if target.is_some() {
             // A unique bare method in another dispatch namespace is not evidence

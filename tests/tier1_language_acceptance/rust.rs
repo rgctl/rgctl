@@ -957,3 +957,209 @@ fn run() { contains(7); decoy::contains(8); }
         snapshot_receiver_contract(4, true);
     }
 }
+
+mod extern_use_site_contract {
+    use super::*;
+    use std::{collections::BTreeMap, path::Path};
+
+    const SOURCE: &str = r#"#[cfg(feature = "extern-mode")]
+extern crate core;
+#[cfg(not(feature = "extern-mode"))]
+use core;
+pub fn width() -> usize { core::mem::size_of::<u8>() }
+"#;
+
+    fn spans(source: &str) -> BTreeMap<&'static str, (u32, u32, u32, u32)> {
+        let external = source.find("extern crate core;").unwrap() as u32;
+        let used = source.find("use core;").unwrap() as u32 + 4;
+        BTreeMap::from([
+            (
+                "extern",
+                (external, external + 18, external + 13, external + 17),
+            ),
+            ("use", (used, used + 4, used, used + 4)),
+        ])
+    }
+
+    fn native_sites(built: &AcceptanceGraph, source: &str) {
+        let imports: Vec<_> = built
+            .extractions
+            .iter()
+            .flat_map(|file| &file.symbols)
+            .filter(|symbol| symbol.symbol_type == rgctl_plugin_api::SymbolType::Import)
+            .collect();
+        assert_eq!(
+            imports.len(),
+            2,
+            "both written import sites remain native facts"
+        );
+        for (role, (start, end, name_start, name_end)) in spans(source) {
+            let selected: Vec<_> = imports
+                .iter()
+                .filter(|symbol| symbol.start_byte == Some(start))
+                .collect();
+            assert_eq!(selected.len(), 1, "one native {role} source site");
+            let symbol = selected[0];
+            assert_eq!(symbol.end_byte, Some(end));
+            assert_eq!(
+                symbol.location.start_line,
+                source[..start as usize]
+                    .bytes()
+                    .filter(|byte| *byte == b'\n')
+                    .count()
+                    + 1
+            );
+            assert_eq!(symbol.location.end_line, symbol.location.start_line);
+            assert_eq!(symbol.name, "core");
+            assert_eq!(symbol.qualified_name.as_deref(), Some("core"));
+            assert_eq!(
+                symbol.start_byte.unwrap()
+                    + u32::from(symbol.name_rel_offset.expect("native identifier span")),
+                name_start
+            );
+            assert_eq!(name_start + symbol.name.len() as u32, name_end);
+            if role == "use" {
+                let binding = symbol.import_binding.as_ref().expect("written use binding");
+                assert_eq!(binding.local.as_ref(), "core");
+                assert_eq!(binding.target.as_ref(), "core");
+                assert!(binding.scope.is_none(), "root source owner");
+                assert!(binding.scope_owner.is_none(), "root source owner");
+                let index = rgctl_plugin_api::ImportCallIndex::new(&built.extractions[0].symbols);
+                let call = index
+                    .select(
+                        "core",
+                        Some("mem::size_of"),
+                        source.find("core::mem").unwrap() as u32,
+                    )
+                    .expect("use binding is independently selectable");
+                assert_eq!(call.binding_start, start);
+            }
+        }
+    }
+
+    fn materialized_sites(nodes: &[Node], source: &str) -> BTreeMap<&'static str, uuid::Uuid> {
+        let imports: Vec<_> = nodes
+            .iter()
+            .filter(|node| node.node_type == NodeType::Import)
+            .collect();
+        assert_eq!(imports.len(), 2, "two actual written import declarations");
+        let mut ids = BTreeMap::new();
+        for (role, (start, end, name_start, name_end)) in spans(source) {
+            let selected: Vec<_> = imports
+                .iter()
+                .filter(|node| node.start_byte == Some(start))
+                .collect();
+            assert_eq!(selected.len(), 1, "one materialized {role} source site");
+            let node = selected[0];
+            assert_eq!(node.end_byte, Some(end));
+            let line = source[..start as usize]
+                .bytes()
+                .filter(|byte| *byte == b'\n')
+                .count()
+                + 1;
+            assert_eq!(node.start_line, Some(line));
+            assert_eq!(node.end_line, Some(line));
+            assert_eq!(node.name_byte_span(), Some((name_start, name_end)));
+            assert_eq!(node.name, "core");
+            assert_eq!(node.qualified_name.as_deref(), Some("core"));
+            ids.insert(role, node.id);
+        }
+        assert_ne!(
+            ids["extern"], ids["use"],
+            "distinct syntax declarations must not share UUID"
+        );
+        ids
+    }
+
+    fn memory_at(
+        root: &Path,
+        source: &str,
+        cache: Option<Arc<rgctl_extraction::FactsCache>>,
+    ) -> AcceptanceGraph {
+        let mut extractor = Extractor::new(Arc::clone(acceptance_registry())).with_repo_root(root);
+        if let Some(cache) = cache {
+            extractor = extractor.with_facts_cache(cache);
+        }
+        let extraction = extractor
+            .extract_file_with_source(&root.join("src/lib.rs"), source.as_bytes().to_vec())
+            .unwrap();
+        let mut builder = GraphBuilder::new();
+        builder.set_materialize_fields(true);
+        extractor
+            .populate_graph(std::slice::from_ref(&extraction), &mut builder)
+            .unwrap();
+        let (nodes, edges) = builder.into_graph();
+        AcceptanceGraph {
+            nodes,
+            edges,
+            extractions: vec![extraction],
+        }
+    }
+
+    #[test]
+    fn conditional_extern_and_use_preserve_distinct_source_sites_in_memory() {
+        let built = graph_with_facts(&[("src/lib.rs", SOURCE)]);
+        native_sites(&built, SOURCE);
+        materialized_sites(&built.nodes, SOURCE);
+    }
+
+    #[test]
+    fn import_site_ids_survive_whitespace_and_unrelated_body_edits() {
+        let baseline = graph_with_facts(&[("src/lib.rs", SOURCE)]);
+        native_sites(&baseline, SOURCE);
+        let ids = materialized_sites(&baseline.nodes, SOURCE);
+        for edited in [
+            format!("// unrelated leading comment\n\n{SOURCE}"),
+            SOURCE.replace(
+                "core::mem::size_of::<u8>()",
+                "{ let unrelated = 1usize; unrelated + core::mem::size_of::<u8>() }",
+            ),
+        ] {
+            let built = graph_with_facts(&[("src/lib.rs", &edited)]);
+            native_sites(&built, &edited);
+            assert_eq!(materialized_sites(&built.nodes, &edited), ids);
+        }
+    }
+
+    #[test]
+    fn import_source_sites_match_memory_spill_and_real_warm_facts_cache() {
+        let repository = tempfile::tempdir().unwrap();
+        let root = repository.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join(".rgctl")).unwrap();
+        std::fs::write(root.join("src/lib.rs"), SOURCE).unwrap();
+        let memory = memory_at(root, SOURCE, None);
+        native_sites(&memory, SOURCE);
+        let expected = materialized_sites(&memory.nodes, SOURCE);
+        let snapshot_path = root.join(".rgctl").join(rgctl_graph::SNAPSHOT_FILE);
+        // First run has no facts cache; second populates it; third reloads it.
+        for facts_cache in [false, true, true] {
+            let pipeline = rgctl_pipeline::ProcessingPipeline::with_config(
+                Arc::clone(acceptance_registry()),
+                rgctl_pipeline::PipelineConfig {
+                    facts_cache,
+                    thread_count: Some(1),
+                    show_progress: false,
+                    ..Default::default()
+                },
+            );
+            pipeline
+                .process_repository_to_snapshot(root, &snapshot_path, None)
+                .unwrap();
+            let store = rgctl_graph::SnapshotNodeStore::open(&snapshot_path).unwrap();
+            let mut nodes = Vec::new();
+            store
+                .for_each_node_of_type(NodeType::Import, |node| nodes.push(node.clone()))
+                .unwrap();
+            assert_eq!(materialized_sites(&nodes, SOURCE), expected);
+        }
+        // Prove a real persisted cache hit separately using its public counters.
+        let cache = Arc::new(rgctl_extraction::FactsCache::load(root));
+        assert_eq!(cache.len(), 1);
+        let cached_memory = memory_at(root, SOURCE, Some(Arc::clone(&cache)));
+        assert_eq!(cache.hit_count(), 1);
+        assert_eq!(cache.miss_count(), 0);
+        native_sites(&cached_memory, SOURCE);
+        assert_eq!(materialized_sites(&cached_memory.nodes, SOURCE), expected);
+    }
+}
