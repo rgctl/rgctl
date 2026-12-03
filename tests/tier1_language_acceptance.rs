@@ -237,6 +237,12 @@ language_contracts! {
     typescript => "tier1_language_acceptance/typescript.rs",
 }
 
+#[path = "tier1_language_acceptance/ecmascript_default_imports.rs"]
+mod ecmascript_default_imports;
+
+#[path = "tier1_language_acceptance/ecmascript_default_persistence.rs"]
+mod ecmascript_default_persistence;
+
 #[test]
 fn acceptance_inventory_matches_every_tier1_language() {
     let expected: std::collections::BTreeSet<_> = rgctl_ast_coverage::bundled_specs()
