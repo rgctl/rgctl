@@ -1,13 +1,6 @@
 //! Globally pooled C include references, distinct from physical declarations.
 use super::*;
-use std::sync::LazyLock;
-
-static INCLUDE_REFERENCE_NAMESPACE: LazyLock<Uuid> = LazyLock::new(|| {
-    Uuid::new_v5(
-        &rgctl_graph::stable_key::NAMESPACE_RGCTL,
-        b"c-include-reference",
-    )
-});
+use rgctl_graph::pooled_references::c_include_reference_id as reference_id;
 
 /// Preserve the existing include-pool equivalence: one normalized include name
 /// across translation units, rather than one declaration per occurrence.
@@ -15,10 +8,6 @@ pub(super) fn pool_key(symbol: &Symbol) -> Option<&str> {
     (symbol.symbol_type == SymbolType::Import
         && symbol.metadata.get("kind").and_then(|value| value.as_str()) == Some("include"))
     .then_some(symbol.name.as_str())
-}
-
-fn reference_id(key: &str) -> Uuid {
-    Uuid::new_v5(&INCLUDE_REFERENCE_NAMESPACE, key.as_bytes())
 }
 
 /// Called by the same canonical builder used by extraction workers and fallback.

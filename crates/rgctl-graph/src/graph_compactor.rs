@@ -11,7 +11,7 @@ use crate::columnar_snapshot::{
 };
 use crate::csr::{CodeGraphCsr, edge_type_from_u8, edge_type_to_u8};
 use crate::normalize_path_str;
-use crate::schema::{Edge, Node};
+use crate::schema::{Edge, EdgeType, Node};
 use crate::snapshot::MmappedGraphSnapshot;
 use memmap2::Mmap;
 use rgctl_error::{Error, Result};
@@ -56,7 +56,7 @@ pub struct GraphCompactor<'a> {
 pub struct CompactStats {
     /// Nodes kept from the base snapshot.
     pub nodes_kept: usize,
-    /// Nodes dropped due to invalidated files.
+    /// Nodes dropped by file invalidation or pooled-reference liveness cleanup.
     pub nodes_dropped: usize,
     /// Nodes appended from the delta.
     pub nodes_from_delta: usize,
@@ -123,6 +123,82 @@ impl<'a> GraphCompactor<'a> {
         Self { base, delta }
     }
 
+    /// Compute liveness using the same merged-edge eligibility as final output.
+    /// CSR limits base work to incoming Uses of candidate references; legacy
+    /// snapshots stream their edge table once. No node extensions are decoded.
+    fn unused_include_references(
+        &self,
+        entries: &[CompactNodeEntry],
+    ) -> Result<rustc_hash::FxHashSet<Uuid>> {
+        let mut unused = rustc_hash::FxHashSet::default();
+        for entry in entries {
+            let candidate = match entry.source {
+                CompactNodeSource::Base(idx) => {
+                    let kind = self.base.node_type_at(idx)?;
+                    if kind != crate::schema::NodeType::Import {
+                        continue;
+                    }
+                    crate::pooled_references::is_c_include_reference(
+                        entry.id,
+                        self.base.node_name_str(idx)?,
+                        kind,
+                        self.base.node_file_path_str(idx)?,
+                    )
+                }
+                CompactNodeSource::Delta(idx) => {
+                    let node = &self.delta.new_nodes[idx];
+                    crate::pooled_references::is_c_include_reference(
+                        node.id,
+                        node.name.as_str(),
+                        node.node_type,
+                        node.file_path.as_deref(),
+                    )
+                }
+            };
+            if candidate {
+                unused.insert(entry.id);
+            }
+        }
+        if unused.is_empty() {
+            return Ok(unused);
+        }
+        if let Some(csr) = self.base.csr() {
+            // A replacement delta File has the same UUID, but its old Uses must
+            // not keep a reference alive. Only retained Base sources qualify.
+            let mut live = Vec::new();
+            for id in &unused {
+                let Some(idx) = self.base.find_node_index(*id) else {
+                    continue;
+                };
+                for source in csr.in_neighbors_of_type(idx as u32, EdgeType::Uses) {
+                    if source_is_base(entries, self.base.node_id_at(*source as usize)?) {
+                        live.push(*id);
+                        break;
+                    }
+                }
+            }
+            for id in live {
+                unused.remove(&id);
+            }
+        } else {
+            self.base.for_each_edge(|from, to, kind| {
+                if kind == EdgeType::Uses && unused.contains(&to) && source_is_base(entries, from) {
+                    unused.remove(&to);
+                }
+                Ok(())
+            })?;
+        }
+        for edge in &self.delta.new_edges {
+            if edge.edge_type == EdgeType::Uses
+                && unused.contains(&edge.to)
+                && node_alive(entries, edge.from)
+            {
+                unused.remove(&edge.to);
+            }
+        }
+        Ok(unused)
+    }
+
     /// Compact to `output_path` via a sibling `.tmp` file and atomic rename.
     ///
     /// Base nodes copy extension bytes from mmap without bincode re-encode; delta nodes
@@ -159,6 +235,19 @@ impl<'a> GraphCompactor<'a> {
             stats.nodes_from_delta += 1;
         }
         dedupe_entries_prefer_delta(&mut entries);
+
+        let unused = self.unused_include_references(&entries)?;
+        entries.retain(|entry| {
+            if !unused.contains(&entry.id) {
+                return true;
+            }
+            match entry.source {
+                CompactNodeSource::Base(_) => stats.nodes_kept -= 1,
+                CompactNodeSource::Delta(_) => stats.nodes_from_delta -= 1,
+            }
+            stats.nodes_dropped += 1;
+            false
+        });
 
         let mut hasher = blake3::Hasher::new();
         let mut strings = StringPool::new();
@@ -309,7 +398,6 @@ pub fn compact_repo_snapshot(repo_root: &Path, delta: DeltaSegment) -> Result<Co
     let scratch = repo_root.join(".rgctl").join("compact-scratch");
     compact_snapshot_file(&snapshot_path, delta, &snapshot_path, &scratch)
 }
-
 #[cfg(test)]
 use crate::schema::NodeType;
 

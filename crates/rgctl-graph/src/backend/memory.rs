@@ -687,6 +687,97 @@ impl MemoryBackend {
         Ok(ids_to_delete.len())
     }
 
+    /// Remove unused canonical include references after a complete update batch.
+    /// Physical-file removal alone cannot own the lifetime of shared references.
+    pub fn prune_unused_include_references(&mut self) -> Result<usize> {
+        let unused: HashSet<Uuid> = {
+            let nodes = read_lock(&self.nodes)?;
+            let types = read_lock(&self.node_type_index)?;
+            let edges = read_lock(&self.edges)?;
+            let incoming = read_lock(&self.incoming_adj)?;
+            types
+                .get(&NodeType::Import)
+                .into_iter()
+                .flatten()
+                .filter_map(|id| {
+                    let node = nodes.get(id)?;
+                    if !crate::pooled_references::is_c_include_reference(
+                        *id,
+                        node.name.as_str(),
+                        node.node_type,
+                        node.file_path.as_deref(),
+                    ) {
+                        return None;
+                    }
+                    let live = incoming.get(id).into_iter().flatten().any(|idx| {
+                        edges.get(*idx).is_some_and(|edge| {
+                            edge.edge_type == EdgeType::Uses && nodes.contains_key(&edge.from)
+                        })
+                    });
+                    (!live).then_some(*id)
+                })
+                .collect()
+        };
+        if unused.is_empty() {
+            return Ok(0);
+        }
+        let removed: Vec<Node> = {
+            let mut nodes = write_lock(&self.nodes)?;
+            unused.iter().filter_map(|id| nodes.remove(id)).collect()
+        };
+        // Batch each affected index bucket once, avoiding one full Import-list
+        // retain per removed reference when many final users disappear together.
+        let mut names = HashSet::new();
+        let mut labels = HashSet::new();
+        let mut properties = HashSet::new();
+        for node in &removed {
+            names.insert(node.name.as_str());
+            if let Some(name) = node.qualified_name.as_deref() {
+                names.insert(name);
+            }
+            for label in &node.labels {
+                labels.insert(label.as_str());
+            }
+            for (key, value) in &node.properties {
+                properties.insert((key.as_str(), value.as_str()));
+            }
+        }
+        {
+            let mut index = write_lock(&self.node_name_index)?;
+            for name in names {
+                if let Some(ids) = index.get_mut(name) {
+                    ids.retain(|id| !unused.contains(id));
+                }
+            }
+        }
+        if let Some(ids) = write_lock(&self.node_type_index)?.get_mut(&NodeType::Import) {
+            ids.retain(|id| !unused.contains(id));
+        }
+        {
+            let mut index = write_lock(&self.node_label_index)?;
+            for label in labels {
+                if let Some(ids) = index.get_mut(label) {
+                    ids.retain(|id| !unused.contains(id));
+                }
+            }
+        }
+        {
+            let mut index = write_lock(&self.node_property_index)?;
+            for (key, value) in properties {
+                if let Some(values) = index.get_mut(key)
+                    && let Some(ids) = values.get_mut(value)
+                {
+                    ids.retain(|id| !unused.contains(id));
+                }
+            }
+        }
+        write_lock(&self.edges)?
+            .retain(|edge| !unused.contains(&edge.from) && !unused.contains(&edge.to));
+        self.rebuild_edge_index();
+        self.invalidate_cache()?;
+        Ok(removed.len())
+    }
+
     /// Build a symbol lookup index (`file::name` -> node ID).
     pub fn build_symbol_index(&self) -> HashMap<String, Uuid> {
         let mut index = HashMap::new();

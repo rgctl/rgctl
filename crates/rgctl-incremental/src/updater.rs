@@ -790,6 +790,7 @@ impl IncrementalUpdater {
         let relation_edges =
             self.rebuild_relations_in_memory(graph, repo_root, &tails, &delta_ids)?;
         result.edges_added = edges_added + relation_edges;
+        result.nodes_removed += graph.backend_mut().prune_unused_include_references()?;
         result.edges_removed = edges_before.saturating_sub(graph.edge_count());
 
         let mut tracker = FileTracker::new(repo_root);
