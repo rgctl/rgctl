@@ -337,4 +337,89 @@ mod tests {
             "skipped binary file hash should be recorded for warm FileTracker reuse"
         );
     }
+
+    /// Synthetic stand-in for an ANTLR-generated lexer/parser: a single
+    /// string built from `operands` chained `+` operators, which tree-sitter
+    /// represents as an equally deep left-leaning tree.
+    fn deeply_nested_java(operands: usize) -> String {
+        let mut src = String::with_capacity(operands * 16 + 64);
+        src.push_str("public class Deep {\n    public static final String S =\n");
+        for _ in 0..operands - 1 {
+            src.push_str("        \"x\" +\n");
+        }
+        src.push_str("        \"x\";\n}\n");
+        src
+    }
+
+    /// Operand count well past real ANTLR output (~1k) and past the 8k chain
+    /// that still overflowed a 16 MiB stack on Linux x86_64 when the Java
+    /// non-call walkers were recursive.
+    const DEEP_OPERANDS: usize = 8000;
+
+    /// Regression test for a stack overflow that aborted `rgctl discover` on
+    /// any repository containing an ANTLR-generated Java lexer or parser: the
+    /// Java plugin's post-single-pass relation walkers recursed once per AST
+    /// level. They are now bounded iterative walks (P10), so extraction must
+    /// succeed on an explicit 2 MiB stack -- the default Rayon worker stack.
+    ///
+    /// A regression does not fail an assertion: it aborts the test binary with
+    /// "fatal runtime error: stack overflow", which is how the bug presented.
+    #[test]
+    fn extraction_survives_deeply_nested_source_on_2mib_stack() {
+        let src = deeply_nested_java(DEEP_OPERANDS);
+        let registry = Arc::new(rgctl_languages::default_registry());
+        let extractor = Extractor::new(registry);
+
+        let extraction = std::thread::Builder::new()
+            .name("deep-java-2mib".into())
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                extractor
+                    .extract_file_with_source(std::path::Path::new("Deep.java"), src.into_bytes())
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap();
+
+        // P15: a silent empty extraction must not pass.
+        let names: Vec<&str> = extraction.symbols.iter().map(|s| s.name.as_str()).collect();
+        assert!(
+            names.contains(&"Deep"),
+            "class Deep not extracted: {names:?}"
+        );
+    }
+
+    /// Same input through the real streaming path on the default-stack pool:
+    /// the file must be committed to the graph, not dropped or failed.
+    #[test]
+    fn stream_extracts_deeply_nested_source_on_default_pool() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("Deep.java");
+        std::fs::write(&path, deeply_nested_java(DEEP_OPERANDS)).unwrap();
+
+        let registry = Arc::new(rgctl_languages::default_registry());
+        let extractor = Extractor::new(Arc::clone(&registry));
+        let mut builder = GraphBuilder::new();
+
+        let (stats, _tails, _lossless_sidecars) = stream_into_graph(
+            Some(2),
+            &extractor,
+            registry,
+            &[path],
+            8,
+            &mut builder,
+            || {},
+        )
+        .unwrap();
+
+        assert_eq!(stats.files_processed, 1);
+        assert!(stats.extraction_failures.is_empty());
+        // File node alone is 1; the class must also be present.
+        assert!(
+            builder.node_count() > 1,
+            "expected symbols from Deep.java, got {} node(s)",
+            builder.node_count()
+        );
+    }
 }

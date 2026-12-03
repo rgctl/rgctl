@@ -97,7 +97,7 @@ const HANDLED_KINDS: &[(&str, HandlerMask)] = &[
     ("yield_statement", HandlerMask::CFG_STMT),
 ];
 
-const AST_MAX_DEPTH: usize = 2048;
+pub(crate) const AST_MAX_DEPTH: usize = 2048;
 
 static HANDLERS: OnceLock<AstHandlerTable> = OnceLock::new();
 static DISPATCH: OnceLock<KindDispatchTable> = OnceLock::new();

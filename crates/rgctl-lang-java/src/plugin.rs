@@ -6,7 +6,7 @@
 //! annotations, instantiation, method references, ctor chaining, imports)
 //! from Java source using a single Tree-sitter CST walk per phase.
 
-use crate::single_pass::{extract_all_single_pass, java_ast_handlers};
+use crate::single_pass::{AST_MAX_DEPTH, extract_all_single_pass, java_ast_handlers};
 use rgctl_plugin_api::*;
 use rgctl_plugin_api::{Error, Result};
 use rgctl_plugin_helpers::callable_identity::{self, Policy};
@@ -244,6 +244,31 @@ fn strip_java_string_literal(raw: &str) -> String {
         }
     }
     t.to_string()
+}
+
+/// Iterative pre-order walk of `root`, skipping subtrees deeper than
+/// [`AST_MAX_DEPTH`] (P10). Visit order is identical to a recursive
+/// "visit node, then recurse into each child in order" walker. `stack` is a
+/// caller-owned scratch buffer so repeated walks over one tree reuse its
+/// allocation; it is left empty on success.
+fn walk_preorder_bounded<'t>(
+    root: Node<'t>,
+    stack: &mut Vec<(Node<'t>, usize)>,
+    visit: &mut dyn FnMut(Node<'t>) -> Result<()>,
+) -> Result<()> {
+    stack.clear();
+    stack.push((root, 0));
+    let mut cursor = root.walk();
+    while let Some((node, depth)) = stack.pop() {
+        visit(node)?;
+        if depth >= AST_MAX_DEPTH {
+            continue;
+        }
+        let start = stack.len();
+        stack.extend(node.children(&mut cursor).map(|c| (c, depth + 1)));
+        stack[start..].reverse();
+    }
+    Ok(())
 }
 
 fn source_location(node: Node, file_path: &str) -> SourceLocation {
@@ -2158,19 +2183,30 @@ impl JavaPlugin {
         symbols: &[Symbol],
         relations: &mut Vec<Relation>,
     ) -> Result<()> {
-        let same_file_types = Self::same_file_types(symbols);
-        self.extract_inheritance(root, source, file_path, ctx, &same_file_types, relations)?;
-        self.extract_annotated_with(root, source, file_path, ctx, &same_file_types, relations)?;
-        self.extract_object_creation(root, source, file_path, ctx, &same_file_types, relations)?;
-        self.extract_method_references(root, source, file_path, ctx, &same_file_types, relations)?;
-        self.extract_ctor_chaining(root, source, file_path, ctx, relations)?;
-        self.extract_import_uses(root, source, file_path, ctx, relations)?;
-        self.extract_field_access(root, source, file_path, ctx, &same_file_types, relations)?;
-        self.extract_array_creation(root, source, file_path, ctx, &same_file_types, relations)?;
-        self.extract_class_literal(root, source, file_path, ctx, &same_file_types, relations)?;
-        self.extract_lambda_calls(root, source, file_path, ctx, relations)?;
-        self.extract_throws_refs(root, source, file_path, ctx, &same_file_types, relations)?;
-        self.extract_module_relations(root, source, file_path, relations)?;
+        let sft = &Self::same_file_types(symbols);
+        // Each pass is a bounded iterative pre-order walk (P10): machine-generated
+        // sources (e.g. ANTLR serialized ATNs with thousands of chained `+`)
+        // produce trees deep enough to overflow a 2 MiB worker stack when walked
+        // recursively. Pass order and per-pass visit order match the former
+        // recursive walkers, so relation order is unchanged.
+        let mut stack = Vec::new();
+        let mut walk = |visit: &mut dyn FnMut(Node) -> Result<()>| {
+            walk_preorder_bounded(root, &mut stack, visit)
+        };
+        walk(&mut |n| self.extract_inheritance_at(n, source, file_path, ctx, sft, relations))?;
+        walk(&mut |n| self.extract_annotated_with_at(n, source, file_path, ctx, sft, relations))?;
+        walk(&mut |n| self.extract_object_creation_at(n, source, file_path, ctx, sft, relations))?;
+        walk(&mut |n| {
+            self.extract_method_references_at(n, source, file_path, ctx, sft, relations)
+        })?;
+        walk(&mut |n| self.extract_ctor_chaining_at(n, source, file_path, ctx, relations))?;
+        walk(&mut |n| self.extract_import_uses_at(n, source, file_path, ctx, relations))?;
+        walk(&mut |n| self.extract_field_access_at(n, source, file_path, ctx, sft, relations))?;
+        walk(&mut |n| self.extract_array_creation_at(n, source, file_path, ctx, sft, relations))?;
+        walk(&mut |n| self.extract_class_literal_at(n, source, file_path, ctx, sft, relations))?;
+        walk(&mut |n| self.extract_lambda_calls_at(n, source, file_path, ctx, relations))?;
+        walk(&mut |n| self.extract_throws_refs_at(n, source, file_path, ctx, sft, relations))?;
+        walk(&mut |n| self.extract_module_relations_at(n, source, file_path, relations))?;
         Ok(())
     }
 
@@ -2550,7 +2586,7 @@ impl JavaPlugin {
     /// Extract inheritance relationships: `extends`/`implements` (classes),
     /// `extends` (interfaces, via `extends_interfaces`), and `permits`
     /// (sealed classes/interfaces).
-    fn extract_inheritance(
+    fn extract_inheritance_at(
         &self,
         node: Node,
         source: &[u8],
@@ -2559,8 +2595,6 @@ impl JavaPlugin {
         same_file_types: &HashSet<String>,
         relations: &mut Vec<Relation>,
     ) -> Result<()> {
-        let mut cursor = node.walk();
-
         // Handle class declarations
         if node.kind() == "class_declaration" {
             let class_name = self.find_class_name(node, source)?;
@@ -2746,11 +2780,6 @@ impl JavaPlugin {
             )?;
         }
 
-        // Recurse into children
-        for child in node.children(&mut cursor) {
-            self.extract_inheritance(child, source, file_path, ctx, same_file_types, relations)?;
-        }
-
         Ok(())
     }
 
@@ -2871,7 +2900,7 @@ impl JavaPlugin {
     /// Walk annotation usage sites (types, methods, constructors, fields,
     /// parameters) and emit `AnnotatedWith` relations. Argument list text is
     /// preserved in relation metadata when present.
-    fn extract_annotated_with(
+    fn extract_annotated_with_at(
         &self,
         node: Node,
         source: &[u8],
@@ -2977,16 +3006,12 @@ impl JavaPlugin {
             }
         }
 
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            self.extract_annotated_with(child, source, file_path, ctx, same_file_types, relations)?;
-        }
         Ok(())
     }
 
     /// `new Type(...)` → `Instantiates` from the enclosing callable to the
     /// created type.
-    fn extract_object_creation(
+    fn extract_object_creation_at(
         &self,
         node: Node,
         source: &[u8],
@@ -3017,22 +3042,11 @@ impl JavaPlugin {
             }
         }
 
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            self.extract_object_creation(
-                child,
-                source,
-                file_path,
-                ctx,
-                same_file_types,
-                relations,
-            )?;
-        }
         Ok(())
     }
 
     /// `Type::method` / `obj::method` / `Type::new` → best-effort `Calls`.
-    fn extract_method_references(
+    fn extract_method_references_at(
         &self,
         node: Node,
         source: &[u8],
@@ -3079,23 +3093,12 @@ impl JavaPlugin {
             }
         }
 
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            self.extract_method_references(
-                child,
-                source,
-                file_path,
-                ctx,
-                same_file_types,
-                relations,
-            )?;
-        }
         Ok(())
     }
 
     /// `this(...)` / `super(...)` explicit constructor invocation → `Calls`
     /// toward a `<init>` hint.
-    fn extract_ctor_chaining(
+    fn extract_ctor_chaining_at(
         &self,
         node: Node,
         source: &[u8],
@@ -3150,10 +3153,6 @@ impl JavaPlugin {
             });
         }
 
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            self.extract_ctor_chaining(child, source, file_path, ctx, relations)?;
-        }
         Ok(())
     }
 
@@ -3161,7 +3160,7 @@ impl JavaPlugin {
     /// `References` from the enclosing callable toward a best-effort field
     /// target. `this.field` resolves the owning type; `identifier.field`
     /// tries the same field/local type lookup used by `infer_method_target`.
-    fn extract_field_access(
+    fn extract_field_access_at(
         &self,
         node: Node,
         source: &[u8],
@@ -3224,16 +3223,12 @@ impl JavaPlugin {
             }
         }
 
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            self.extract_field_access(child, source, file_path, ctx, same_file_types, relations)?;
-        }
         Ok(())
     }
 
     /// `new Type[n]` → `Instantiates` from the enclosing callable toward the
     /// array's element type.
-    fn extract_array_creation(
+    fn extract_array_creation_at(
         &self,
         node: Node,
         source: &[u8],
@@ -3264,15 +3259,11 @@ impl JavaPlugin {
             }
         }
 
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            self.extract_array_creation(child, source, file_path, ctx, same_file_types, relations)?;
-        }
         Ok(())
     }
 
     /// `Foo.class` → `References` from the enclosing callable toward `Foo`.
-    fn extract_class_literal(
+    fn extract_class_literal_at(
         &self,
         node: Node,
         source: &[u8],
@@ -3303,10 +3294,6 @@ impl JavaPlugin {
             }
         }
 
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            self.extract_class_literal(child, source, file_path, ctx, same_file_types, relations)?;
-        }
         Ok(())
     }
 
@@ -3314,7 +3301,7 @@ impl JavaPlugin {
     /// synthetic lambda Function symbol (see `extract_lambda`). Uses the same
     /// `lambda_index` scheme so `to` matches the QN emitted during symbol
     /// extraction.
-    fn extract_lambda_calls(
+    fn extract_lambda_calls_at(
         &self,
         node: Node,
         source: &[u8],
@@ -3344,10 +3331,6 @@ impl JavaPlugin {
             }
         }
 
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            self.extract_lambda_calls(child, source, file_path, ctx, relations)?;
-        }
         Ok(())
     }
 
@@ -3355,7 +3338,7 @@ impl JavaPlugin {
     /// in its `throws` clause (property is always recorded on the symbol via
     /// `apply_callable_metadata`; edges are emitted whenever a throws clause
     /// exists, per D2 "edges when unique").
-    fn extract_throws_refs(
+    fn extract_throws_refs_at(
         &self,
         node: Node,
         source: &[u8],
@@ -3395,10 +3378,6 @@ impl JavaPlugin {
             }
         }
 
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            self.extract_throws_refs(child, source, file_path, ctx, same_file_types, relations)?;
-        }
         Ok(())
     }
 
@@ -3407,7 +3386,7 @@ impl JavaPlugin {
     /// `DependsOn`; `uses` → `Uses`; `provides X with Y` → `Uses` toward the
     /// service and each provider; `exports`/`opens` → `Defines` toward the
     /// package (documented equivalent for GQL per D7).
-    fn extract_module_relations(
+    fn extract_module_relations_at(
         &self,
         node: Node,
         source: &[u8],
@@ -3437,10 +3416,6 @@ impl JavaPlugin {
             }
         }
 
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            self.extract_module_relations(child, source, file_path, relations)?;
-        }
         Ok(())
     }
 
@@ -3540,7 +3515,7 @@ impl JavaPlugin {
 
     /// `import a.b.C;` → `Uses` from the file's package/module owner (or the
     /// file path itself when no package is declared) to the imported name.
-    fn extract_import_uses(
+    fn extract_import_uses_at(
         &self,
         node: Node,
         source: &[u8],
@@ -3576,10 +3551,6 @@ impl JavaPlugin {
             }
         }
 
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            self.extract_import_uses(child, source, file_path, ctx, relations)?;
-        }
         Ok(())
     }
 
