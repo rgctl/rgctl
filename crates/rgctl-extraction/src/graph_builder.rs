@@ -282,6 +282,7 @@ pub struct GraphBuilder {
     source_imports: FxHashMap<u32, FxHashMap<u32, RegisteredImport>>,
     rust_modules: imports::RustModuleIndex,
     export_imports: FxHashMap<u32, FxHashMap<Box<str>, Vec<u32>>>,
+    ecmascript_local_imports: FxHashMap<u32, FxHashMap<Box<str>, Vec<u32>>>,
     import_paths: FxHashMap<String, SmallVec<[u32; 1]>>,
     import_callable_names: FxHashMap<u32, FxHashMap<String, Vec<Uuid>>>,
     import_file_languages: FxHashMap<u32, Box<str>>,

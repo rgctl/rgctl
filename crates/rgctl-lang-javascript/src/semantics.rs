@@ -535,7 +535,12 @@ pub(crate) fn annotate_import_call(
     values: &rgctl_plugin_api::BindingVisibility<'_>,
     relations: &mut [rgctl_plugin_api::Relation],
 ) {
-    let Some(function) = call.child_by_field_name("function") else {
+    let constructing = call.kind() == "new_expression";
+    let Some(function) = call.child_by_field_name(if constructing {
+        "constructor"
+    } else {
+        "function"
+    }) else {
         return;
     };
     let (local, member) = match function.kind() {
@@ -567,11 +572,26 @@ pub(crate) fn annotate_import_call(
         _ => return,
     };
     if values.binding_at(local, call.start_byte()).is_some() {
+        if constructing {
+            for relation in relations {
+                if relation.relation_type == rgctl_plugin_api::RelationType::Instantiates {
+                    relation.indirect_call = true;
+                    relation.call_binding = rgctl_plugin_api::CallBinding::Unresolved;
+                    relation.import_call = None;
+                }
+            }
+        }
         return;
     }
     let selected = index.select(local, member, call.start_byte() as u32);
     for relation in relations {
-        if relation.relation_type == rgctl_plugin_api::RelationType::Calls {
+        if relation.relation_type
+            == if constructing {
+                rgctl_plugin_api::RelationType::Instantiates
+            } else {
+                rgctl_plugin_api::RelationType::Calls
+            }
+        {
             relation.import_call = if relation.indirect_call {
                 None
             } else {

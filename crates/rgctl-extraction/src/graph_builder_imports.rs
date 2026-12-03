@@ -104,6 +104,13 @@ impl GraphBuilder {
                 if !exports.contains(&start) {
                     exports.push(start);
                 }
+            } else if matches!(symbol.language_str(), Some("javascript" | "typescript")) {
+                self.ecmascript_local_imports
+                    .entry(file)
+                    .or_default()
+                    .entry(binding.local.clone())
+                    .or_default()
+                    .push(start);
             }
         }
     }
@@ -428,6 +435,9 @@ impl GraphBuilder {
                 continue;
             }
             let fact = &binding.fact;
+            if callable && fact.type_only {
+                continue;
+            }
             let query = ImportTargetQuery {
                 language: binding.language.as_deref(),
                 callable,
@@ -455,7 +465,7 @@ impl GraphBuilder {
             let direct_allowed = !(matches!(
                 binding.language.as_deref(),
                 Some("javascript" | "typescript")
-            ) && fact.module.is_some());
+            ) && (fact.module.is_some() || fact.target_file.is_some()));
             let direct = direct_allowed
                 .then(|| {
                     self.symbols_by_qualified
@@ -542,23 +552,35 @@ impl GraphBuilder {
                 let (exported, suffix) = imported
                     .split_once('.')
                     .map_or((imported.as_str(), None), |(name, rest)| (name, Some(rest)));
-                if let Some(exports) = self
+                let exports = self
                     .export_imports
                     .get(&file)
-                    .and_then(|names| names.get(exported))
-                {
-                    for start in exports {
-                        if let Some(next) = self
-                            .source_imports
+                    .and_then(|names| names.get(exported));
+                // A local export may name an ordinary imported binding. Only
+                // follow it inside that export's proven source file; importing
+                // a module must never expose its unexported input bindings.
+                let local = (fact.module.is_none() && self.lookup_file_id(&anchor) == Some(file))
+                    .then(|| {
+                        self.ecmascript_local_imports
                             .get(&file)
-                            .and_then(|items| items.get(start))
-                        {
-                            pending.push((
-                                self.interned_files[file as usize].to_string(),
-                                next,
-                                suffix.map(str::to_owned),
-                            ));
-                        }
+                            .and_then(|names| names.get(exported))
+                    })
+                    .flatten();
+                for start in exports
+                    .into_iter()
+                    .flatten()
+                    .chain(local.into_iter().flatten())
+                {
+                    if let Some(next) = self
+                        .source_imports
+                        .get(&file)
+                        .and_then(|items| items.get(start))
+                    {
+                        pending.push((
+                            self.interned_files[file as usize].to_string(),
+                            next,
+                            suffix.map(str::to_owned),
+                        ));
                     }
                 }
             }

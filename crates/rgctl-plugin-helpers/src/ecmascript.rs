@@ -126,6 +126,21 @@ fn collect_import_clause_children(
         "import_clause" => {
             let mut cursor = node.walk();
             for child in node.children(&mut cursor) {
+                if child.kind() == "identifier" {
+                    if let Ok(local) = child.utf8_text(source) {
+                        symbols.push(import_symbol(
+                            &format!("{name}:{local}"),
+                            child,
+                            file_path,
+                            language,
+                            is_type_only,
+                            module,
+                            Some(local),
+                            Some("default"),
+                        ));
+                    }
+                    continue;
+                }
                 collect_import_clause_children(
                     child,
                     source,
@@ -140,6 +155,28 @@ fn collect_import_clause_children(
         }
         _ => {}
     }
+}
+
+/// A default-exported anonymous class has one stable source declaration slot.
+/// Other class expressions retain their existing language-owned identity.
+pub fn default_export_class_name(node: Node<'_>, source: &[u8]) -> Option<String> {
+    if !matches!(
+        node.kind(),
+        "class" | "class_declaration" | "abstract_class_declaration"
+    ) {
+        return None;
+    }
+    if let Some(name) = node.child_by_field_name("name") {
+        return name.utf8_text(source).ok().map(str::to_owned);
+    }
+    let parent = node
+        .parent()
+        .filter(|parent| parent.kind() == "export_statement")?;
+    let mut cursor = parent.walk();
+    parent
+        .children(&mut cursor)
+        .any(|child| child.kind() == "default")
+        .then(|| "default".to_owned())
 }
 
 /// Source-written named reexports retain both original and exported spellings.
@@ -159,6 +196,44 @@ pub fn extract_reexport_symbols(
         .map(|text| text.trim_matches(['\'', '"']));
     let mut symbols = Vec::new();
     let mut cursor = node.walk();
+    if node
+        .children(&mut cursor)
+        .any(|child| child.kind() == "default")
+    {
+        let declaration = node
+            .child_by_field_name("declaration")
+            .or_else(|| node.child_by_field_name("value"));
+        if let Some(declaration) = declaration {
+            let target = if is_ecmascript_function_node(declaration) {
+                ecmascript_function_symbol_name(declaration, source)
+            } else if declaration.kind() == "identifier" {
+                declaration.utf8_text(source).ok().map(str::to_owned)
+            } else {
+                declaration
+                    .child_by_field_name("name")
+                    .and_then(|name| name.utf8_text(source).ok())
+                    .map(str::to_owned)
+                    .or_else(|| default_export_class_name(declaration, source))
+            };
+            if let Some(target) = target {
+                let mut symbol = import_symbol(
+                    "export-binding:default",
+                    declaration,
+                    file_path,
+                    language,
+                    false,
+                    None,
+                    Some("default"),
+                    Some(&target),
+                );
+                if let Some(binding) = symbol.import_binding.as_mut() {
+                    binding.exported = true;
+                    binding.target_file = Some(file_path.into());
+                }
+                symbols.push(symbol);
+            }
+        }
+    }
     for clause in node.named_children(&mut cursor) {
         if clause.kind() != "export_clause" {
             continue;
@@ -196,6 +271,9 @@ pub fn extract_reexport_symbols(
             );
             if let Some(binding) = symbol.import_binding.as_mut() {
                 binding.exported = true;
+                if module.is_none() {
+                    binding.target_file = Some(file_path.into());
+                }
             }
             symbols.push(symbol);
         }
@@ -610,6 +688,14 @@ pub fn bound_function_expression_name(node: Node, source: &[u8]) -> Option<Strin
                         .and_then(|p| property_key_text(p, source)),
                     _ => None,
                 };
+            }
+            // A directly exported anonymous callable has a stable module slot.
+            "export_statement" => {
+                let mut cursor = parent.walk();
+                return parent
+                    .children(&mut cursor)
+                    .any(|child| child.kind() == "default")
+                    .then(|| "default".to_owned());
             }
             // Peel type / grouping wrappers without consuming a binding.
             "parenthesized_expression"

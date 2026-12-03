@@ -228,6 +228,7 @@ pub fn extract_all_single_pass_in_repo(
         rgctl_plugin_api::LexicalCallTargets::with_semantics(&crate::semantics::SEMANTICS);
     let mut relations = Vec::new();
     let mut pending_calls: Vec<PendingCall<'_>> = Vec::new();
+    let mut constructor_sites = Vec::new();
 
     let mut stack = vec![Visit::Pre(root, 0)];
 
@@ -301,7 +302,10 @@ pub fn extract_all_single_pass_in_repo(
                             )?);
                         }
                     }
-                    "class_declaration" | "abstract_class_declaration" => {
+                    "class_declaration" | "abstract_class_declaration" | "class"
+                        if kind != "class"
+                            || (node.child_by_field_name("name").is_none()
+                                && rgctl_plugin_helpers::ecmascript::default_export_class_name(node, source).is_some()) => {
                         let mut sym = plugin.extract_class(node, source, &file_path_str)?;
                         sym.visibility = exported_visibility(node);
                         let name = sym.name.clone();
@@ -479,6 +483,7 @@ pub fn extract_all_single_pass_in_repo(
                             if let Some(ctor) = node.child_by_field_name("constructor")
                                 && let Some(target) = type_name_from_node(ctor, source)
                             {
+                                let relation_start = relations.len();
                                 relations.push(Relation {
                                     from,
                                     to: simple_type_name(&target),
@@ -489,6 +494,7 @@ pub fn extract_all_single_pass_in_repo(
                                     to_type_hint: None,
                                     ..Default::default()
                                 });
+                                constructor_sites.push((node, relation_start..relations.len()));
                             }
                         }
                     }
@@ -638,6 +644,15 @@ pub fn extract_all_single_pass_in_repo(
     let values = lexical_targets.value_visibility();
     lexical_targets.apply(file_path, &result.symbols, &mut result.relations);
     let import_index = rgctl_plugin_api::ImportCallIndex::new(&result.symbols);
+    for (node, range) in constructor_sites {
+        crate::semantics::annotate_import_call(
+            node,
+            source,
+            &import_index,
+            &values,
+            &mut result.relations[range],
+        );
+    }
     let namespace_calls = crate::semantics::NamespaceCalls::new(&result.symbols);
     for (node, range) in import_call_sites {
         namespace_calls.annotate(node, source, &values, &mut result.relations[range.clone()]);

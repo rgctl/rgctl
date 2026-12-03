@@ -43,6 +43,13 @@ impl JavaScriptPlugin {
     fn find_containing_class_name(&self, node: Node, source: &[u8]) -> Option<String> {
         let mut current = node;
         while let Some(parent) = current.parent() {
+            if parent.kind() == "class"
+                && parent.child_by_field_name("name").is_none()
+                && let Some(name) =
+                    rgctl_plugin_helpers::ecmascript::default_export_class_name(parent, source)
+            {
+                return Some(name);
+            }
             if parent.kind() == "class_declaration" {
                 let mut cursor = parent.walk();
                 for child in parent.children(&mut cursor) {
@@ -241,7 +248,9 @@ impl JavaScriptPlugin {
             }
         }
 
-        let name = name.unwrap_or_else(|| "AnonymousClass".to_string());
+        let name = name
+            .or_else(|| rgctl_plugin_helpers::ecmascript::default_export_class_name(node, source))
+            .unwrap_or_else(|| "AnonymousClass".to_string());
 
         let mut symbol = Symbol {
             name: name.clone(),
@@ -483,7 +492,14 @@ impl JavaScriptPlugin {
             symbols.push(self.extract_function(node, source, file_path)?);
         }
         match node.kind() {
-            "class_declaration" => {
+            "class_declaration" | "class"
+                if node.kind() != "class"
+                    || (node.child_by_field_name("name").is_none()
+                        && rgctl_plugin_helpers::ecmascript::default_export_class_name(
+                            node, source,
+                        )
+                        .is_some()) =>
+            {
                 symbols.push(self.extract_class(node, source, file_path)?);
             }
             "import_statement" => {

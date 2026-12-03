@@ -29,6 +29,13 @@ impl TypeScriptPlugin {
     fn find_containing_class_name(&self, node: Node, source: &[u8]) -> Option<String> {
         let mut current = node;
         while let Some(parent) = current.parent() {
+            if parent.kind() == "class"
+                && parent.child_by_field_name("name").is_none()
+                && let Some(name) =
+                    rgctl_plugin_helpers::ecmascript::default_export_class_name(parent, source)
+            {
+                return Some(name);
+            }
             if matches!(
                 parent.kind(),
                 "class_declaration" | "abstract_class_declaration"
@@ -517,11 +524,13 @@ impl TypeScriptPlugin {
             }
         }
 
-        let name = name.ok_or_else(|| Error::ParseError {
-            file: file_path.into(),
-            line: node.start_position().row + 1,
-            message: "Class missing name".to_string(),
-        })?;
+        let name = name
+            .or_else(|| rgctl_plugin_helpers::ecmascript::default_export_class_name(node, source))
+            .ok_or_else(|| Error::ParseError {
+                file: file_path.into(),
+                line: node.start_position().row + 1,
+                message: "Class missing name".to_string(),
+            })?;
 
         let mut symbol = Symbol {
             name: name.clone(),
@@ -993,7 +1002,14 @@ impl TypeScriptPlugin {
                     }
                 }
 
-                "class_declaration" | "abstract_class_declaration" => {
+                "class_declaration" | "abstract_class_declaration" | "class"
+                    if node.kind() != "class"
+                        || (node.child_by_field_name("name").is_none()
+                            && rgctl_plugin_helpers::ecmascript::default_export_class_name(
+                                node, source,
+                            )
+                            .is_some()) =>
+                {
                     symbols.push(plugin.extract_class(node, source, file_path)?);
                 }
                 "abstract_method_signature" => {
