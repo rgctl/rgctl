@@ -588,8 +588,31 @@ impl GraphBuilder {
     }
 
     fn commit_edge(&mut self, edge: Edge) {
+        self.commit_edge_with_spill_pad(edge, [0u8; 7]);
+    }
+
+    /// Commit an edge; when spilling, `spill_pad` carries its columnar metadata.
+    ///
+    /// Spilled edges should not get `Edge::properties` (P3), so metadata the
+    /// snapshot has a column for (`call_site_line`) is passed as a precomputed 7-byte
+    /// pad instead; any properties the edge does carry are merged in field by field,
+    /// never dropped. Ignored in memory mode, where the edge's properties carry it.
+    fn commit_edge_with_spill_pad(&mut self, edge: Edge, spill_pad: [u8; 7]) {
         if let Some(spill) = self.spill.as_mut() {
-            if let Err(e) = spill.append_edge(&edge) {
+            let res = if spill_pad == [0u8; 7] {
+                spill.append_edge(&edge)
+            } else {
+                let pad = if edge.properties.is_empty() {
+                    spill_pad
+                } else {
+                    rgctl_graph::segmented_spill::merge_edge_pads(
+                        spill_pad,
+                        rgctl_graph::segmented_spill::encode_edge_pad_of(&edge),
+                    )
+                };
+                spill.append_edge_with_pad(edge.from, edge.to, edge.edge_type, pad)
+            };
+            if let Err(e) = res {
                 self.spill_error = Some(e.to_string());
             } else {
                 self.spilled_edges += 1;
@@ -2189,6 +2212,13 @@ impl GraphBuilder {
             }
             let spilling = self.spill.is_some();
             let mut edge = Edge::new(from, to, edge_type);
+            // P3: no `edge.properties` while spilling. `call_site_line` has a pad
+            // column, so it goes straight into the spill key instead.
+            let spill_pad = if spilling && relation.relation_type == RelationType::Calls {
+                rgctl_graph::segmented_spill::call_site_line_pad(relation.location.start_line)
+            } else {
+                [0u8; 7]
+            };
             if !spilling && relation.relation_type == RelationType::Calls {
                 edge = edge.with_property(
                     "call_site_line".to_string(),
@@ -2296,7 +2326,7 @@ impl GraphBuilder {
             {
                 self.append_target_vocab(to, target_vocab);
             }
-            self.commit_edge(edge);
+            self.commit_edge_with_spill_pad(edge, spill_pad);
         }
         Ok(())
     }
@@ -5269,6 +5299,121 @@ class Library {
             builder.edge_count(),
             before + 1,
             "expected CALLS edge for cross-namespace C++ hint"
+        );
+    }
+
+    /// End to end through the `rgctl discover` path: `GraphBuilder::with_spill` must
+    /// carry `call_site_line` into the snapshot (via the spill pad, P3 — no edge
+    /// properties), matching the in-memory builder line for line and digest for digest.
+    #[test]
+    fn spilling_builder_preserves_call_site_line_like_in_memory() {
+        use rgctl_graph::{SnapshotNodeStore, write_columnar_from_nodes_edges};
+
+        let func = |name: &str, line: usize| Symbol {
+            name: name.to_string(),
+            symbol_type: SymbolType::Function,
+            qualified_name: Some(format!("app::{name}")),
+            location: SourceLocation {
+                file: "app.cpp".to_string(),
+                start_line: line,
+                end_line: line + 2,
+                start_column: 0,
+                end_column: 1,
+            },
+            metadata: serde_json::json!({ "language": "cpp" }),
+            ..Default::default()
+        };
+        let call = |from: &str, to: &str, line: usize| Relation {
+            from: format!("app::{from}"),
+            to: to.to_string(),
+            relation_type: RelationType::Calls,
+            location: SourceLocation {
+                file: "app.cpp".to_string(),
+                start_line: line,
+                end_line: line,
+                start_column: 0,
+                end_column: 1,
+            },
+            metadata: serde_json::json!({ "language": "cpp" }),
+            to_qualified_hint: Some(format!("app::{to}")),
+            ..Default::default()
+        };
+        // Two calls main -> helper (duplicate edge, different lines) and one call
+        // whose line exceeds the v5 u16 pad column.
+        let relations = [
+            call("main", "helper", 256),
+            call("main", "helper", 10),
+            call("main", "helper", 50),
+            call("main", "big", 70_000),
+        ];
+        let populate = |builder: &mut GraphBuilder| {
+            let file = builder.ensure_file_node(Path::new("app.cpp"));
+            for (name, line) in [("main", 1), ("helper", 100), ("big", 200)] {
+                builder.add_symbol(&func(name, line), file);
+            }
+            builder.build_resolution_indexes();
+            for rel in &relations {
+                builder.add_relation(rel).unwrap();
+            }
+        };
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut spilling = GraphBuilder::with_spill(dir.path().join("spill")).unwrap();
+        populate(&mut spilling);
+        let spill_path = dir.path().join("spill.bin");
+        let spill_digest =
+            rgctl_graph::write_columnar_from_spill(spilling.finish_spill().unwrap(), &spill_path)
+                .unwrap();
+
+        let mut in_memory = GraphBuilder::new();
+        populate(&mut in_memory);
+        let (nodes, edges) = in_memory.into_graph();
+        let mem_path = dir.path().join("mem.bin");
+        let mem_digest = write_columnar_from_nodes_edges(nodes, edges, &mem_path).unwrap();
+
+        let calls = |path: &Path| {
+            let prepared = SnapshotNodeStore::open(path).unwrap().prepared().unwrap();
+            let name = |id: Uuid| {
+                prepared
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == id)
+                    .map(|n| n.name.to_string())
+                    .unwrap()
+            };
+            let mut out: Vec<_> = prepared
+                .edges
+                .iter()
+                .filter(|e| e.edge_type == EdgeType::Calls)
+                .map(|e| {
+                    (
+                        name(e.from),
+                        name(e.to),
+                        e.get_property("call_site_line").map(str::to_string),
+                    )
+                })
+                .collect();
+            out.sort();
+            out
+        };
+        let expected = vec![
+            (
+                "main".to_string(),
+                "big".to_string(),
+                Some("65535".to_string()),
+            ),
+            // Duplicate edge: earliest call site wins (numeric, not LE byte order).
+            (
+                "main".to_string(),
+                "helper".to_string(),
+                Some("10".to_string()),
+            ),
+        ];
+        assert_eq!(calls(&spill_path), expected, "spilled discover path");
+        assert_eq!(calls(&mem_path), expected, "in-memory path");
+        assert_eq!(
+            spill_digest, mem_digest,
+            "spill and in-memory digests agree"
         );
     }
 
