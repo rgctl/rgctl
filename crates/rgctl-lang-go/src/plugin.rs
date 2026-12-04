@@ -1526,19 +1526,26 @@ mod cri_promote {
             return;
         };
         let plugin = GoPlugin::new().unwrap();
-        let symbols = plugin.extract_symbols(path, &src).unwrap();
-        let qns: Vec<_> = symbols
+        let extraction = plugin.extract_all(path, &src).unwrap();
+        let qns: Vec<_> = extraction
+            .symbols
             .iter()
             .filter(|s| s.name == "RunPodSandbox")
             .filter_map(|s| s.qualified_name.clone())
             .collect();
         assert!(
-            qns.iter().any(|q| q == "RuntimeService.RunPodSandbox"),
-            "{qns:?}"
-        );
-        assert!(
             qns.iter().any(|q| q == "PodSandboxManager.RunPodSandbox"),
-            "{qns:?}"
+            "expected canonical PodSandboxManager.RunPodSandbox declaration: {qns:?}"
+        );
+        // Embedded interface methods are inherited via Extends + OverrideResolver rather
+        // than duplicated as synthetic RuntimeService symbols.
+        assert!(
+            extraction.relations.iter().any(|r| {
+                r.relation_type == RelationType::Extends
+                    && r.from.ends_with("RuntimeService")
+                    && r.to == "PodSandboxManager"
+            }),
+            "expected RuntimeService Extends PodSandboxManager relation"
         );
     }
 }

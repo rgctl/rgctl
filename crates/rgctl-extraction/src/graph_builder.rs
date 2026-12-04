@@ -2636,10 +2636,19 @@ impl GraphBuilder {
             *to_id = None;
         }
 
+        let effective_qualified_hint = to_qualified_hint
+            .clone()
+            .or_else(|| relation.to_qualified_hint.clone());
+        let call_parkable = match relation.call_binding {
+            rgctl_plugin_api::CallBinding::Named => true,
+            rgctl_plugin_api::CallBinding::Receiver | rgctl_plugin_api::CallBinding::Qualified => {
+                effective_qualified_hint.is_some()
+            }
+            rgctl_plugin_api::CallBinding::Unresolved => false,
+        };
         if let Some(from) = from_id
             && !relation.indirect_call
-            && (relation.relation_type != RelationType::Calls
-                || relation.call_binding == rgctl_plugin_api::CallBinding::Named)
+            && (relation.relation_type != RelationType::Calls || call_parkable)
         {
             self.park_relation_if_needed(
                 relation,
@@ -2659,9 +2668,7 @@ impl GraphBuilder {
                                 .map(str::to_string)
                         }
                     }),
-                to_qualified_hint
-                    .clone()
-                    .or_else(|| relation.to_qualified_hint.clone()),
+                effective_qualified_hint,
             );
         }
 
