@@ -225,12 +225,10 @@ fn namespace_node(mut node: Node, repo_name: &str) -> (Uuid, Node) {
     node.properties
         .insert("repo_name".to_string(), repo_name.to_string());
     if let Some(fp) = node.file_path.as_deref() {
-        if !fp.starts_with(&format!("{repo_name}/")) {
-            let namespaced = format!("{repo_name}/{fp}");
-            node.file_path = Some(namespaced.clone().into());
-            if node.node_type == NodeType::File {
-                node.name = namespaced.into();
-            }
+        let namespaced = format!("{repo_name}/{fp}");
+        node.file_path = Some(namespaced.clone().into());
+        if node.node_type == NodeType::File {
+            node.name = namespaced.into();
         }
     } else if node.node_type == NodeType::File {
         let namespaced = format!("{repo_name}/{}", node.name.as_str());
@@ -487,6 +485,39 @@ enum ResolveOutcome {
     Unresolved,
 }
 
+// Reserve every input basename before suffixing repeated names, so a generated
+// namespace cannot take the name of another repository (e.g. "service-2").
+fn merge_inputs(repos: &[PathBuf]) -> Result<Vec<(PathBuf, String)>> {
+    let mut inputs = Vec::with_capacity(repos.len());
+    let mut reserved = HashSet::new();
+    for repo in repos {
+        let dir = resolve_repo_rgctl_dir(repo)?;
+        let name = repo_display_name(repo, &dir);
+        reserved.insert(name.clone());
+        inputs.push((dir, name));
+    }
+    let mut counts = HashMap::new();
+    // Assign suffixes in path order independently of merge argument order.
+    let mut indices: Vec<_> = (0..inputs.len()).collect();
+    indices.sort_by(|&a, &b| inputs[a].0.cmp(&inputs[b].0));
+    for index in indices {
+        let name = &mut inputs[index].1;
+        let count = counts.entry(name.clone()).or_insert(0);
+        *count += 1;
+        if *count > 1 {
+            loop {
+                let candidate = format!("{name}-{count}");
+                if reserved.insert(candidate.clone()) {
+                    *name = candidate;
+                    break;
+                }
+                *count += 1;
+            }
+        }
+    }
+    Ok(inputs)
+}
+
 /// Merge multiple discovered repositories into one columnar snapshot under `out`.
 pub fn merge_repositories(repos: &[PathBuf], out: &Path) -> Result<MergeReport> {
     if repos.is_empty() {
@@ -496,98 +527,54 @@ pub fn merge_repositories(repos: &[PathBuf], out: &Path) -> Result<MergeReport> 
     }
 
     let mut repo_names = Vec::with_capacity(repos.len());
-    let mut per_repo_nodes: Vec<Vec<Node>> = Vec::with_capacity(repos.len());
-    let mut per_repo_edges: Vec<Vec<Edge>> = Vec::with_capacity(repos.len());
-    let mut per_repo_parked: Vec<Vec<ParkedRelationRecord>> = Vec::with_capacity(repos.len());
+    let mut merged_nodes = Vec::new();
+    let mut merged_edges = Vec::new();
+    let mut node_repo = HashMap::new();
+    let mut route_canonical = HashMap::new();
+    let mut seen_edges = HashSet::new();
+    let mut parked_with_repo = Vec::new();
 
-    for repo in repos {
-        let rgctl = resolve_repo_rgctl_dir(repo)?;
-        let name = repo_display_name(repo, &rgctl);
-        let snap = rgctl.join(SNAPSHOT_FILE);
-        let backend = MmappedGraphSnapshot::open(&snap)?.hydrate_backend()?;
-        let nodes = backend.all_nodes()?;
-        let edges = backend.all_edges()?;
-        let parked_path = rgctl.join(PARKED_RELATIONS_FILE);
-        let parked = if parked_path.is_file() {
-            load_parked_relations(&parked_path)?
-        } else {
-            Vec::new()
-        };
-        repo_names.push(name);
-        per_repo_nodes.push(nodes);
-        per_repo_edges.push(edges);
-        per_repo_parked.push(parked);
-    }
+    for (repo_idx, (rgctl, repo_name)) in merge_inputs(repos)?.into_iter().enumerate() {
+        let input = MmappedGraphSnapshot::open(&rgctl.join(SNAPSHOT_FILE))?.prepared()?;
 
-    // Namespace nodes; route dedup across repos.
-    let mut merged_nodes: Vec<Node> = Vec::new();
-    let mut node_repo: HashMap<Uuid, usize> = HashMap::new();
-    let mut route_canonical: HashMap<String, Uuid> = HashMap::new();
-    let mut id_remap: HashMap<Uuid, Uuid> = HashMap::new();
-
-    for (repo_idx, nodes) in per_repo_nodes.into_iter().enumerate() {
-        let repo_name = &repo_names[repo_idx];
-        for node in nodes {
-            let (old_id, node) = namespace_node(node, repo_name);
-            if old_id != node.id {
-                id_remap.insert(old_id, node.id);
-            }
+        // IDs in edges and parked records belong to this input snapshot. Assign
+        // their final merged IDs once, including canonical routes shared by inputs.
+        let mut id_remap = FxHashMap::default();
+        for node in input.nodes {
+            let (old_id, node) = namespace_node(node, &repo_name);
             if is_route_node(&node) {
-                let route_key = node
-                    .qualified_name
-                    .as_deref()
-                    .unwrap_or(node.name.as_str())
-                    .to_string();
-                if let Some(&canon) = route_canonical.get(&route_key) {
+                let route_key = node.qualified_name.as_deref().unwrap_or(node.name.as_str());
+                if let Some(&canon) = route_canonical.get(route_key) {
                     id_remap.insert(old_id, canon);
-                    id_remap.insert(node.id, canon);
                     continue;
                 }
-                route_canonical.insert(route_key, node.id);
+                route_canonical.insert(route_key.to_owned(), node.id);
+            }
+            if node.id != old_id {
+                id_remap.insert(old_id, node.id);
             }
             node_repo.insert(node.id, repo_idx);
             merged_nodes.push(node);
         }
-    }
-
-    let remap = |id: Uuid| {
-        let mut cur = id;
-        // Follow at most a short remap chain (namespace → route canon).
-        for _ in 0..4 {
-            match id_remap.get(&cur) {
-                Some(&next) if next != cur => cur = next,
-                _ => break,
-            }
-        }
-        cur
-    };
-
-    let mut merged_edges: Vec<Edge> = Vec::new();
-    let mut seen_edges: HashSet<(Uuid, Uuid, EdgeType)> = HashSet::new();
-    for edges in per_repo_edges {
-        for mut edge in edges {
+        let remap = |id| id_remap.get(&id).copied().unwrap_or(id);
+        for mut edge in input.edges {
             edge.from = remap(edge.from);
             edge.to = remap(edge.to);
-            let key = (edge.from, edge.to, edge.edge_type);
-            if seen_edges.insert(key) {
+            if seen_edges.insert((edge.from, edge.to, edge.edge_type)) {
                 merged_edges.push(edge);
             }
         }
-    }
-
-    // Remap parked from/stub ids for route dedup.
-    let mut parked_with_repo: Vec<(usize, ParkedRelationRecord)> = Vec::new();
-    let mut parked_relations_evaluated = 0usize;
-    for (repo_idx, parked) in per_repo_parked.into_iter().enumerate() {
-        for mut rec in parked {
-            parked_relations_evaluated += 1;
-            rec.from_node_id = remap(rec.from_node_id);
-            if let Some(stub) = rec.stub_node_id.as_mut() {
-                *stub = remap(*stub);
+        let parked_path = rgctl.join(PARKED_RELATIONS_FILE);
+        if parked_path.is_file() {
+            for mut rec in load_parked_relations(&parked_path)? {
+                rec.from_node_id = remap(rec.from_node_id);
+                rec.stub_node_id = rec.stub_node_id.map(remap);
+                parked_with_repo.push((repo_idx, rec));
             }
-            parked_with_repo.push((repo_idx, rec));
         }
+        repo_names.push(repo_name);
     }
+    let parked_relations_evaluated = parked_with_repo.len();
 
     let export_index = CrossRepoExportIndex::build(&merged_nodes, &node_repo, &repo_names);
 

@@ -183,9 +183,22 @@ impl ProcessingPipeline {
         } else {
             None
         };
+        // A scan may cover a subtree of its repository. An unrelated output
+        // directory, however, cannot supply module declarations or source paths.
+        let store_contains_source = source_root.starts_with(store)
+            || source_root
+                .canonicalize()
+                .ok()
+                .zip(store.canonicalize().ok())
+                .is_some_and(|(source, store)| source.starts_with(store));
+        let repo_root = if store_contains_source {
+            store
+        } else {
+            source_root
+        };
         let mut extractor = Extractor::new(Arc::clone(&self.registry))
             .with_lossless(self.config.lossless)
-            .with_repo_root(source_root.to_path_buf());
+            .with_repo_root(repo_root);
         if let Some(ref facts) = facts {
             extractor = extractor.with_facts_cache(Arc::clone(facts));
         }

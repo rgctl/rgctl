@@ -2648,7 +2648,9 @@ impl GraphBuilder {
         };
         if let Some(from) = from_id
             && !relation.indirect_call
-            && (relation.relation_type != RelationType::Calls || call_parkable)
+            && (relation.relation_type != RelationType::Calls
+                || call_parkable
+                || (to_id.is_none() && self.can_park_imported_receiver(relation)))
         {
             self.park_relation_if_needed(
                 relation,
@@ -3042,6 +3044,38 @@ impl GraphBuilder {
         self.add_edge(id, file_id, EdgeType::DefinedIn);
         self.add_edge(file_id, id, EdgeType::Contains);
         id
+    }
+
+    // Park only an imported, declared owner and an exact overload key. Merge
+    // recognizes the discriminator and declines the call if the key is missing
+    // or ambiguous across repositories.
+    fn can_park_imported_receiver(&self, relation: &Relation) -> bool {
+        if relation.call_binding != rgctl_plugin_api::CallBinding::Receiver
+            || relation.is_inferred_callable_owner()
+            || relation.extension_receiver_type.is_some()
+            || relation.receiver_type_constraints.is_some()
+            || (relation.explicit_generic_arity_val().is_some()
+                && relation.to_identity_discriminator_str().is_none())
+            || (relation.to_identity_discriminator_str().is_none()
+                && relation.argument_identity_discriminator_str().is_none())
+        {
+            return false;
+        }
+        let Some(dispatch) = relation.dispatch.as_deref() else {
+            return false;
+        };
+        let Some(qualified) = relation.to_qualified_hint.as_deref() else {
+            return false;
+        };
+        let owner = dispatch.owner.as_ref();
+        dispatch.kind == rgctl_plugin_api::DispatchKind::Receiver
+            && split_owner_method(qualified).is_some_and(|(declared, _)| declared == owner)
+            && !self.symbols_by_qualified.contains_key(qualified)
+            && self
+                .file_imports_index
+                .get(&relation.location.file)
+                .and_then(|bindings| bindings.get(type_simple_name(owner)))
+                .is_some_and(|imported| imported == owner)
     }
 
     /// Park unresolved / external-stub targets for cross-repo merge when applicable.

@@ -38,6 +38,21 @@ fn merge_preserves_callable_evidence_and_never_falls_back_to_another_overload() 
         index.resolve_parked(&record, 0),
         ResolveOutcome::Unresolved
     ));
+
+    let other_int = Node::new(NodeType::Function, "quote")
+        .with_qualified_name("Library.quote")
+        .with_identity_discriminator("(int)");
+    let owners = HashMap::from([(int.id, 1), (other_int.id, 2)]);
+    let index = CrossRepoExportIndex::build(
+        &[int, other_int],
+        &owners,
+        &["caller".into(), "library".into(), "other".into()],
+    );
+    record.to_qualified_hint = Some("Library.quote\u{1f}args:(int)".into());
+    assert!(matches!(
+        index.resolve_parked(&record, 0),
+        ResolveOutcome::Ambiguous
+    ));
 }
 
 #[test]
