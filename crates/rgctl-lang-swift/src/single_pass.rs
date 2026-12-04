@@ -1590,7 +1590,7 @@ pub fn extract_all_single_pass(
             rel.location.start_column = target.start_position().column;
             rel.call_site_start_byte = Some(target.start_byte() as u32);
             rel.call_site_byte_len =
-                u16::try_from(pending.node.end_byte() - target.start_byte()).ok();
+                u16::try_from(pending.node.end_byte().saturating_sub(target.start_byte())).ok();
         }
         relations.push(rel);
         rgctl_plugin_helpers::callable_identity::call(
@@ -1622,7 +1622,12 @@ pub fn extract_all_single_pass(
         &mut relations,
     );
 
-    lexical_targets.apply(file_path, &ctx.symbols, &mut relations);
+    lexical_targets.apply_with_visibility(
+        file_path,
+        &ctx.symbols,
+        &mut relations,
+        &value_visibility,
+    );
     for (relation_index, target_index) in private_calls {
         let relation = &mut relations[relation_index];
         let target = &ctx.symbols[target_index];

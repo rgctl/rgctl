@@ -386,7 +386,11 @@ impl OriginAnalysis {
                 query.diagnostic(OriginDiagnostic::InvalidCall(call));
                 continue;
             }
-            query.members.entry(call).or_default().push(member);
+            query
+                .members
+                .entry((call, member.receiver_type))
+                .or_default()
+                .push(member);
         }
         let mut ordered_constructors = constructors.to_vec();
         ordered_constructors
@@ -469,7 +473,7 @@ struct Query<'a, C: InterproceduralCfgAccess + ?Sized> {
     loaded: HashSet<Uuid>,
     targets: HashSet<InvocationTarget>,
     bound_calls: HashSet<CallRef>,
-    members: HashMap<CallRef, Vec<MemberCandidate>>,
+    members: rustc_hash::FxHashMap<(CallRef, Uuid), Vec<MemberCandidate>>,
     receivers: HashMap<ValueRef, Vec<CallRef>>,
     projections: HashMap<(ValueRef, u32), Vec<ValueRef>>,
     receiver_evidence: HashSet<ReceiverTarget>,
@@ -512,7 +516,7 @@ impl<'a, C: InterproceduralCfgAccess + ?Sized> Query<'a, C> {
             loaded: HashSet::new(),
             targets: HashSet::new(),
             bound_calls: HashSet::new(),
-            members: HashMap::new(),
+            members: rustc_hash::FxHashMap::default(),
             receivers: HashMap::new(),
             projections: HashMap::new(),
             receiver_evidence: HashSet::new(),
@@ -578,6 +582,13 @@ impl<'a, C: InterproceduralCfgAccess + ?Sized> Query<'a, C> {
             self.diagnostic(OriginDiagnostic::MissingFunction(function));
             return;
         };
+        if !cfg.operands.valid_references() {
+            self.diagnostic(OriginDiagnostic::Local {
+                function,
+                diagnostic: LocalFlowDiagnostic::PartialOperands,
+            });
+            return;
+        }
         let statements = cfg
             .blocks
             .values()
@@ -902,14 +913,15 @@ impl<'a, C: InterproceduralCfgAccess + ?Sized> Query<'a, C> {
                 continue;
             };
             for call in calls {
-                let candidates = self.members.get(&call).cloned().unwrap_or_default();
+                let candidates = self
+                    .members
+                    .get(&(call, type_id))
+                    .cloned()
+                    .unwrap_or_default();
                 let mut matched = false;
                 for member in candidates {
                     if !self.step() {
                         break;
-                    }
-                    if member.receiver_type != type_id {
-                        continue;
                     }
                     matched = true;
                     let evidence = ReceiverTarget {

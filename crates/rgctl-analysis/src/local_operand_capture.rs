@@ -1,14 +1,15 @@
 //! Link native expression occurrences to scoped CFG positions while lowering.
 use super::*;
+use crate::hash_maps::{FxHashMap, FxHashSet};
 use crate::operands::*;
 
 #[derive(Default)]
 pub(super) struct OperandAnchors {
-    names: HashMap<String, OperandNameId>,
-    values: HashMap<(u32, u32), ExpressionId>,
-    assignments: HashMap<(u32, u32), ExpressionId>,
+    names: FxHashMap<String, OperandNameId>,
+    values: FxHashMap<(u32, u32), ExpressionId>,
+    assignments: FxHashMap<(u32, u32), ExpressionId>,
     reads: Vec<(OperandSpan, ExpressionId, OperandNameId)>,
-    slots: HashMap<String, LocalSlotId>,
+    slots: FxHashMap<String, LocalSlotId>,
 }
 
 fn checked_index(value: usize) -> Result<u32> {
@@ -22,14 +23,19 @@ fn checked_index(value: usize) -> Result<u32> {
 impl OperandAnchors {
     pub(super) fn new(facts: &FunctionOperands) -> Self {
         let mut result = Self::default();
+        if facts.status != OperandStatus::Captured {
+            return result;
+        }
+        result.names.reserve(facts.names.len());
         for (i, name) in facts.names.iter().enumerate() {
             result.names.insert(name.clone(), OperandNameId(i as u32));
         }
-        let selectors: HashSet<_> = if facts.language == OperandLanguage::Java {
+        let selectors: FxHashSet<_> = if facts.language == OperandLanguage::Java {
             facts.calls.iter().map(|call| call.callee).collect()
         } else {
-            HashSet::new()
+            FxHashSet::default()
         };
+        result.values.reserve(facts.expressions.len());
         for (i, expression) in facts.expressions.iter().enumerate() {
             let id = ExpressionId(i as u32);
             if let Some(span) = expression.span {
@@ -92,7 +98,10 @@ impl CfgBuilder<'_> {
     }
 
     pub(super) fn capture_local_reads(&mut self, node: Node<'_>, used: &[String]) -> Result<()> {
-        if self.cfg.operands.status != OperandStatus::Captured {
+        if self.cfg.operands.status != OperandStatus::Captured
+            || used.is_empty()
+            || self.operand_anchors.reads.is_empty()
+        {
             return Ok(());
         }
         let start = checked_index(node.start_byte())?;
@@ -140,7 +149,9 @@ impl CfgBuilder<'_> {
         source: &[u8],
         defined: &[DefVar],
     ) -> Result<()> {
-        if self.cfg.operands.status != OperandStatus::Captured {
+        if self.cfg.operands.status != OperandStatus::Captured
+            || !defined.iter().any(|d| matches!(d, DefVar::Local(_)))
+        {
             return Ok(());
         }
         let candidates = crate::operands::local_write_sources(node);

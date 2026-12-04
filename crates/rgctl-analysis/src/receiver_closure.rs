@@ -112,8 +112,9 @@ pub fn closed_local_receivers(
         let mut complete = true;
         while let Some((value, exit)) = pending.pop() {
             if checks >= max_checks {
-                complete = false;
-                break;
+                // Fail closed on budget exhaustion rather than returning partial results (PRACTICES P6).
+                out.clear();
+                return out;
             }
             checks += 1;
             if exit {

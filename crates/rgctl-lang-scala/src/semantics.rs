@@ -288,6 +288,41 @@ impl SourceNamespaces {
     }
 
     fn observe_parameter(&mut self, node: Node<'_>, source: &[u8]) {
+        if node.kind() == "val_definition" {
+            let Some(pattern) = node
+                .child_by_field_name("pattern")
+                .filter(|pattern| pattern.kind() == "identifier")
+            else {
+                return;
+            };
+            let type_node = node.child_by_field_name("type").or_else(|| {
+                node.child_by_field_name("value")
+                    .filter(|value| value.kind() == "instance_expression")
+                    .and_then(|inst| {
+                        inst.child_by_field_name("type")
+                            .or_else(|| inst.named_child(0))
+                    })
+                    .map(|ty| {
+                        if ty.kind() == "call_expression" {
+                            ty.child_by_field_name("function").unwrap_or(ty)
+                        } else {
+                            ty
+                        }
+                    })
+            });
+            if let Some(type_) = type_node {
+                let nominal = nominal_type(type_, source).and_then(|name| {
+                    self.type_bounds
+                        .get(&name)
+                        .and_then(|bounds| bounds.last())
+                        .cloned()
+                        .unwrap_or(Some(name))
+                });
+                self.parameter_types
+                    .insert((pattern.start_byte(), pattern.end_byte()), nominal);
+            }
+            return;
+        }
         if !matches!(node.kind(), "parameter" | "binding") {
             return;
         }

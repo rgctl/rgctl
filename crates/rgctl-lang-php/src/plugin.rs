@@ -1470,7 +1470,7 @@ fn walk_php_calls(
         }
     }
     let visibility = lexical_targets.value_visibility();
-    lexical_targets.apply(file_path, symbols, relations);
+    lexical_targets.apply_with_visibility(file_path, symbols, relations, &visibility);
     for (node, range) in import_call_sites {
         namespace_calls.annotate(node, source, &mut relations[range.clone()]);
         import_calls.annotate(node, source, &mut relations[range.clone()]);

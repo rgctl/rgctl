@@ -16,6 +16,10 @@ use crate::{
 use std::collections::{BTreeSet, HashMap, HashSet};
 use uuid::Uuid;
 
+type ProducerContextKey = (ValueRef, Vec<InvocationTarget>);
+type ProducerResult = (BTreeSet<Uuid>, HashSet<ValueRef>);
+type ProducerMemo = HashMap<ProducerContextKey, ProducerResult>;
+
 /// Immutable native local flow and resolver-qualified direct bindings, reusable
 /// across entrypoint queries. There is no per-query source parsing or graph clone.
 pub struct ContextReceiverProgram {
@@ -23,7 +27,7 @@ pub struct ContextReceiverProgram {
     bad: HashSet<ValueRef>,
     bad_functions: HashSet<Uuid>,
     roots: HashMap<ValueRef, BTreeSet<Uuid>>,
-    formals: HashMap<(InvocationTarget, ValueRef), Vec<ValueRef>>,
+    formals: HashMap<(InvocationTarget, ValueRef), Vec<(ValueRef, bool)>>,
     returns: HashMap<InvocationTarget, Vec<(ValueRef, ValueRef)>>,
     targets: HashMap<CallRef, Vec<InvocationTarget>>,
     invalid: HashSet<InvocationTarget>,
@@ -53,16 +57,22 @@ impl ContextReceiverProgram {
             invalid: HashSet::new(),
             limited: false,
         };
-        if functions.len() > limits.max_functions
+        let mut sorted_functions = functions.to_vec();
+        sorted_functions.sort_unstable();
+        sorted_functions.dedup();
+        let mut sorted_targets = targets.to_vec();
+        sorted_targets.sort_by_key(|t| (t.call.caller, t.call.site.0, t.callee));
+        sorted_targets.dedup();
+        if sorted_functions.len() > limits.max_functions
             || roots.len() > limits.max_facts
-            || targets.len() > limits.max_targets
+            || sorted_targets.len() > limits.max_targets
         {
             out.limited = true;
             return out;
         }
         let mut records = 0usize;
         let mut transfers = 0usize;
-        for &function in functions {
+        for &function in &sorted_functions {
             let Some(cfg) = icfg.get_cfg(function) else {
                 out.bad_functions.insert(function);
                 continue;
@@ -74,11 +84,7 @@ impl ContextReceiverProgram {
             }
             if cfg.operands.status != OperandStatus::Captured
                 || !cfg.operands.valid_references()
-                || cfg
-                    .operands
-                    .diagnostics
-                    .iter()
-                    .any(|d| d.kind != OperandDiagnosticKind::NestedCallable)
+                || !cfg.operands.diagnostics.is_empty()
             {
                 out.bad_functions.insert(function);
                 continue;
@@ -99,7 +105,6 @@ impl ContextReceiverProgram {
                             expression: e,
                         });
                     }
-                    LocalFlowDiagnostic::PartialOperands => {}
                     _ => {
                         out.bad_functions.insert(function);
                     }
@@ -130,8 +135,14 @@ impl ContextReceiverProgram {
                 .insert(root.type_id);
         }
         let mut bindings = CallBindings::new(icfg);
-        for &target in targets {
+        for &target in &sorted_targets {
             out.targets.entry(target.call).or_default().push(target);
+            if sorted_functions.binary_search(&target.call.caller).is_err()
+                || sorted_functions.binary_search(&target.callee).is_err()
+            {
+                out.invalid.insert(target);
+                continue;
+            }
             let Ok(binding) = bindings.bind_invocation(target) else {
                 out.invalid.insert(target);
                 continue;
@@ -151,13 +162,17 @@ impl ContextReceiverProgram {
                     continue;
                 };
                 match transfer.kind {
-                    TransferKind::ActualToFormal
-                    | TransferKind::ReceiverToFormal
-                    | TransferKind::DefaultToFormal { .. } => {
+                    TransferKind::ActualToFormal | TransferKind::ReceiverToFormal => {
                         out.formals
                             .entry((target, transfer.to))
                             .or_default()
-                            .push(from);
+                            .push((from, false));
+                    }
+                    TransferKind::DefaultToFormal { .. } => {
+                        out.formals
+                            .entry((target, transfer.to))
+                            .or_default()
+                            .push((from, true));
                     }
                     TransferKind::ReturnToResult { position: 0 } => {
                         out.returns
@@ -203,12 +218,12 @@ impl ContextReceiverProgram {
         };
         let mut remaining = max_steps;
         let mut out = Vec::new();
+        let mut memo: ProducerMemo = HashMap::new();
         for (site, call) in cfg.operands.calls.iter().enumerate() {
             let Some(receiver) = call.receiver else {
                 continue;
             };
-            let mut active = HashSet::new();
-            if let Some((types, allocations)) = self.producers(
+            if let Some((types, allocations)) = self.producers_iterative(
                 icfg,
                 ValueRef {
                     function,
@@ -216,7 +231,7 @@ impl ContextReceiverProgram {
                 },
                 context,
                 &mut remaining,
-                &mut active,
+                &mut memo,
             ) {
                 if !types.is_empty() {
                     out.push(ProgramClosedReceiver {
@@ -239,41 +254,91 @@ impl ContextReceiverProgram {
         }
         out
     }
-    fn producers<C: InterproceduralCfgAccess + ?Sized>(
+    fn producers_iterative<C: InterproceduralCfgAccess + ?Sized>(
         &self,
         icfg: &C,
-        value: ValueRef,
-        context: &[InvocationTarget],
+        start_value: ValueRef,
+        start_context: &[InvocationTarget],
         remaining: &mut usize,
-        active: &mut HashSet<(ValueRef, Vec<InvocationTarget>)>,
-    ) -> Option<(BTreeSet<Uuid>, HashSet<ValueRef>)> {
-        *remaining = remaining.checked_sub(1)?;
-        if context.len() > 32 || active.len() > 256 || self.bad_functions.contains(&value.function)
-        {
-            return None;
+        memo: &mut ProducerMemo,
+    ) -> Option<ProducerResult> {
+        struct Frame {
+            key: ProducerContextKey,
+            predecessors: Vec<ProducerContextKey>,
+            next: usize,
+            types: BTreeSet<Uuid>,
+            allocations: HashSet<ValueRef>,
         }
-        let key = (value, context.to_vec());
-        if !active.insert(key.clone()) {
-            return None;
+        let mut active: HashSet<ProducerContextKey> = HashSet::new();
+        let mut stack: Vec<Frame> = Vec::new();
+        let mut pending: Option<ProducerContextKey> = Some((start_value, start_context.to_vec()));
+        let mut completed: Option<ProducerResult> = None;
+
+        loop {
+            if let Some((value, ctx)) = pending.take() {
+                let key = (value, ctx);
+                if let Some(cached) = memo.get(&key) {
+                    completed = Some(cached.clone());
+                } else {
+                    *remaining = remaining.checked_sub(1)?;
+                    if key.1.len() > 32
+                        || active.len() > 256
+                        || self.bad_functions.contains(&key.0.function)
+                        || !active.insert(key.clone())
+                    {
+                        return None;
+                    }
+                    if let Some(types) = self.roots.get(&key.0) {
+                        let res = (types.clone(), HashSet::from([key.0]));
+                        active.remove(&key);
+                        memo.insert(key, res.clone());
+                        completed = Some(res);
+                    } else if self.bad.contains(&key.0) {
+                        return None;
+                    } else {
+                        let predecessors = self.direct_predecessors(icfg, key.0, &key.1)?;
+                        if predecessors.is_empty() {
+                            return None;
+                        }
+                        stack.push(Frame {
+                            key,
+                            predecessors,
+                            next: 0,
+                            types: BTreeSet::new(),
+                            allocations: HashSet::new(),
+                        });
+                    }
+                }
+            }
+
+            if let Some((t, a)) = completed.take() {
+                let Some(top) = stack.last_mut() else {
+                    return Some((t, a));
+                };
+                top.types.extend(t);
+                top.allocations.extend(a);
+            }
+
+            let top = stack.last_mut()?;
+            if top.next < top.predecessors.len() {
+                let idx = top.next;
+                top.next += 1;
+                pending = Some(top.predecessors[idx].clone());
+            } else {
+                let frame = stack.pop()?;
+                active.remove(&frame.key);
+                let res = (frame.types, frame.allocations);
+                memo.insert(frame.key, res.clone());
+                completed = Some(res);
+            }
         }
-        let result = self.visit(icfg, value, context, remaining, active);
-        active.remove(&key);
-        result
     }
-    fn visit<C: InterproceduralCfgAccess + ?Sized>(
+    fn direct_predecessors<C: InterproceduralCfgAccess + ?Sized>(
         &self,
         icfg: &C,
         value: ValueRef,
         context: &[InvocationTarget],
-        remaining: &mut usize,
-        active: &mut HashSet<(ValueRef, Vec<InvocationTarget>)>,
-    ) -> Option<(BTreeSet<Uuid>, HashSet<ValueRef>)> {
-        if let Some(types) = self.roots.get(&value) {
-            return Some((types.clone(), HashSet::from([value])));
-        }
-        if self.bad.contains(&value) {
-            return None;
-        }
+    ) -> Option<Vec<(ValueRef, Vec<InvocationTarget>)>> {
         let cfg = icfg.get_cfg(value.function)?;
         let expression = cfg.operands.expressions.get(value.expression.0 as usize)?;
         let mut predecessors = Vec::new();
@@ -283,8 +348,8 @@ impl ContextReceiverProgram {
                 if frame.callee != value.function || self.invalid.contains(&frame) {
                     return None;
                 }
-                for &from in self.formals.get(&(frame, value))? {
-                    let parent = if from.function == value.function {
+                for &(from, is_default) in self.formals.get(&(frame, value))? {
+                    let parent = if is_default {
                         context.to_vec()
                     } else {
                         context[..context.len() - 1].to_vec()
@@ -328,17 +393,7 @@ impl ContextReceiverProgram {
             }
             _ => return None,
         }
-        if predecessors.is_empty() {
-            return None;
-        }
-        let mut types = BTreeSet::new();
-        let mut allocations = HashSet::new();
-        for (from, path) in predecessors {
-            let (t, a) = self.producers(icfg, from, &path, remaining, active)?;
-            types.extend(t);
-            allocations.extend(a);
-        }
-        Some((types, allocations))
+        Some(predecessors)
     }
 }
 
@@ -377,14 +432,32 @@ pub fn simple_nominal_classes(
             && n.named_children(&mut n.walk())
                 .any(|n| n.kind() == "dotted_name" && n.utf8_text(source).ok() == Some("Protocol"))
     });
-    fn simple(
-        node: tree_sitter::Node<'_>,
+    let mut by_name: HashMap<&str, Option<tree_sitter::Node<'_>>> =
+        HashMap::with_capacity(classes.len());
+    for &cls in &classes {
+        if let Some(name) = cls
+            .child_by_field_name("name")
+            .and_then(|n| n.utf8_text(source).ok())
+        {
+            by_name
+                .entry(name)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(cls));
+        }
+    }
+    let mut memo: HashMap<usize, bool> = HashMap::with_capacity(classes.len());
+    fn simple<'a>(
+        node: tree_sitter::Node<'a>,
         language: &str,
         source: &[u8],
-        classes: &[tree_sitter::Node<'_>],
+        by_name: &HashMap<&str, Option<tree_sitter::Node<'a>>>,
         protocol: bool,
         active: &mut HashSet<usize>,
+        memo: &mut HashMap<usize, bool>,
     ) -> bool {
+        if let Some(&cached) = memo.get(&node.id()) {
+            return cached;
+        }
         if !active.insert(node.id()) || active.len() > 64 {
             return false;
         }
@@ -415,17 +488,12 @@ pub fn simple_nominal_classes(
                     if name == "Protocol" && protocol {
                         continue;
                     }
-                    let candidates: Vec<_> = classes
-                        .iter()
-                        .filter(|n| {
-                            n.child_by_field_name("name")
-                                .and_then(|n| n.utf8_text(source).ok())
-                                == Some(name)
-                        })
-                        .collect();
-                    if candidates.len() != 1
-                        || !simple(*candidates[0], language, source, classes, protocol, active)
-                    {
+                    let Some(Some(candidate)) = by_name.get(name) else {
+                        return false;
+                    };
+                    if !simple(
+                        *candidate, language, source, by_name, protocol, active, memo,
+                    ) {
                         return false;
                     }
                 }
@@ -474,18 +542,22 @@ pub fn simple_nominal_classes(
             true
         })();
         active.remove(&node.id());
+        memo.insert(node.id(), result);
         result
     }
+    let mut active = HashSet::new();
     classes
         .iter()
         .filter(|n| {
+            active.clear();
             simple(
                 **n,
                 language,
                 source,
-                &classes,
+                &by_name,
                 protocol,
-                &mut HashSet::new(),
+                &mut active,
+                &mut memo,
             )
         })
         .filter_map(|n| {
@@ -668,5 +740,46 @@ mod tests {
                 "{language}"
             );
         }
+    }
+
+    #[test]
+    fn targets_outside_function_inventory_and_input_order_are_handled_soundly() {
+        let f1 = Uuid::from_u128(10);
+        let f2 = Uuid::from_u128(20);
+        let outside = Uuid::from_u128(99);
+        let cfg1 =
+            build_cfg_for_function("java", "class A { void a(X x) { x.run(); } }", "a").unwrap();
+        let cfg2 = build_cfg_for_function("java", "class B { void b() {} }", "b").unwrap();
+        let icfg = InterproceduralCFG::from_cfg_archive(
+            &MemoryBackend::new(),
+            HashMap::from([(f1, cfg1), (f2, cfg2)]),
+        )
+        .unwrap();
+        let target = InvocationTarget {
+            call: CallRef {
+                caller: f1,
+                site: CallSiteId(0),
+            },
+            callee: outside,
+            receiver: ReceiverSupply::None,
+        };
+        let p_ab = ContextReceiverProgram::build(
+            &icfg,
+            &[f1, f2],
+            &[],
+            &[target],
+            OriginLimits::default(),
+        );
+        let p_ba = ContextReceiverProgram::build(
+            &icfg,
+            &[f2, f1],
+            &[],
+            &[target],
+            OriginLimits::default(),
+        );
+        assert!(p_ab.invalid.contains(&target));
+        assert!(p_ba.invalid.contains(&target));
+        assert!(p_ab.receivers(&icfg, f1, &[], 1000).is_empty());
+        assert!(p_ba.receivers(&icfg, f1, &[], 1000).is_empty());
     }
 }

@@ -399,11 +399,12 @@ pub fn extract_all_single_pass_in_repo(
                 if pushed_scope {
                     stack.push(Visit::LeaveScope);
                 }
-                for i in (0..node.child_count()).rev() {
-                    if let Some(child) = node.child(i) {
-                        stack.push(Visit::Pre(child, depth + 1));
-                    }
+                let child_start = stack.len();
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    stack.push(Visit::Pre(child, depth + 1));
                 }
+                stack[child_start..].reverse();
             }
         }
     }
@@ -476,7 +477,12 @@ pub fn extract_all_single_pass_in_repo(
         &mut result.relations,
     );
     let values = lexical_targets.value_visibility();
-    lexical_targets.apply(file_path, &result.symbols, &mut result.relations);
+    lexical_targets.apply_with_visibility(
+        file_path,
+        &result.symbols,
+        &mut result.relations,
+        &values,
+    );
     let receivers = crate::semantics::ReceiverTargets::new(root, source, &result.symbols, &values);
     let import_index = rgctl_plugin_api::ImportCallIndex::new(&result.symbols);
     for (node, range) in constructor_sites {

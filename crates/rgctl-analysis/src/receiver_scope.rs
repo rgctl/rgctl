@@ -71,20 +71,40 @@ pub fn receiver_scope_facts(
                 | "class_definition"
                 | "function_declaration"
                 | "function_definition"
+                | "function_expression"
                 | "method_declaration"
                 | "type_spec"
+                | "var_spec"
+                | "const_spec"
+                | "short_var_declaration"
                 | "variable_declarator"
                 | "formal_parameter"
                 | "required_parameter"
                 | "optional_parameter"
                 | "parameter_declaration"
+                | "default_parameter"
+                | "typed_parameter"
+                | "typed_default_parameter"
+                | "assignment"
+                | "as_pattern_target"
+                | "aliased_import"
                 | "import_specifier"
+                | "namespace_import"
                 | "catch_clause"
+                | "catch_formal_parameter"
+                | "enhanced_for_statement"
         ) && let Some(binding) = n
             .child_by_field_name("alias")
             .or_else(|| n.child_by_field_name("name"))
             .or_else(|| n.child_by_field_name("pattern"))
             .or_else(|| n.child_by_field_name("parameter"))
+            .or_else(|| n.child_by_field_name("left"))
+            .or_else(|| (n.kind() == "as_pattern_target").then_some(n))
+            .or_else(|| {
+                matches!(n.kind(), "typed_parameter" | "namespace_import")
+                    .then(|| n.named_child(0))
+                    .flatten()
+            })
         {
             let mut patterns = vec![binding];
             while let Some(binding) = patterns.pop() {
@@ -179,9 +199,7 @@ pub fn receiver_scope_facts(
                     let text = m.utf8_text(source).unwrap_or("");
                     !text.contains('@')
                         && text.split_whitespace().any(|w| w == "static")
-                        && !text
-                            .split_whitespace()
-                            .any(|w| matches!(w, "public" | "protected"))
+                        && text.split_whitespace().any(|w| w == "private")
                 })
             }
             "typescript" if n.kind() == "function_declaration" => {

@@ -766,10 +766,9 @@ pub fn extract_all_single_pass(
                 // `#if 0` / `#if false`: skip the dead arm but still walk `#else` / `#elif`.
                 let dead_preproc = matches!(kind, "preproc_if" | "preproc_ifdef")
                     && is_dead_preproc_condition(node, source);
-                for i in (0..node.child_count()).rev() {
-                    let Some(child) = node.child(i) else {
-                        continue;
-                    };
+                let child_start = stack.len();
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
                     if dead_preproc && !matches!(child.kind(), "preproc_else" | "preproc_elif") {
                         continue;
                     }
@@ -781,6 +780,7 @@ pub fn extract_all_single_pass(
                         child_import_owner.clone(),
                     ));
                 }
+                stack[child_start..].reverse();
             }
         }
     }
@@ -848,7 +848,12 @@ pub fn extract_all_single_pass(
         &mut relations,
     );
 
-    lexical_targets.apply(file_path, &ctx.symbols, &mut relations);
+    lexical_targets.apply_with_visibility(
+        file_path,
+        &ctx.symbols,
+        &mut relations,
+        &import_visibility,
+    );
     for (index, import_call) in import_calls {
         if let Some(relation) = relations.get_mut(index) {
             if !relation.indirect_call {

@@ -264,6 +264,7 @@ pub fn closed_program_receivers<C: InterproceduralCfgAccess + ?Sized>(
         let Ok(binding) = result else {
             continue;
         };
+        let mut saw_return_pos0 = false;
         for transfer in binding.transfers.slice(bindings.transfers()).unwrap_or(&[]) {
             let scalar = matches!(
                 transfer.kind,
@@ -282,10 +283,21 @@ pub fn closed_program_receivers<C: InterproceduralCfgAccess + ?Sized>(
                 state.incoming.entry(transfer.to).or_default().push(from);
                 if matches!(transfer.kind, TransferKind::ReturnToResult { position: 0 }) {
                     state.returns.insert(transfer.to);
+                    saw_return_pos0 = true;
                 }
             } else {
                 state.bad.insert(transfer.to);
             }
+        }
+        if !saw_return_pos0
+            && let Some(call) = icfg
+                .get_cfg(target.call.caller)
+                .and_then(|c| c.operands.calls.get(target.call.site.0 as usize))
+        {
+            state.bad.insert(ValueRef {
+                function: target.call.caller,
+                expression: call.result,
+            });
         }
     }
     for incoming in state.incoming.values_mut() {

@@ -584,7 +584,6 @@ pub fn extract_all_single_pass(
     let signatures = crate::signature::Index::new(root, source, &ctx.symbols);
     let call_index = CallFileIndex::new(file_path, &ctx.symbols);
     let import_index = rgctl_plugin_api::ImportCallIndex::new(&ctx.symbols);
-    let import_visibility = lexical_targets.value_visibility();
     let mut import_calls = Vec::new();
     for pending in pending_calls {
         let identity_relation_start = relations.len();
@@ -657,7 +656,7 @@ pub fn extract_all_single_pass(
             &mut relations[identity_relation_start..],
         );
         if let Some(import_call) =
-            crate::semantics::import_call(&import_index, &import_visibility, pending.node, source)
+            crate::semantics::import_call(&import_index, &visibility, pending.node, source)
         {
             for (offset, relation) in relations[identity_relation_start..].iter().enumerate() {
                 if relation.relation_type == RelationType::Calls
@@ -685,7 +684,7 @@ pub fn extract_all_single_pass(
         &mut relations,
     );
 
-    lexical_targets.apply(file_path, &ctx.symbols, &mut relations);
+    lexical_targets.apply_with_visibility(file_path, &ctx.symbols, &mut relations, &visibility);
     for (index, import_call) in import_calls {
         if let Some(relation) = relations.get_mut(index) {
             if !relation.indirect_call {

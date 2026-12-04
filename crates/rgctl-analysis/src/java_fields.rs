@@ -87,6 +87,33 @@ pub(super) fn index(
     }
     let mut stack = vec![root];
     let mut count = 0;
+    let static_exports: HashSet<String> = out.exports.iter().map(|e| e.name.clone()).collect();
+    let is_static_type_chain = |mut expr: tree_sitter::Node<'_>| -> bool {
+        for _ in 0..256 {
+            match expr.kind() {
+                "identifier" => {
+                    return expr
+                        .utf8_text(source)
+                        .ok()
+                        .is_some_and(|t| t != "this" && t != "super");
+                }
+                "scoped_identifier" => {
+                    let Some(scope) = expr.child_by_field_name("scope") else {
+                        return false;
+                    };
+                    expr = scope;
+                }
+                "field_access" => {
+                    let Some(obj) = expr.child_by_field_name("object") else {
+                        return false;
+                    };
+                    expr = obj;
+                }
+                _ => return false,
+            }
+        }
+        false
+    };
     while let Some(node) = stack.pop() {
         count += 1;
         if count > limits.max_nodes
@@ -100,22 +127,24 @@ pub(super) fn index(
                 node.child_by_field_name("object"),
                 node.child_by_field_name("field"),
             )
+            && (base.kind() == "this" || is_static_type_chain(base))
             && let (Ok(base_text), Ok(field_text)) =
                 (base.utf8_text(source), field.utf8_text(source))
         {
             let at = span(base)?;
             // Explicit type names only; unresolved instance fields are handled
             // by receiver origins. Shadowed type names cannot be static proofs.
+            let root_ident = base_text.split('.').next().unwrap_or(base_text);
             let shadow = by_name
-                .get(base_text)
+                .get(root_ident)
                 .into_iter()
                 .flatten()
                 .any(|&i| contains(decls[i].scope, at));
             let own = scopes.class_name(node).map(str::to_owned);
             let owner = if shadow {
                 None
-            } else if base_text == "this" {
-                own
+            } else if base.kind() == "this" {
+                own.filter(|owner| static_exports.contains(&format!("{owner}.{field_text}")))
             } else if let Some(import) = imports.get(base_text) {
                 Some(import.clone())
             } else {

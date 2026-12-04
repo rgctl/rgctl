@@ -29,6 +29,14 @@ fn extract_import_statement(
         match child.kind() {
             "dotted_name" | "aliased_import" => {
                 if let Some((module, binding)) = import_binding(child, source) {
+                    // Unaliased `import pkg.sub` binds `pkg` in Python (not `pkg.sub`),
+                    // so the import target bound to local `pkg` is `pkg`.
+                    let (target_module, local) = if child.kind() == "dotted_name" {
+                        let root = module.split('.').next();
+                        (root.unwrap_or(&module), root)
+                    } else {
+                        (module.as_str(), binding.as_deref())
+                    };
                     symbols.push(import_symbol(
                         &module,
                         child,
@@ -36,12 +44,8 @@ fn extract_import_statement(
                         file_path,
                         language,
                         false,
-                        Some(&module),
-                        if child.kind() == "dotted_name" {
-                            module.split('.').next()
-                        } else {
-                            binding.as_deref()
-                        },
+                        Some(target_module),
+                        local,
                         None,
                     ));
                 }
@@ -192,22 +196,33 @@ fn import_symbol(
     if let Some(binding) = binding {
         meta["binding"] = serde_json::Value::String(binding.to_string());
     }
+    let (scope, scope_owner) = if binding.is_some_and(|local| local != "*") && module.is_some() {
+        import_scope_and_owner(node, source)
+    } else {
+        (None, None)
+    };
     let mut sym = Symbol {
         name: name.to_string(),
         symbol_type: SymbolType::Import,
-        import_binding: binding.zip(module).map(|(local, module)| {
-            Box::new(ImportBinding {
-                local: local.into(),
-                target: imported
-                    .map_or_else(|| module.to_owned(), |name| format!("{module}.{name}"))
-                    .into_boxed_str(),
-                module: Some(module.into()),
-                imported: imported.map(Into::into),
-                scope: import_scope(node),
-                scope_owner: import_scope_owner(node, source),
-                ..Default::default()
-            })
-        }),
+        import_binding: binding
+            .filter(|local| *local != "*")
+            .zip(module)
+            .map(|(local, module)| {
+                let target = match imported {
+                    None => module.to_owned(),
+                    Some(name) if module.ends_with('.') => format!("{module}{name}"),
+                    Some(name) => format!("{module}.{name}"),
+                };
+                Box::new(ImportBinding {
+                    local: local.into(),
+                    target: target.into_boxed_str(),
+                    module: Some(module.into()),
+                    imported: imported.map(Into::into),
+                    scope,
+                    scope_owner,
+                    ..Default::default()
+                })
+            }),
         qualified_name: None,
         location: source_location(node, file_path),
         signature: None,
@@ -223,34 +238,26 @@ fn import_symbol(
     sym
 }
 
-// Imports bind in the containing Python execution scope. This is evaluated once
-// per declaration, never while resolving reads/calls or scanning other symbols.
-fn import_scope(node: Node<'_>) -> Option<(u32, u32)> {
+// Imports bind in the containing Python execution scope. Evaluated in a single
+// parent walk once per declaration, never while resolving reads/calls.
+fn import_scope_and_owner(node: Node<'_>, source: &[u8]) -> (Option<(u32, u32)>, Option<Box<str>>) {
     let mut parent = node.parent();
-    for _ in 0..2048 {
-        let scope = parent?;
-        if matches!(
-            scope.kind(),
-            "function_definition" | "class_definition" | "lambda"
-        ) {
-            return Some((node.end_byte() as u32, scope.end_byte() as u32));
-        }
-        if scope.kind() == "module" {
-            return None;
-        }
-        parent = scope.parent();
-    }
-    None
-}
-
-fn import_scope_owner(node: Node<'_>, source: &[u8]) -> Option<Box<str>> {
-    let mut parent = node.parent();
+    let mut scope_range: Option<(u32, u32)> = None;
     let mut names = Vec::new();
     for _ in 0..2048 {
         let Some(scope) = parent else {
             break;
         };
-        if matches!(scope.kind(), "function_definition" | "class_definition") {
+        let kind = scope.kind();
+        if kind == "module" {
+            break;
+        }
+        if scope_range.is_none()
+            && matches!(kind, "function_definition" | "class_definition" | "lambda")
+        {
+            scope_range = Some((node.end_byte() as u32, scope.end_byte() as u32));
+        }
+        if matches!(kind, "function_definition" | "class_definition") {
             if let Some(name) = scope
                 .child_by_field_name("name")
                 .and_then(|n| n.utf8_text(source).ok())
@@ -258,16 +265,15 @@ fn import_scope_owner(node: Node<'_>, source: &[u8]) -> Option<Box<str>> {
                 names.push(name);
             }
         }
-        if scope.kind() == "module" {
-            break;
-        }
         parent = scope.parent();
     }
-    if names.is_empty() {
-        return None;
-    }
-    names.reverse();
-    Some(names.join(".").into_boxed_str())
+    let owner = if names.is_empty() {
+        None
+    } else {
+        names.reverse();
+        Some(names.join(".").into_boxed_str())
+    };
+    (scope_range, owner)
 }
 
 /// `Extends` edges from `class_definition` superclasses.
@@ -715,5 +721,33 @@ def list_orders():
                 .as_ref()
                 .is_some_and(|a| a.contains("response_model"))
         );
+    }
+
+    #[test]
+    fn import_bindings_dotted_relative_and_wildcard() {
+        // 1. Unaliased `import pkg.sub` binds `pkg` with target `pkg`.
+        let src = "import pkg.sub\n";
+        let tree = parse_py(src);
+        let stmt = tree.root_node().named_child(0).unwrap();
+        let syms = extract_import_symbols(stmt, src.as_bytes(), "a.py", "python");
+        let binding = syms[0].import_binding.as_deref().expect("binding");
+        assert_eq!(binding.local.as_ref(), "pkg");
+        assert_eq!(binding.target.as_ref(), "pkg");
+
+        // 2. Bare relative `from . import foo` targets `.foo`, not `..foo`.
+        let src2 = "from . import foo\n";
+        let tree2 = parse_py(src2);
+        let stmt2 = tree2.root_node().named_child(0).unwrap();
+        let syms2 = extract_import_symbols(stmt2, src2.as_bytes(), "a.py", "python");
+        let binding2 = syms2[0].import_binding.as_deref().expect("binding");
+        assert_eq!(binding2.local.as_ref(), "foo");
+        assert_eq!(binding2.target.as_ref(), ".foo");
+
+        // 3. Wildcard `from pkg import *` does not emit a `*` binding.
+        let src3 = "from pkg import *\n";
+        let tree3 = parse_py(src3);
+        let stmt3 = tree3.root_node().named_child(0).unwrap();
+        let syms3 = extract_import_symbols(stmt3, src3.as_bytes(), "a.py", "python");
+        assert!(syms3[0].import_binding.is_none());
     }
 }

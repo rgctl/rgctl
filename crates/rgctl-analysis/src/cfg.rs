@@ -378,6 +378,14 @@ impl ControlFlowGraph {
         self.edges
             .retain(|e| reachable.contains(&e.from) && reachable.contains(&e.to));
         self.exits.retain(|id| reachable.contains(id));
+        let blocks = &self.blocks;
+        let retained = |position: crate::operands::StatementRef| {
+            blocks
+                .get(&position.block)
+                .is_some_and(|b| (position.index as usize) < b.statements.len())
+        };
+        self.operands.local_uses.retain(|u| retained(u.statement));
+        self.operands.local_writes.retain(|w| retained(w.statement));
         self.rebuild_adjacency();
     }
 
@@ -594,15 +602,17 @@ impl Serialize for ControlFlowGraph {
             edges: &'a [CfgEdge],
             entry: BlockId,
             exits: &'a [BlockId],
-            operands: &'a crate::operands::FunctionOperands,
+            operands: Option<&'a crate::operands::FunctionOperands>,
         }
+        let operands = (self.operands.status != crate::operands::OperandStatus::NotBuilt)
+            .then_some(&self.operands);
         Stored {
             revision: cfg_revision_tag(),
             blocks: &self.blocks,
             edges: &self.edges,
             entry: self.entry,
             exits: &self.exits,
-            operands: &self.operands,
+            operands,
         }
         .serialize(serializer)
     }
@@ -621,11 +631,12 @@ impl<'de> Deserialize<'de> for ControlFlowGraph {
             edges: Vec<CfgEdge>,
             entry: BlockId,
             exits: Vec<BlockId>,
-            operands: crate::operands::FunctionOperands,
+            operands: Option<crate::operands::FunctionOperands>,
         }
 
         let data = ControlFlowGraphData::deserialize(deserializer)?;
-        if !data.operands.valid_references() {
+        let operands = data.operands.unwrap_or_default();
+        if !operands.valid_references() {
             return Err(serde::de::Error::custom(
                 "invalid procedural operand reference",
             ));
@@ -635,7 +646,7 @@ impl<'de> Deserialize<'de> for ControlFlowGraph {
             edges: data.edges,
             entry: data.entry,
             exits: data.exits,
-            operands: data.operands,
+            operands,
             local_types: HashMap::new(),
             succ: HashMap::new(),
             pred: HashMap::new(),

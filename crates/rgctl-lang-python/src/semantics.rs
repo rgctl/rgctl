@@ -74,12 +74,21 @@ fn observe_linear_bindings<'s>(
         return;
     };
     let mut cursor = body.walk();
-    let statements: Vec<_> = body.named_children(&mut cursor).collect();
-    let limit = statements
-        .iter()
-        .position(|statement| !linear_statement(*statement));
-    let end = limit.map_or(function.end_byte(), |index| statements[index].start_byte());
-    for statement in statements.iter().take(limit.unwrap_or(statements.len())) {
+    let mut prefix: Vec<Node<'_>> = Vec::new();
+    let mut end = function.end_byte();
+    for statement in body.named_children(&mut cursor) {
+        if !linear_statement(statement) {
+            end = statement.start_byte();
+            break;
+        }
+        if matches!(
+            statement.kind(),
+            "import_statement" | "import_from_statement" | "expression_statement"
+        ) {
+            prefix.push(statement);
+        }
+    }
+    for statement in prefix {
         if matches!(
             statement.kind(),
             "import_statement" | "import_from_statement"
@@ -130,18 +139,12 @@ fn observe_linear_bindings<'s>(
 }
 
 fn linear_statement(statement: Node<'_>) -> bool {
-    if !matches!(
-        statement.kind(),
-        "expression_statement"
-            | "import_statement"
-            | "import_from_statement"
-            | "return_statement"
-            | "raise_statement"
-            | "assert_statement"
-            | "pass_statement"
-            | "comment"
-    ) {
-        return false;
+    match statement.kind() {
+        "import_statement" | "import_from_statement" | "pass_statement" | "comment" => {
+            return true;
+        }
+        "expression_statement" | "return_statement" | "raise_statement" | "assert_statement" => {}
+        _ => return false,
     }
     if let Some(assignment) = statement
         .named_child(0)
@@ -436,7 +439,17 @@ impl<'a> ReceiverBindings<'a> {
                                     }
                                     let parameter =
                                         method.child_by_field_name("parameters")?.named_child(0)?;
-                                    if parameter.utf8_text(source).ok()? != receiver? {
+                                    let param_ident = match parameter.kind() {
+                                        "identifier" => parameter,
+                                        "typed_parameter" | "default_parameter" => parameter
+                                            .child_by_field_name("name")
+                                            .or_else(|| parameter.named_child(0))?,
+                                        "typed_default_parameter" => parameter
+                                            .child_by_field_name("name")
+                                            .or_else(|| parameter.named_child(0))?,
+                                        _ => parameter,
+                                    };
+                                    if param_ident.utf8_text(source).ok()? != receiver? {
                                         return None;
                                     }
                                     let binding =
@@ -485,11 +498,12 @@ impl<'a> ReceiverBindings<'a> {
                     }
                 }
             }
-            for child in (0..node.named_child_count()).rev() {
-                if let Some(child) = node.named_child(child) {
-                    pending.push((child, class, function, depth + 1));
-                }
+            let mut cursor = node.walk();
+            let start = pending.len();
+            for child in node.named_children(&mut cursor) {
+                pending.push((child, class, function, depth + 1));
             }
+            pending[start..].reverse();
         }
         for fields in index.constructed_fields.values_mut() {
             for proof in fields.values_mut() {

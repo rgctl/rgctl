@@ -18,7 +18,7 @@
   },
   "changes": [
     "Only _double_quote_string lexer regex changes from /\"[^\"]*\"/ to /\"([^\"]|\"\")*\"/ so doubled quotes remain inside one token.",
-    "Generated parser.c and grammar.json reflect that regex; node-types.json and all tree-sitter headers remain unchanged.",
+    "Generated parser.c and grammar.json reflect that regex; node-types.json, parser.h, and alloc.h remain unchanged, while src/tree_sitter/array.h reflects the Tree-sitter CLI 0.24.4 generated header.",
     "Production Rust binding omits upstream doctest/unit-test code; LANGUAGE,NODE_TYPES,HIGHLIGHTS_QUERY exports retained."
   ],
   "compatibility": {

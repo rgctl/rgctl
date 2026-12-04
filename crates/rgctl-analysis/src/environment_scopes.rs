@@ -171,7 +171,7 @@ impl<'source> EnvironmentScopes<'source> {
             } else {
                 before
             };
-            if context_index != before {
+            if context_index != before && at.start < at.end {
                 result.events.push(ScopeEvent {
                     at: at.start,
                     entering: true,

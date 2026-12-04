@@ -935,7 +935,7 @@ pub fn extract_all_single_pass(
         &mut relations,
     );
 
-    lexical_targets.apply(file_path, &ctx.symbols, &mut relations);
+    lexical_targets.apply_with_visibility(file_path, &ctx.symbols, &mut relations, &visibility);
     Ok(ExtractAllResult::from_parts(ctx.symbols, relations))
 }
 

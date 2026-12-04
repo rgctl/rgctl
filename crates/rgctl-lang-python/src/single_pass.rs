@@ -451,11 +451,12 @@ pub fn extract_all_single_pass_in_repo(
                 if pushed_scope {
                     stack.push(Visit::LeaveScope);
                 }
-                for i in (0..node.child_count()).rev() {
-                    if let Some(child) = node.child(i) {
-                        stack.push(Visit::Pre(child, depth + 1));
-                    }
+                let child_start = stack.len();
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    stack.push(Visit::Pre(child, depth + 1));
                 }
+                stack[child_start..].reverse();
             }
         }
     }
@@ -569,26 +570,33 @@ pub fn extract_all_single_pass_in_repo(
         &mut result.relations,
     );
     let values = lexical_targets.value_visibility();
-    lexical_targets.apply(file_path, &result.symbols, &mut result.relations);
-    let import_index = rgctl_plugin_api::ImportCallIndex::new(&result.symbols);
-    let receiver_index =
-        crate::semantics::ReceiverBindings::new(root, source, &result.symbols, &values);
-    for (node, owner, range) in import_call_sites {
-        crate::semantics::annotate_import_call(
-            node,
-            source,
-            &import_index,
-            &values,
-            &result.symbols[owner],
-            &mut result.relations[range.clone()],
-        );
-        receiver_index.annotate(
-            node,
-            source,
-            &values,
-            &result.symbols[owner],
-            &mut result.relations[range],
-        );
+    lexical_targets.apply_with_visibility(
+        file_path,
+        &result.symbols,
+        &mut result.relations,
+        &values,
+    );
+    if !import_call_sites.is_empty() {
+        let import_index = rgctl_plugin_api::ImportCallIndex::new(&result.symbols);
+        let receiver_index =
+            crate::semantics::ReceiverBindings::new(root, source, &result.symbols, &values);
+        for (node, owner, range) in import_call_sites {
+            crate::semantics::annotate_import_call(
+                node,
+                source,
+                &import_index,
+                &values,
+                &result.symbols[owner],
+                &mut result.relations[range.clone()],
+            );
+            receiver_index.annotate(
+                node,
+                source,
+                &values,
+                &result.symbols[owner],
+                &mut result.relations[range],
+            );
+        }
     }
     Ok(result)
 }

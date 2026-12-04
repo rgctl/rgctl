@@ -868,7 +868,7 @@ impl<'s> LexicalCallTargets<'s> {
     }
     /// Attach proven value-call provenance after native finalization. Existing
     /// callable symbols inside a binding declaration retain their precise target.
-    pub fn apply(self, path: &Path, symbols: &[Symbol], relations: &mut Vec<Relation>) {
+    pub fn apply(mut self, path: &Path, symbols: &[Symbol], relations: &mut Vec<Relation>) {
         if self.calls.is_empty()
             || (self.bindings.is_empty()
                 && self.redirected_globals.is_empty()
@@ -876,11 +876,39 @@ impl<'s> LexicalCallTargets<'s> {
         {
             return;
         }
-        let bindings: HashMap<_, _> = self
-            .bindings
+        let bindings: HashMap<_, _> = std::mem::take(&mut self.bindings)
             .into_iter()
             .map(|(n, v)| (n, Bindings::new(v)))
             .collect();
+        self.apply_with_bindings(path, symbols, relations, &bindings);
+    }
+
+    /// Apply lexical call targets reusing an already-compiled [`BindingVisibility`]
+    /// so segment trees are constructed only once per file (`PRACTICES.md` P2).
+    pub fn apply_with_visibility(
+        self,
+        path: &Path,
+        symbols: &[Symbol],
+        relations: &mut Vec<Relation>,
+        visibility: &BindingVisibility<'s>,
+    ) {
+        if self.calls.is_empty()
+            || (visibility.bindings.is_empty()
+                && self.redirected_globals.is_empty()
+                && !self.calls.iter().any(|call| call.force))
+        {
+            return;
+        }
+        self.apply_with_bindings(path, symbols, relations, &visibility.bindings);
+    }
+
+    fn apply_with_bindings(
+        self,
+        path: &Path,
+        symbols: &[Symbol],
+        relations: &mut Vec<Relation>,
+        bindings: &HashMap<&'s str, Bindings>,
+    ) {
         let mut owners: Vec<&Symbol> = Vec::new();
         for symbol in symbols.iter().filter(|s| {
             matches!(s.symbol_type, SymbolType::Function | SymbolType::Method)

@@ -6,7 +6,7 @@
 //! annotations, instantiation, method references, ctor chaining, imports)
 //! from Java source using a single Tree-sitter CST walk per phase.
 
-use crate::single_pass::{extract_all_single_pass, java_ast_handlers};
+use crate::single_pass::{AST_MAX_DEPTH, extract_all_single_pass, java_ast_handlers};
 use rgctl_plugin_api::*;
 use rgctl_plugin_api::{Error, Result};
 use rgctl_plugin_helpers::callable_identity::{self, Policy};
@@ -28,6 +28,37 @@ const TYPE_DECL_KINDS: &[&str] = &[
     "enum_declaration",
     "annotation_type_declaration",
 ];
+
+/// Returns true iff `node` is an identifier or dot-chained identifier/field-access
+/// expression whose root is a plain identifier (not `this`, `super`, a method call,
+/// array access, or parenthesized expression). Used to restrict synthetic `<clinit>`
+/// edges on `field_access` to plausible type-name chains.
+fn is_java_static_type_chain(mut node: Node<'_>, source: &[u8]) -> bool {
+    for _ in 0..256 {
+        match node.kind() {
+            "identifier" => {
+                return node
+                    .utf8_text(source)
+                    .ok()
+                    .is_some_and(|t| t != "this" && t != "super");
+            }
+            "scoped_identifier" => {
+                let Some(scope) = node.child_by_field_name("scope") else {
+                    return false;
+                };
+                node = scope;
+            }
+            "field_access" => {
+                let Some(object) = node.child_by_field_name("object") else {
+                    return false;
+                };
+                node = object;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
 
 /// Decision-point node kinds counted toward cyclomatic/cognitive complexity.
 pub(crate) const BRANCH_KINDS: &[&str] = &[
@@ -250,6 +281,31 @@ fn strip_java_string_literal(raw: &str) -> String {
         }
     }
     t.to_string()
+}
+
+/// Iterative pre-order walk of `root`, skipping subtrees deeper than
+/// [`AST_MAX_DEPTH`] (P10). Visit order is identical to a recursive
+/// "visit node, then recurse into each child in order" walker. `stack` is a
+/// caller-owned scratch buffer so repeated walks over one tree reuse its
+/// allocation; it is left empty on success.
+fn walk_preorder_bounded<'t>(
+    root: Node<'t>,
+    stack: &mut Vec<(Node<'t>, usize)>,
+    visit: &mut dyn FnMut(Node<'t>) -> Result<()>,
+) -> Result<()> {
+    stack.clear();
+    stack.push((root, 0));
+    let mut cursor = root.walk();
+    while let Some((node, depth)) = stack.pop() {
+        visit(node)?;
+        if depth >= AST_MAX_DEPTH {
+            continue;
+        }
+        let start = stack.len();
+        stack.extend(node.children(&mut cursor).map(|c| (c, depth + 1)));
+        stack[start..].reverse();
+    }
+    Ok(())
 }
 
 fn source_location(node: Node, file_path: &str) -> SourceLocation {
@@ -2161,18 +2217,31 @@ impl JavaPlugin {
         symbols: &[Symbol],
         relations: &mut Vec<Relation>,
     ) -> Result<()> {
-        let same_file_types = Self::same_file_types(symbols);
-        self.extract_inheritance(root, source, file_path, ctx, &same_file_types, relations)?;
-        self.extract_annotated_with(root, source, file_path, ctx, &same_file_types, relations)?;
-        self.extract_method_references(root, source, file_path, ctx, &same_file_types, relations)?;
-        self.extract_ctor_chaining(root, source, file_path, ctx, relations)?;
-        self.extract_import_uses(root, source, file_path, ctx, relations)?;
-        self.extract_field_access(root, source, file_path, ctx, &same_file_types, relations)?;
-        self.extract_array_creation(root, source, file_path, ctx, &same_file_types, relations)?;
-        self.extract_class_literal(root, source, file_path, ctx, &same_file_types, relations)?;
-        self.extract_lambda_calls(root, source, file_path, ctx, relations)?;
-        self.extract_throws_refs(root, source, file_path, ctx, &same_file_types, relations)?;
-        self.extract_module_relations(root, source, file_path, relations)?;
+        let sft = &Self::same_file_types(symbols);
+        // Each pass is a bounded iterative pre-order walk (P10): machine-generated
+        // sources (e.g. ANTLR serialized ATNs with thousands of chained `+`)
+        // produce trees deep enough to overflow a 2 MiB worker stack when walked
+        // recursively. Pass order and per-pass visit order match the former
+        // recursive walkers, so relation order is unchanged.
+        // Object creation (`new Type(...)`) is handled by `extract_initialization_relations`
+        // below so `Instantiates` and `<clinit>`/`<instanceinit>` share one pass.
+        let mut stack = Vec::new();
+        let mut walk = |visit: &mut dyn FnMut(Node) -> Result<()>| {
+            walk_preorder_bounded(root, &mut stack, visit)
+        };
+        walk(&mut |n| self.extract_inheritance_at(n, source, file_path, ctx, sft, relations))?;
+        walk(&mut |n| self.extract_annotated_with_at(n, source, file_path, ctx, sft, relations))?;
+        walk(&mut |n| {
+            self.extract_method_references_at(n, source, file_path, ctx, sft, relations)
+        })?;
+        walk(&mut |n| self.extract_ctor_chaining_at(n, source, file_path, ctx, relations))?;
+        walk(&mut |n| self.extract_import_uses_at(n, source, file_path, ctx, relations))?;
+        walk(&mut |n| self.extract_field_access_at(n, source, file_path, ctx, sft, relations))?;
+        walk(&mut |n| self.extract_array_creation_at(n, source, file_path, ctx, sft, relations))?;
+        walk(&mut |n| self.extract_class_literal_at(n, source, file_path, ctx, sft, relations))?;
+        walk(&mut |n| self.extract_lambda_calls_at(n, source, file_path, ctx, relations))?;
+        walk(&mut |n| self.extract_throws_refs_at(n, source, file_path, ctx, sft, relations))?;
+        walk(&mut |n| self.extract_module_relations_at(n, source, file_path, relations))?;
         self.extract_initialization_relations(root, source, file_path, ctx, symbols, relations)?;
         Ok(())
     }
@@ -2230,6 +2299,7 @@ impl JavaPlugin {
                     let to = init.qualified_name.clone().unwrap_or_default();
                     relations.push(Relation {
                         from: from.into(),
+                        from_identity_discriminator: s.identity_discriminator.clone(),
                         to: to.clone(),
                         relation_type: RelationType::Calls,
                         location: s.location.clone(),
@@ -2248,7 +2318,15 @@ impl JavaPlugin {
                 s.symbol_type == SymbolType::Function
                     && !matches!(s.name.as_str(), "<clinit>" | "<instanceinit>")
             })
-            .filter_map(|s| Some(((s.start_byte?, s.end_byte?), s.qualified_name.as_deref()?)))
+            .filter_map(|s| {
+                Some((
+                    (s.start_byte?, s.end_byte?),
+                    (
+                        s.qualified_name.as_deref()?,
+                        s.identity_discriminator.as_deref(),
+                    ),
+                ))
+            })
             .collect();
         let type_owners: HashMap<_, _> = symbols
             .iter()
@@ -2278,10 +2356,16 @@ impl JavaPlugin {
             })
             .collect();
         let file_text = file.to_string_lossy();
-        let mut stack = vec![(root, None, None, 0usize)];
+        type InitWalkEntry<'a> = (
+            Node<'a>,
+            Option<(&'a str, Option<&'a str>)>,
+            Option<&'a str>,
+            usize,
+        );
+        let mut stack: Vec<InitWalkEntry<'_>> = vec![(root, None, None, 0usize)];
         let mut depth_warned = false;
         while let Some((node, mut callable, mut owner, depth)) = stack.pop() {
-            if depth > 2048 {
+            if depth > AST_MAX_DEPTH {
                 if !depth_warned {
                     tracing::warn!(file=%file.display(), "Java initialization walk exceeded native depth budget");
                     depth_warned = true;
@@ -2296,7 +2380,7 @@ impl JavaPlugin {
             if matches!(node.kind(), "class_body" | "interface_body" | "enum_body") {
                 callable = owner
                     .and_then(|name| initialization_owners.get(name))
-                    .and_then(|owners| owners.1);
+                    .and_then(|owners| owners.1.map(|q| (q, None)));
             }
             if matches!(
                 node.kind(),
@@ -2306,9 +2390,9 @@ impl JavaPlugin {
                     .and_then(|name| initialization_owners.get(name))
                     .and_then(|owners| {
                         if rgctl_plugin_helpers::java::is_static(node) {
-                            owners.0
+                            owners.0.map(|q| (q, None))
                         } else {
-                            owners.1
+                            owners.1.map(|q| (q, None))
                         }
                     });
             }
@@ -2322,7 +2406,7 @@ impl JavaPlugin {
                 callable = function_owners.get(&key).copied();
             }
             if node.kind() == "method_invocation"
-                && let Some(&index) = callable.and_then(|name| init_indices.get(name))
+                && let Some(&index) = callable.and_then(|(name, _)| init_indices.get(name))
                 && !existing_calls.contains(&(
                     index,
                     node.start_position().row + 1,
@@ -2354,7 +2438,7 @@ impl JavaPlugin {
                 }
             }
             if node.kind() == "object_creation_expression"
-                && let Some(from) = callable
+                && let Some((from, from_disc)) = callable
                 && let Some(type_node) = node.child_by_field_name("type")
                 && let Ok(raw) = type_node.utf8_text(source)
             {
@@ -2364,6 +2448,7 @@ impl JavaPlugin {
                     let fqn = ctx.resolve_type_fqn(simple, &same_file_types);
                     relations.push(Relation {
                         from: from.into(),
+                        from_identity_discriminator: from_disc.map(Into::into),
                         to: last_segment.into(),
                         relation_type: RelationType::Instantiates,
                         location: source_location(node, &file_text),
@@ -2377,6 +2462,7 @@ impl JavaPlugin {
                             let to = format!("{target}.{name}");
                             relations.push(Relation {
                                 from: from.into(),
+                                from_identity_discriminator: from_disc.map(Into::into),
                                 to: to.clone(),
                                 relation_type: RelationType::Calls,
                                 to_qualified_hint: Some(to),
@@ -2390,18 +2476,32 @@ impl JavaPlugin {
             }
             if node.kind() == "field_access"
                 && let Some(object) = node.child_by_field_name("object")
+                && matches!(
+                    object.kind(),
+                    "identifier" | "scoped_identifier" | "field_access"
+                )
+                && is_java_static_type_chain(object, source)
                 && let Ok(raw) = object.utf8_text(source)
-                && !matches!(object.kind(), "this" | "super")
-                && let Some(from) = callable
+                && let Some((from, from_disc)) = callable
+                && let Some(root_ident) = raw.split('.').next()
                 && ctx
                     .receiver_bindings
-                    .value_type(raw, node.start_byte())
+                    .value_type(root_ident, node.start_byte())
                     .is_none()
+                && (same_file_types.contains(raw)
+                    || ctx.imports.contains_key(raw)
+                    || ctx.imports.contains_key(root_ident)
+                    || (raw.contains('.')
+                        && raw
+                            .rsplit('.')
+                            .next()
+                            .is_some_and(|seg| seg.starts_with(|c: char| c.is_ascii_uppercase()))))
                 && let Some(target) = ctx.resolve_type_fqn(raw, &same_file_types)
             {
                 let to = format!("{target}.<clinit>");
                 relations.push(Relation {
                     from: from.into(),
+                    from_identity_discriminator: from_disc.map(Into::into),
                     to: to.clone(),
                     to_qualified_hint: Some(to),
                     relation_type: RelationType::Calls,
@@ -2736,25 +2836,46 @@ impl JavaPlugin {
         symbols: &[Symbol],
         relations: &mut Vec<Relation>,
     ) -> Result<()> {
-        let mut stack = vec![root];
+        let mut by_start: HashMap<usize, Vec<usize>> = HashMap::new();
+        for (i, s) in symbols.iter().enumerate() {
+            if matches!(s.symbol_type, SymbolType::Function | SymbolType::Method)
+                && let Some(start) = s.start_byte
+            {
+                by_start.entry(start as usize).or_default().push(i);
+            }
+        }
+        let mut stack = vec![(root, None::<usize>, 0usize)];
         let mut pending = Vec::new();
-        while let Some(node) = stack.pop() {
-            if node.kind() == "method_invocation"
-                && let Some(qn) = self.find_containing_callable_qn(node, source, ctx)
-                && let Some((index, _)) = symbols
+        while let Some((node, mut callable, depth)) = stack.pop() {
+            if depth > AST_MAX_DEPTH {
+                continue;
+            }
+            if matches!(
+                node.kind(),
+                "method_declaration"
+                    | "constructor_declaration"
+                    | "compact_constructor_declaration"
+                    | "static_initializer"
+                    | "lambda_expression"
+            ) && let Some(indices) = by_start.get(&node.start_byte())
+                && let Some(&idx) = indices
                     .iter()
-                    .enumerate()
-                    .filter(|(_, s)| s.qualified_name.as_deref() == Some(&qn))
-                    .filter(|(_, s)| {
-                        s.location.start_line <= node.start_position().row + 1
-                            && s.location.end_line > node.end_position().row
-                    })
-                    .min_by_key(|(_, s)| s.location.end_line - s.location.start_line)
+                    .find(|&&i| symbols[i].end_byte == Some(node.end_byte() as u32))
+                    .or_else(|| indices.first())
+            {
+                callable = Some(idx);
+            }
+            if node.kind() == "method_invocation"
+                && let Some(index) = callable
             {
                 pending.push((node, index));
             }
             let mut c = node.walk();
-            stack.extend(node.named_children(&mut c));
+            let start = stack.len();
+            for child in node.named_children(&mut c) {
+                stack.push((child, callable, depth + 1));
+            }
+            stack[start..].reverse();
         }
         self.flush_pending_calls(&pending, source, file, ctx, symbols, relations);
         Ok(())
@@ -2763,7 +2884,7 @@ impl JavaPlugin {
     /// Extract inheritance relationships: `extends`/`implements` (classes),
     /// `extends` (interfaces, via `extends_interfaces`), and `permits`
     /// (sealed classes/interfaces).
-    fn extract_inheritance(
+    fn extract_inheritance_at(
         &self,
         node: Node,
         source: &[u8],
@@ -2772,8 +2893,6 @@ impl JavaPlugin {
         same_file_types: &HashSet<String>,
         relations: &mut Vec<Relation>,
     ) -> Result<()> {
-        let mut cursor = node.walk();
-
         // Handle class declarations
         if node.kind() == "class_declaration" {
             let class_name = self.find_class_name(node, source)?;
@@ -2959,11 +3078,6 @@ impl JavaPlugin {
             )?;
         }
 
-        // Recurse into children
-        for child in node.children(&mut cursor) {
-            self.extract_inheritance(child, source, file_path, ctx, same_file_types, relations)?;
-        }
-
         Ok(())
     }
 
@@ -3084,7 +3198,7 @@ impl JavaPlugin {
     /// Walk annotation usage sites (types, methods, constructors, fields,
     /// parameters) and emit `AnnotatedWith` relations. Argument list text is
     /// preserved in relation metadata when present.
-    fn extract_annotated_with(
+    fn extract_annotated_with_at(
         &self,
         node: Node,
         source: &[u8],
@@ -3190,15 +3304,11 @@ impl JavaPlugin {
             }
         }
 
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            self.extract_annotated_with(child, source, file_path, ctx, same_file_types, relations)?;
-        }
         Ok(())
     }
 
     /// `Type::method` / `obj::method` / `Type::new` → best-effort `Calls`.
-    fn extract_method_references(
+    fn extract_method_references_at(
         &self,
         node: Node,
         source: &[u8],
@@ -3245,23 +3355,12 @@ impl JavaPlugin {
             }
         }
 
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            self.extract_method_references(
-                child,
-                source,
-                file_path,
-                ctx,
-                same_file_types,
-                relations,
-            )?;
-        }
         Ok(())
     }
 
     /// `this(...)` / `super(...)` explicit constructor invocation → `Calls`
     /// toward a `<init>` hint.
-    fn extract_ctor_chaining(
+    fn extract_ctor_chaining_at(
         &self,
         node: Node,
         source: &[u8],
@@ -3316,10 +3415,6 @@ impl JavaPlugin {
             });
         }
 
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            self.extract_ctor_chaining(child, source, file_path, ctx, relations)?;
-        }
         Ok(())
     }
 
@@ -3327,7 +3422,7 @@ impl JavaPlugin {
     /// `References` from the enclosing callable toward a best-effort field
     /// target. `this.field` resolves the owning type; `identifier.field`
     /// uses the declared field/local receiver type when available.
-    fn extract_field_access(
+    fn extract_field_access_at(
         &self,
         node: Node,
         source: &[u8],
@@ -3336,88 +3431,68 @@ impl JavaPlugin {
         same_file_types: &HashSet<String>,
         relations: &mut Vec<Relation>,
     ) -> Result<()> {
-        let mut pending = vec![(node, 0usize)];
-        let mut warned = false;
-        while let Some((node, depth)) = pending.pop() {
-            if depth > 2048 {
-                if !warned {
-                    tracing::warn!("Java field references reached AST depth limit");
-                    warned = true;
-                }
-                continue;
-            }
-            if node.kind() == "field_access"
-                && let Some(field_node) = node.child_by_field_name("field")
+        if node.kind() == "field_access"
+            && let Some(field_node) = node.child_by_field_name("field")
+        {
+            let field_name = field_node.utf8_text(source).unwrap_or("");
+            if field_node.kind() == "identifier"
+                && !field_name.is_empty()
+                && let Some(from) = self.find_containing_callable_qn(node, source, ctx)
             {
-                let field_name = field_node.utf8_text(source).unwrap_or("");
-                if field_node.kind() == "identifier"
-                    && !field_name.is_empty()
-                    && let Some(from) = self.find_containing_callable_qn(node, source, ctx)
-                {
-                    let receiver = match node.child_by_field_name("object") {
-                        Some(obj) if obj.kind() == "this" => {
-                            ctx.receiver_bindings.owner_name(node).map(|owner| {
-                                let owner_fqn = ctx.qualify_type(owner);
-                                (
+                let receiver = match node.child_by_field_name("object") {
+                    Some(obj) if obj.kind() == "this" => {
+                        ctx.receiver_bindings.owner_name(node).map(|owner| {
+                            let owner_fqn = ctx.qualify_type(owner);
+                            (
+                                Some(format!("{owner_fqn}.{field_name}")),
+                                Some(strip_java_type_sugar(&owner_fqn)),
+                            )
+                        })
+                    }
+                    Some(obj) if obj.kind() == "identifier" => {
+                        let obj_text = obj.utf8_text(source).unwrap_or("");
+                        match ctx
+                            .receiver_bindings
+                            .value_type(obj_text, node.start_byte())
+                        {
+                            Some(Some(owner)) => {
+                                let owner_fqn = ctx
+                                    .resolve_type_fqn(owner, same_file_types)
+                                    .unwrap_or_else(|| owner.to_owned());
+                                Some((
                                     Some(format!("{owner_fqn}.{field_name}")),
                                     Some(strip_java_type_sugar(&owner_fqn)),
-                                )
-                            })
-                        }
-                        Some(obj) if obj.kind() == "identifier" => {
-                            let obj_text = obj.utf8_text(source).unwrap_or("");
-                            match ctx
-                                .receiver_bindings
-                                .value_type(obj_text, node.start_byte())
-                            {
-                                Some(Some(owner)) => {
-                                    let owner_fqn = ctx
-                                        .resolve_type_fqn(owner, same_file_types)
-                                        .unwrap_or_else(|| owner.to_owned());
-                                    Some((
-                                        Some(format!("{owner_fqn}.{field_name}")),
-                                        Some(strip_java_type_sugar(&owner_fqn)),
-                                    ))
-                                }
-                                // An unknown local receiver cannot fall through to
-                                // a same-spelled field or arbitrary field endpoint.
-                                Some(None) => None,
-                                None => Some((None, None)),
+                                ))
                             }
+                            // An unknown local receiver cannot fall through to
+                            // a same-spelled field or arbitrary field endpoint.
+                            Some(None) => None,
+                            None => Some((None, None)),
                         }
-                        _ => Some((None, None)),
-                    };
-                    if let Some((to_qualified_hint, to_type_hint)) = receiver {
-                        relations.push(Relation {
-                            from,
-                            to: field_name.to_string(),
-                            relation_type: RelationType::References,
-                            location: source_location(node, &file_path.to_string_lossy()),
-                            metadata: serde_json::json!({ "language": "java" }),
-                            to_qualified_hint,
-                            to_type_hint,
-                            ..Default::default()
-                        });
                     }
-                }
-            }
-
-            let mut cursor = node.walk();
-            if cursor.goto_last_child() {
-                loop {
-                    pending.push((cursor.node(), depth + 1));
-                    if !cursor.goto_previous_sibling() {
-                        break;
-                    }
+                    _ => Some((None, None)),
+                };
+                if let Some((to_qualified_hint, to_type_hint)) = receiver {
+                    relations.push(Relation {
+                        from,
+                        to: field_name.to_string(),
+                        relation_type: RelationType::References,
+                        location: source_location(node, &file_path.to_string_lossy()),
+                        language: Some(std::borrow::Cow::Borrowed("java")),
+                        to_qualified_hint,
+                        to_type_hint,
+                        ..Default::default()
+                    });
                 }
             }
         }
+
         Ok(())
     }
 
     /// `new Type[n]` → `Instantiates` from the enclosing callable toward the
     /// array's element type.
-    fn extract_array_creation(
+    fn extract_array_creation_at(
         &self,
         node: Node,
         source: &[u8],
@@ -3448,15 +3523,11 @@ impl JavaPlugin {
             }
         }
 
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            self.extract_array_creation(child, source, file_path, ctx, same_file_types, relations)?;
-        }
         Ok(())
     }
 
     /// `Foo.class` → `References` from the enclosing callable toward `Foo`.
-    fn extract_class_literal(
+    fn extract_class_literal_at(
         &self,
         node: Node,
         source: &[u8],
@@ -3487,10 +3558,6 @@ impl JavaPlugin {
             }
         }
 
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            self.extract_class_literal(child, source, file_path, ctx, same_file_types, relations)?;
-        }
         Ok(())
     }
 
@@ -3498,7 +3565,7 @@ impl JavaPlugin {
     /// synthetic lambda Function symbol (see `extract_lambda`). Uses the same
     /// `lambda_index` scheme so `to` matches the QN emitted during symbol
     /// extraction.
-    fn extract_lambda_calls(
+    fn extract_lambda_calls_at(
         &self,
         node: Node,
         source: &[u8],
@@ -3528,10 +3595,6 @@ impl JavaPlugin {
             }
         }
 
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            self.extract_lambda_calls(child, source, file_path, ctx, relations)?;
-        }
         Ok(())
     }
 
@@ -3539,7 +3602,7 @@ impl JavaPlugin {
     /// in its `throws` clause (property is always recorded on the symbol via
     /// `apply_callable_metadata`; edges are emitted whenever a throws clause
     /// exists, per D2 "edges when unique").
-    fn extract_throws_refs(
+    fn extract_throws_refs_at(
         &self,
         node: Node,
         source: &[u8],
@@ -3579,10 +3642,6 @@ impl JavaPlugin {
             }
         }
 
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            self.extract_throws_refs(child, source, file_path, ctx, same_file_types, relations)?;
-        }
         Ok(())
     }
 
@@ -3591,7 +3650,7 @@ impl JavaPlugin {
     /// `DependsOn`; `uses` → `Uses`; `provides X with Y` → `Uses` toward the
     /// service and each provider; `exports`/`opens` → `Defines` toward the
     /// package (documented equivalent for GQL per D7).
-    fn extract_module_relations(
+    fn extract_module_relations_at(
         &self,
         node: Node,
         source: &[u8],
@@ -3621,10 +3680,6 @@ impl JavaPlugin {
             }
         }
 
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            self.extract_module_relations(child, source, file_path, relations)?;
-        }
         Ok(())
     }
 
@@ -3724,7 +3779,7 @@ impl JavaPlugin {
 
     /// `import a.b.C;` → `Uses` from the file's package/module owner (or the
     /// file path itself when no package is declared) to the imported name.
-    fn extract_import_uses(
+    fn extract_import_uses_at(
         &self,
         node: Node,
         source: &[u8],
@@ -3760,10 +3815,6 @@ impl JavaPlugin {
             }
         }
 
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            self.extract_import_uses(child, source, file_path, ctx, relations)?;
-        }
         Ok(())
     }
 
@@ -5723,5 +5774,28 @@ class Service {
                     .any(|r| r.from == owner && r.to.ends_with(target))
             );
         }
+    }
+
+    #[test]
+    fn java_chained_field_access_does_not_emit_bogus_clinit() {
+        let plugin = JavaPlugin::new().unwrap();
+        let code = b"package p; class Config { static int X = 1; } class Holder { Holder a; int b; Holder get() { return this; } int run() { return this.a.b + get().a.b + Config.X; } }";
+        let result = plugin.extract_all(Path::new("Holder.java"), code).unwrap();
+        let clinits: Vec<_> = result
+            .relations
+            .iter()
+            .filter(|r| r.from == "p.Holder.run" && r.to.ends_with(".<clinit>"))
+            .map(|r| r.to.as_str())
+            .collect();
+        assert!(
+            clinits.contains(&"p.Config.<clinit>"),
+            "expected Config.<clinit> in {clinits:?}"
+        );
+        assert!(
+            !clinits
+                .iter()
+                .any(|t| t.contains("this") || t.contains("get(")),
+            "chained receiver field access must not emit bogus <clinit>: {clinits:?}"
+        );
     }
 }

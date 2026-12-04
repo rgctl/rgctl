@@ -418,14 +418,26 @@ impl MemoryBackend {
 
         let intern_start = std::time::Instant::now();
         let mut prepared = Vec::with_capacity(nodes.len());
-        for mut node in nodes {
-            self.intern_node(&mut node);
-            prepared.push(node);
+        let mut new_indices = Vec::with_capacity(nodes.len());
+        {
+            let store = read_lock(&self.nodes)?;
+            let mut seen = rustc_hash::FxHashSet::default();
+            for mut node in nodes {
+                self.intern_node(&mut node);
+                if !store.contains_key(&node.id) && seen.insert(node.id) {
+                    new_indices.push(prepared.len());
+                }
+                prepared.push(node);
+            }
         }
         trace!(elapsed = ?intern_start.elapsed(), "insert_nodes_batch: string interning complete");
 
         let index_start = std::time::Instant::now();
-        self.index_nodes(&prepared)?;
+        if new_indices.len() == prepared.len() {
+            self.index_nodes(&prepared)?;
+        } else if !new_indices.is_empty() {
+            self.index_nodes(new_indices.iter().map(|&i| &prepared[i]))?;
+        }
         trace!(elapsed = ?index_start.elapsed(), "insert_nodes_batch: indexing complete");
 
         let store_start = std::time::Instant::now();
@@ -931,7 +943,7 @@ impl MemoryBackend {
         self.index_nodes(std::slice::from_ref(node))
     }
 
-    fn index_nodes(&self, nodes: &[Node]) -> Result<()> {
+    fn index_nodes<'a>(&self, nodes: impl IntoIterator<Item = &'a Node>) -> Result<()> {
         let start = std::time::Instant::now();
 
         let lock_start = std::time::Instant::now();
@@ -1607,5 +1619,18 @@ mod tests {
         assert_eq!(removed, 2);
         assert_eq!(backend.node_count(), 1);
         assert_eq!(backend.edge_count(), 0);
+    }
+
+    #[test]
+    fn insert_nodes_batch_does_not_duplicate_existing_uuid_in_indexes() {
+        let mut backend = MemoryBackend::new();
+        let shared = Node::new(NodeType::Import, "stdio.h").with_file_path("<include>");
+        let id = shared.id;
+        backend.insert_nodes_batch(vec![shared.clone()]).unwrap();
+        backend.insert_nodes_batch(vec![shared]).unwrap();
+        let by_type = backend.find_node_ids_by_type(NodeType::Import).unwrap();
+        assert_eq!(by_type, vec![id]);
+        let by_name = backend.find_nodes_by_name("stdio.h").unwrap();
+        assert_eq!(by_name.len(), 1);
     }
 }

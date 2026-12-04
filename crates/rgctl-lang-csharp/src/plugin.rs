@@ -1005,7 +1005,7 @@ impl CSharpPlugin {
                 }
             }
         }
-        lexical_targets.apply(file_path, symbols, relations);
+        lexical_targets.apply_with_visibility(file_path, symbols, relations, &visibility);
         for (index, call) in import_calls {
             if let Some(relation) = relations.get_mut(index) {
                 if !relation.indirect_call {
@@ -1768,11 +1768,11 @@ fn method_return_type(node: Node, source: &[u8]) -> Option<String> {
 
 fn find_child_kind<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
     let mut stack = Vec::new();
-    for index in (0..node.child_count()).rev() {
-        if let Some(child) = node.child(index) {
-            stack.push((child, 1usize));
-        }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        stack.push((child, 1usize));
     }
+    stack.reverse();
     while let Some((child, depth)) = stack.pop() {
         if depth > MAX_TREE_DEPTH {
             continue;
@@ -1780,11 +1780,12 @@ fn find_child_kind<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
         if child.kind() == kind {
             return Some(child);
         }
-        for index in (0..child.child_count()).rev() {
-            if let Some(nested) = child.child(index) {
-                stack.push((nested, depth + 1));
-            }
+        let mut cursor = child.walk();
+        let start = stack.len();
+        for nested in child.children(&mut cursor) {
+            stack.push((nested, depth + 1));
         }
+        stack[start..].reverse();
     }
     None
 }

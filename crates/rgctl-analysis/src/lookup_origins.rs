@@ -175,7 +175,10 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
                 });
             // Class-object invocation conventions have receiver roles of their
             // own; unrelated methods on the class must not construct instances.
-            let name = match cfg.operands.expressions[site.callee.0 as usize].kind {
+            let Some(callee_expr) = cfg.operands.expressions.get(site.callee.0 as usize) else {
+                continue;
+            };
+            let name = match callee_expr.kind {
                 ExpressionKind::Name(n) | ExpressionKind::Member(n) => cfg.operands.operand_name(n),
                 _ => None,
             };
@@ -202,11 +205,20 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
             ) {
                 continue;
             }
-            if !matches!(cfg.operands.expressions[site.callee.0 as usize].kind,ExpressionKind::Member(n) if cfg.operands.operand_name(n)==Some("create"))
+            if !matches!(callee_expr.kind, ExpressionKind::Member(n) if cfg.operands.operand_name(n) == Some("create"))
             {
                 continue;
             }
-            if !site.receiver.is_some_and(|r|matches!(cfg.operands.expressions[r.0 as usize].kind,ExpressionKind::Name(n) if cfg.operands.operand_name(n)==Some("Object"))){continue}
+            if !site.receiver.is_some_and(|r| {
+                cfg.operands
+                    .expressions
+                    .get(r.0 as usize)
+                    .is_some_and(|e| {
+                        matches!(e.kind, ExpressionKind::Name(n) if cfg.operands.operand_name(n) == Some("Object"))
+                    })
+            }) {
+                continue;
+            }
             let Some(argument) = site
                 .arguments
                 .slice(&cfg.operands.arguments)
@@ -214,7 +226,9 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
             else {
                 continue;
             };
-            let expression = &cfg.operands.expressions[argument.value.0 as usize];
+            let Some(expression) = cfg.operands.expressions.get(argument.value.0 as usize) else {
+                continue;
+            };
             if !matches!(expression.kind,ExpressionKind::Member(n) if cfg.operands.operand_name(n)==Some("prototype"))
             {
                 continue;

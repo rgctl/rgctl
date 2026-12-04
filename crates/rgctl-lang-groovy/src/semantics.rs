@@ -325,11 +325,12 @@ impl<'tree> SignatureFacts<'tree> {
                         .insert((node.start_byte(), node.end_byte()), raw.to_owned());
                 }
             }
-            for index in (0..node.named_child_count()).rev() {
-                if let Some(child) = node.named_child(index) {
-                    stack.push((child, depth + 1));
-                }
+            let child_start = stack.len();
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                stack.push((child, depth + 1));
             }
+            stack[child_start..].reverse();
         }
         result
     }

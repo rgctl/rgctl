@@ -589,71 +589,77 @@ pub fn extract_all_single_pass(
                 if pushed_scope {
                     stack.push(Visit::LeaveScope);
                 }
-                for i in (0..node.child_count()).rev() {
-                    if let Some(child) = node.child(i) {
-                        stack.push(Visit::Pre(child, depth + 1));
-                    }
+                let child_start = stack.len();
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    stack.push(Visit::Pre(child, depth + 1));
                 }
+                stack[child_start..].reverse();
             }
         }
     }
 
-    local_callables.index_fields(root, source, &ctx.symbols);
-    let signatures = crate::signature::Index::new(root, source, &ctx.symbols);
-    let call_index = CallFileIndex::new(file_path, &ctx.symbols);
-    let import_index = rgctl_plugin_api::ImportCallIndex::new(&ctx.symbols);
     let import_visibility = lexical_targets.value_visibility();
     let mut import_calls = Vec::new();
-    for pending in pending_calls {
-        let identity_relation_start = relations.len();
-        let Some(from_fn) = ctx.symbols.get(pending.from_symbol_idx) else {
-            continue;
-        };
-        push_call_relation_from_indexed_with_binding(
-            pending.node,
-            source,
-            file_path,
-            &ctx.symbols,
-            &call_index,
-            from_fn,
-            "csharp",
-            crate::semantics::call_binding(pending.node),
-            &mut relations,
-        );
-        local_callables.annotate_call(
-            pending.node,
-            source,
-            crate::semantics::CallOwner {
-                from: from_fn,
-                receiver: pending
-                    .receiver_symbol_idx
-                    .and_then(|index| ctx.symbols.get(index)),
-            },
-            &import_visibility,
-            &signatures,
-            &import_index,
-            &mut relations[identity_relation_start..],
-        );
-        rgctl_plugin_helpers::callable_identity::call(
-            pending.node,
-            source,
-            rgctl_plugin_helpers::callable_identity::Policy::Csharp,
-            ctx.symbols.get(pending.from_symbol_idx),
-            &mut relations[identity_relation_start..],
-        );
-        signatures.annotate(
-            pending.node,
-            source,
-            from_fn,
-            &import_visibility,
-            &mut relations[identity_relation_start..],
-        );
-        if let Some(import_call) =
-            crate::semantics::import_call(&import_index, &import_visibility, pending.node, source)
-        {
-            for (offset, relation) in relations[identity_relation_start..].iter().enumerate() {
-                if relation.relation_type == RelationType::Calls {
-                    import_calls.push((identity_relation_start + offset, import_call.clone()));
+    if !pending_calls.is_empty() {
+        local_callables.index_fields(root, source, &ctx.symbols);
+        let signatures = crate::signature::Index::new(root, source, &ctx.symbols);
+        let call_index = CallFileIndex::new(file_path, &ctx.symbols);
+        let import_index = rgctl_plugin_api::ImportCallIndex::new(&ctx.symbols);
+        for pending in pending_calls {
+            let identity_relation_start = relations.len();
+            let Some(from_fn) = ctx.symbols.get(pending.from_symbol_idx) else {
+                continue;
+            };
+            push_call_relation_from_indexed_with_binding(
+                pending.node,
+                source,
+                file_path,
+                &ctx.symbols,
+                &call_index,
+                from_fn,
+                "csharp",
+                crate::semantics::call_binding(pending.node),
+                &mut relations,
+            );
+            local_callables.annotate_call(
+                pending.node,
+                source,
+                crate::semantics::CallOwner {
+                    from: from_fn,
+                    receiver: pending
+                        .receiver_symbol_idx
+                        .and_then(|index| ctx.symbols.get(index)),
+                },
+                &import_visibility,
+                &signatures,
+                &import_index,
+                &mut relations[identity_relation_start..],
+            );
+            rgctl_plugin_helpers::callable_identity::call(
+                pending.node,
+                source,
+                rgctl_plugin_helpers::callable_identity::Policy::Csharp,
+                ctx.symbols.get(pending.from_symbol_idx),
+                &mut relations[identity_relation_start..],
+            );
+            signatures.annotate(
+                pending.node,
+                source,
+                from_fn,
+                &import_visibility,
+                &mut relations[identity_relation_start..],
+            );
+            if let Some(import_call) = crate::semantics::import_call(
+                &import_index,
+                &import_visibility,
+                pending.node,
+                source,
+            ) {
+                for (offset, relation) in relations[identity_relation_start..].iter().enumerate() {
+                    if relation.relation_type == RelationType::Calls {
+                        import_calls.push((identity_relation_start + offset, import_call.clone()));
+                    }
                 }
             }
         }
@@ -682,7 +688,12 @@ pub fn extract_all_single_pass(
         &mut relations,
     );
 
-    lexical_targets.apply(file_path, &ctx.symbols, &mut relations);
+    lexical_targets.apply_with_visibility(
+        file_path,
+        &ctx.symbols,
+        &mut relations,
+        &import_visibility,
+    );
     for (index, import_call) in import_calls {
         if let Some(relation) = relations.get_mut(index) {
             if !relation.indirect_call {

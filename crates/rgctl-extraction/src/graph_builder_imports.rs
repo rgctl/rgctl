@@ -204,25 +204,47 @@ impl GraphBuilder {
                 .or_default()
                 .push(node.id);
         }
+        if !matches!(
+            symbol.language_str(),
+            Some("javascript" | "typescript" | "python" | "dart" | "go" | "rust" | "cpp")
+        ) {
+            return;
+        }
         let names = self.import_callable_names.entry(file).or_default();
-        let mut seen = FxHashSet::default();
-        for name in std::iter::once(node.name).chain(node.qualified_name) {
-            let mut offsets = vec![0];
-            for (i, ch) in name.char_indices() {
-                if ch == '.' || ch == '\\' {
-                    offsets.push(i + 1);
+        let mut insert_suffix = |suffix: &str| {
+            if suffix.is_empty() {
+                return;
+            }
+            if let Some(bucket) = names.get_mut(suffix) {
+                if bucket.last() != Some(&node.id) {
+                    bucket.push(node.id);
                 }
-                if name[i..].starts_with("::") {
-                    offsets.push(i + 2);
+            } else {
+                names.insert(suffix.to_owned(), vec![node.id]);
+            }
+        };
+        let mut push_all_suffixes = |name: &str| {
+            insert_suffix(name);
+            let bytes = name.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if b == b'.' || b == b'\\' {
+                    insert_suffix(&name[i + 1..]);
+                    i += 1;
+                } else if b == b':' && i + 1 < bytes.len() && bytes[i + 1] == b':' {
+                    insert_suffix(&name[i + 2..]);
+                    i += 2;
+                } else {
+                    i += 1;
                 }
             }
-            for offset in offsets {
-                let suffix = &name[offset..];
-                if suffix.is_empty() || !seen.insert(suffix) {
-                    continue;
-                }
-                names.entry(suffix.into()).or_default().push(node.id);
-            }
+        };
+        push_all_suffixes(node.name);
+        if let Some(qn) = node.qualified_name
+            && qn != node.name
+        {
+            push_all_suffixes(qn);
         }
     }
 
@@ -334,18 +356,22 @@ impl GraphBuilder {
             self.add_edge(from, binding, EdgeType::Uses);
         }
         if let Some(to) = to_id {
-            self.add_edge(from, to, relation_type_to_edge_type(relation.relation_type));
-            if is_inheritance_relation(relation.relation_type) {
-                let child = type_simple_name(&relation.from);
-                let parent = type_simple_name(
-                    relation
-                        .to_qualified_hint
-                        .as_deref()
-                        .unwrap_or(&relation.to),
+            let edge_type = relation_type_to_edge_type(relation.relation_type);
+            let spilling = self.spill.is_some();
+            let mut edge = Edge::new(from, to, edge_type);
+            let spill_pad = if spilling && relation.relation_type == RelationType::Calls {
+                rgctl_graph::segmented_spill::call_site_line_pad(relation.location.start_line)
+            } else {
+                [0u8; 7]
+            };
+            if !spilling && relation.relation_type == RelationType::Calls {
+                edge = edge.with_property(
+                    "call_site_line".to_string(),
+                    relation.location.start_line.to_string(),
                 );
-                let is_interface = relation.relation_type == RelationType::Implements
-                    || self.node_types.get(&to) == Some(&NodeType::Interface);
-                self.record_inheritance(child, parent, is_interface, false);
+            }
+            self.commit_edge_with_spill_pad(edge, spill_pad);
+            if is_inheritance_relation(relation.relation_type) {
                 self.record_dispatch_base(from, to, relation);
             }
         }
@@ -396,23 +422,116 @@ impl GraphBuilder {
         files.sort_by(|a, b| {
             self.interned_files[*a as usize].cmp(&self.interned_files[*b as usize])
         });
-        for file in files {
-            let mut starts: Vec<_> = self.source_imports[&file].keys().copied().collect();
-            starts.sort_unstable();
-            for start in starts {
-                let binding = &self.source_imports[&file][&start];
-                let id = binding.id;
-                let destination = self.resolve_import_destination(
-                    &self.interned_files[file as usize],
-                    binding,
-                    None,
-                    false,
-                    None,
-                );
-                if let Some(destination) = destination
-                    && destination != id
-                    && self.import_declaration_links.insert((id, destination))
-                {
+        type DirectImportCacheKey<'a> = (
+            Option<&'a str>,
+            &'a str,
+            Option<&'a str>,
+            Option<&'a str>,
+            Option<u16>,
+        );
+        // Parallel read-only import destination resolution across sorted file keys,
+        // preserving exact per-file deterministic order before sequential edge commit (`P11`).
+        let links_by_file: Vec<Vec<(Uuid, Uuid)>> = if files.len() >= 64 {
+            use rayon::prelude::*;
+            files
+                .par_iter()
+                .map(|&file| {
+                    let mut direct_cache: FxHashMap<DirectImportCacheKey<'_>, Option<Uuid>> =
+                        FxHashMap::default();
+                    let mut file_links = Vec::new();
+                    let mut starts: Vec<_> = self.source_imports[&file].keys().copied().collect();
+                    starts.sort_unstable();
+                    let anchor = self.interned_files[file as usize].as_ref();
+                    for start in starts {
+                        let binding = &self.source_imports[&file][&start];
+                        let id = binding.id;
+                        let fact = &binding.fact;
+                        let cacheable = !matches!(
+                            binding.language.as_deref(),
+                            Some("rust" | "cpp" | "c" | "javascript" | "typescript")
+                        ) && fact.target_file.is_none()
+                            && !fact.target.starts_with('.')
+                            && fact.module.as_deref().is_none_or(|m| !m.starts_with('.'));
+                        let destination = if cacheable {
+                            let key = (
+                                binding.language.as_deref(),
+                                fact.target.as_ref(),
+                                fact.module.as_deref(),
+                                fact.imported.as_deref(),
+                                fact.arity,
+                            );
+                            if let Some(&cached) = direct_cache.get(&key) {
+                                cached
+                            } else {
+                                let resolved = self
+                                    .resolve_import_destination(anchor, binding, None, false, None);
+                                direct_cache.insert(key, resolved);
+                                resolved
+                            }
+                        } else {
+                            self.resolve_import_destination(anchor, binding, None, false, None)
+                        };
+                        if let Some(destination) = destination
+                            && destination != id
+                        {
+                            file_links.push((id, destination));
+                        }
+                    }
+                    file_links
+                })
+                .collect()
+        } else {
+            let mut direct_cache: FxHashMap<DirectImportCacheKey<'_>, Option<Uuid>> =
+                FxHashMap::default();
+            files
+                .iter()
+                .map(|&file| {
+                    let mut file_links = Vec::new();
+                    let mut starts: Vec<_> = self.source_imports[&file].keys().copied().collect();
+                    starts.sort_unstable();
+                    let anchor = self.interned_files[file as usize].as_ref();
+                    for start in starts {
+                        let binding = &self.source_imports[&file][&start];
+                        let id = binding.id;
+                        let fact = &binding.fact;
+                        let cacheable = !matches!(
+                            binding.language.as_deref(),
+                            Some("rust" | "cpp" | "c" | "javascript" | "typescript")
+                        ) && fact.target_file.is_none()
+                            && !fact.target.starts_with('.')
+                            && fact.module.as_deref().is_none_or(|m| !m.starts_with('.'));
+                        let destination = if cacheable {
+                            let key = (
+                                binding.language.as_deref(),
+                                fact.target.as_ref(),
+                                fact.module.as_deref(),
+                                fact.imported.as_deref(),
+                                fact.arity,
+                            );
+                            if let Some(&cached) = direct_cache.get(&key) {
+                                cached
+                            } else {
+                                let resolved = self
+                                    .resolve_import_destination(anchor, binding, None, false, None);
+                                direct_cache.insert(key, resolved);
+                                resolved
+                            }
+                        } else {
+                            self.resolve_import_destination(anchor, binding, None, false, None)
+                        };
+                        if let Some(destination) = destination
+                            && destination != id
+                        {
+                            file_links.push((id, destination));
+                        }
+                    }
+                    file_links
+                })
+                .collect()
+        };
+        for file_links in links_by_file {
+            for (id, destination) in file_links {
+                if self.import_declaration_links.insert((id, destination)) {
                     self.add_edge(id, destination, EdgeType::Uses);
                 }
             }
@@ -427,10 +546,16 @@ impl GraphBuilder {
         callable: bool,
         proof: Option<&Relation>,
     ) -> Option<Uuid> {
+        const MAX_IMPORT_CHAIN_STEPS: usize = 2048;
         let mut pending = vec![(anchor.to_owned(), initial, member.map(str::to_owned))];
         let mut visited = FxHashSet::default();
         let mut resolved = None;
+        let mut steps = 0usize;
         while let Some((anchor, binding, member)) = pending.pop() {
+            steps += 1;
+            if steps > MAX_IMPORT_CHAIN_STEPS {
+                return None;
+            }
             if !visited.insert((binding.id, member.clone())) {
                 continue;
             }
@@ -490,6 +615,7 @@ impl GraphBuilder {
                 }
                 canonical
                     .as_deref()
+                    .filter(|name| *name != qualified.as_str())
                     .and_then(|name| self.symbols_by_qualified.get(name))
                     .and_then(|ids| self.unique_import_target(ids, query))
             });
@@ -681,29 +807,42 @@ impl GraphBuilder {
             .and_then(Relation::to_identity_discriminator_str)
             .filter(|id| !id.is_empty());
         let arguments = proof.and_then(Relation::argument_identity_discriminator_str);
+        let eligible_ids: SmallVec<[Uuid; 4]> =
+            ids.iter().copied().filter(|id| eligible(id)).collect();
+        if eligible_ids.is_empty() {
+            return None;
+        }
         let mut first = None;
         let mut overloaded = false;
-        for id in ids.iter().filter(|id| eligible(id)) {
+        for &id in &eligible_ids {
             if first.is_some_and(|old| old != id) {
                 overloaded = true;
+                break;
             }
             first = Some(id);
         }
         let matches = |id: &Uuid| {
-            eligible(id)
-                && exact.is_none_or(|identity| {
-                    self.method_identities.get(id).map(String::as_str) == Some(identity)
-                })
-                && !(exact.is_none()
-                    && overloaded
-                    && arguments.is_some_and(|arguments| {
-                        self.callable_parameters.get(id).map(String::as_str) != Some(arguments)
-                    }))
+            exact.is_none_or(|identity| {
+                self.method_identities.get(id).map(String::as_str) == Some(identity)
+            }) && !(exact.is_none()
+                && overloaded
+                && arguments.is_some_and(|arguments| {
+                    self.callable_parameters.get(id).map(String::as_str) != Some(arguments)
+                }))
         };
         let mut parameters = None;
         let mut same_parameters = true;
-        for id in ids.iter().filter(|id| matches(id)) {
-            let tuple = self.callable_parameters.get(id);
+        let mut has_non_decl = false;
+        let mut matched_ids: SmallVec<[Uuid; 4]> = SmallVec::new();
+        for &id in &eligible_ids {
+            if !matches(&id) {
+                continue;
+            }
+            matched_ids.push(id);
+            if !self.declaration_ids.contains(&id) {
+                has_non_decl = true;
+            }
+            let tuple = self.callable_parameters.get(&id);
             if tuple.is_none() || parameters.is_some_and(|previous| Some(previous) != tuple) {
                 same_parameters = false;
             }
@@ -711,19 +850,17 @@ impl GraphBuilder {
                 parameters = Some(tuple);
             }
         }
-        let prefer_implementation = (exact.is_some() || arguments.is_some() || same_parameters)
-            && ids
-                .iter()
-                .any(|id| matches(id) && !self.declaration_ids.contains(id));
+        let prefer_implementation =
+            (exact.is_some() || arguments.is_some() || same_parameters) && has_non_decl;
         let mut result = None;
-        for id in ids {
-            if !matches(id) || (prefer_implementation && self.declaration_ids.contains(id)) {
+        for id in matched_ids {
+            if prefer_implementation && self.declaration_ids.contains(&id) {
                 continue;
             }
-            if result.is_some_and(|old| old != *id) {
+            if result.is_some_and(|old| old != id) {
                 return None;
             }
-            result = Some(*id);
+            result = Some(id);
         }
         result
     }
@@ -959,7 +1096,17 @@ impl GraphBuilder {
         let mut paths = SmallVec::<[String; 2]>::new();
         if let Some(file) = fact.target_file.as_deref() {
             if file.ends_with('/') {
-                if let Some(ids) = self.import_paths.get(file) {
+                let trimmed = normalize_file_key(file.trim_end_matches('/'));
+                let dir_key = if trimmed.is_empty() {
+                    "/".to_owned()
+                } else {
+                    format!("{trimmed}/")
+                };
+                if let Some(ids) = self
+                    .import_paths
+                    .get(&dir_key)
+                    .or_else(|| self.import_paths.get(file))
+                {
                     return ids.iter().copied().collect();
                 }
             }

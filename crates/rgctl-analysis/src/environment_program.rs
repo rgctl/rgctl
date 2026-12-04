@@ -308,6 +308,11 @@ pub fn link_environment_modules(
     mut files: Vec<EnvironmentModule>,
     limit: usize,
 ) -> EnvironmentFacts {
+    files.sort_by(|a, b| {
+        a.path
+            .cmp(&b.path)
+            .then_with(|| a.language.cmp(&b.language))
+    });
     let mut out = EnvironmentFacts::default();
     let mut checks = 0usize;
     // The lookup tables are bounded by the caller's explicit record budget.
@@ -460,5 +465,8 @@ pub fn link_environment_modules(
             t.to.expression.0,
         )
     });
+    let mut seen_transfers: HashSet<(EnvironmentBinding, ValueRef, ValueRef)> = HashSet::new();
+    out.transfers
+        .retain(|t| seen_transfers.insert((t.binding, t.from, t.to)));
     out
 }

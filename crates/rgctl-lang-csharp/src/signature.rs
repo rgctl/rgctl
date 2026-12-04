@@ -251,8 +251,8 @@ pub(crate) fn declaration(
                     ty: p.param_type.as_deref().map(|t| evidence(t, &vars)),
                     optional: p.default_value.is_some()
                         || param_nodes.get(i).is_some_and(|node| {
-                            (0..node.child_count())
-                                .any(|i| node.child(i).is_some_and(|n| n.kind() == "="))
+                            let mut c = node.walk();
+                            node.children(&mut c).any(|n| n.kind() == "=")
                         }),
                     variadic: raw
                         .split_whitespace()
@@ -340,11 +340,12 @@ impl Index {
                     }
                 }
             }
-            for i in (0..node.named_child_count()).rev() {
-                if let Some(child) = node.named_child(i) {
-                    stack.push((child, depth + 1, context));
-                }
+            let mut cursor = node.walk();
+            let start = stack.len();
+            for child in node.named_children(&mut cursor) {
+                stack.push((child, depth + 1, context));
             }
+            stack[start..].reverse();
         }
         Self {
             parameters: parameters_index,
@@ -444,6 +445,7 @@ impl Index {
         let vars: Vec<_> = owner
             .callable_signature
             .as_deref()
+            .filter(|s| !s.type_parameters.is_empty() || !s.owner_type_parameters.is_empty())
             .map(|s| {
                 s.type_parameters
                     .iter()
@@ -470,18 +472,24 @@ impl Index {
                 .filter(|n| matches!(n.kind(), "argument" | "value_argument"))
             {
                 let mut cursor = argument.walk();
-                let children: Vec<_> = argument.named_children(&mut cursor).collect();
-                let expression = children.last().copied();
+                let mut first_child = None;
+                let mut last_child = None;
+                for child in argument.named_children(&mut cursor) {
+                    if first_child.is_none() {
+                        first_child = Some(child);
+                    }
+                    last_child = Some(child);
+                }
+                let expression = last_child;
                 let raw = argument.utf8_text(source).unwrap_or("");
                 let named = if KOTLIN {
-                    (0..argument.child_count())
-                        .any(|i| argument.child(i).is_some_and(|n| n.kind() == "="))
+                    let mut c = argument.walk();
+                    argument.children(&mut c).any(|n| n.kind() == "=")
                 } else {
                     child(argument, "name_colon").is_some()
                 };
                 let name = if named {
-                    children
-                        .first()
+                    first_child
                         .and_then(|n| n.utf8_text(source).ok())
                         .map(|s| s.trim_end_matches(':').trim().into())
                 } else {

@@ -588,7 +588,7 @@ impl JavaScriptPlugin {
             push_tree_children(&mut stack, node, depth);
         }
         let values = lexical_targets.value_visibility();
-        lexical_targets.apply(file_path, symbols, relations);
+        lexical_targets.apply_with_visibility(file_path, symbols, relations, &values);
         let receivers = crate::semantics::ReceiverTargets::new(root, source, symbols, &values);
         let import_index = rgctl_plugin_api::ImportCallIndex::new(symbols);
         for (node, range) in import_call_sites {

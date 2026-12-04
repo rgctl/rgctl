@@ -1,9 +1,9 @@
 //! Lower operand roles from the same native tree used to build a function CFG.
 
 use super::*;
+use crate::hash_maps::{FxHashMap, FxHashSet};
 use crate::language_profile::{canonical_language_id, function_kinds_for};
 use rgctl_error::{Error, Result};
-use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
 const EXPRESSION_DEPTH_LIMIT: usize = 64;
@@ -87,9 +87,9 @@ pub(crate) fn lower_operand_roots(
             ..Default::default()
         },
         source,
-        names: HashMap::new(),
-        expressions: HashMap::new(),
-        field_write_nodes: HashSet::new(),
+        names: FxHashMap::default(),
+        expressions: FxHashMap::default(),
+        field_write_nodes: FxHashSet::default(),
         nested_kinds: function_kinds_for(canonical)?,
     };
     if matches!(
@@ -162,44 +162,47 @@ pub(crate) fn lower_operand_roots(
                 });
             }
         }
-        for (target, value) in local_write_sources(node) {
-            if let Some(value) = value {
-                let value = lowerer.expression(value, 0)?;
-                if language == OperandLanguage::Java
-                    && node.kind() == "variable_declarator"
-                    && node.parent().is_some_and(|n| {
-                        n.kind() == "field_declaration" && !rgctl_plugin_helpers::java::is_static(n)
-                    })
-                    && let Some(receiver) = lowerer
-                        .facts
-                        .formals
-                        .iter()
-                        .find(|f| f.kind == FormalKind::Receiver)
-                        .map(|f| f.value)
-                    && lowerer.field_write_nodes.insert(target.id())
-                {
-                    let member = lowerer.node_name(target)?;
-                    lowerer.facts.field_writes.push(FieldWriteFact {
-                        receiver,
-                        member,
-                        value,
-                    });
-                } else if let Some((receiver, member)) = lowerer.storage_member(target, 0)?
-                    && lowerer.field_write_nodes.insert(target.id())
-                {
-                    lowerer.facts.field_writes.push(FieldWriteFact {
-                        receiver,
-                        member,
-                        value,
-                    });
-                } else if let Some(container) = native_element_base(target)
-                    && lowerer.field_write_nodes.insert(target.id())
-                {
-                    let container = lowerer.expression(container, 0)?;
-                    lowerer
-                        .facts
-                        .element_writes
-                        .push(ElementWriteFact { container, value });
+        if may_have_local_write_sources(node.kind()) {
+            for (target, value) in local_write_sources(node) {
+                if let Some(value) = value {
+                    let value = lowerer.expression(value, 0)?;
+                    if language == OperandLanguage::Java
+                        && node.kind() == "variable_declarator"
+                        && node.parent().is_some_and(|n| {
+                            n.kind() == "field_declaration"
+                                && !rgctl_plugin_helpers::java::is_static(n)
+                        })
+                        && let Some(receiver) = lowerer
+                            .facts
+                            .formals
+                            .iter()
+                            .find(|f| f.kind == FormalKind::Receiver)
+                            .map(|f| f.value)
+                        && lowerer.field_write_nodes.insert(target.id())
+                    {
+                        let member = lowerer.node_name(target)?;
+                        lowerer.facts.field_writes.push(FieldWriteFact {
+                            receiver,
+                            member,
+                            value,
+                        });
+                    } else if let Some((receiver, member)) = lowerer.storage_member(target, 0)?
+                        && lowerer.field_write_nodes.insert(target.id())
+                    {
+                        lowerer.facts.field_writes.push(FieldWriteFact {
+                            receiver,
+                            member,
+                            value,
+                        });
+                    } else if let Some(container) = native_element_base(target)
+                        && lowerer.field_write_nodes.insert(target.id())
+                    {
+                        let container = lowerer.expression(container, 0)?;
+                        lowerer
+                            .facts
+                            .element_writes
+                            .push(ElementWriteFact { container, value });
+                    }
                 }
             }
         }
@@ -340,9 +343,9 @@ pub(crate) fn lower_operand_roots(
 struct Lowerer<'a> {
     facts: FunctionOperands,
     source: &'a [u8],
-    names: HashMap<&'a str, OperandNameId>,
-    expressions: HashMap<usize, ExpressionId>,
-    field_write_nodes: HashSet<usize>,
+    names: FxHashMap<&'a str, OperandNameId>,
+    expressions: FxHashMap<usize, ExpressionId>,
+    field_write_nodes: FxHashSet<usize>,
     nested_kinds: &'static [&'static str],
 }
 
@@ -1503,13 +1506,47 @@ fn member_parts(node: Node<'_>) -> Option<(Node<'_>, Node<'_>)> {
     Some((object, member))
 }
 
+#[inline]
+fn may_have_local_write_sources(kind: &str) -> bool {
+    matches!(
+        kind,
+        "expression_statement"
+            | "variable_assignment"
+            | "static_item"
+            | "const_item"
+            | "declaration"
+            | "declaration_command"
+            | "property_declaration"
+            | "val_definition"
+            | "var_definition"
+            | "let_declaration"
+            | "let_statement"
+            | "var_declaration"
+            | "var_spec_list"
+            | "variable_declaration"
+            | "lexical_declaration"
+            | "local_variable_declaration"
+            | "local_declaration_statement"
+            | "field_declaration"
+            | "constant_declaration"
+            | "top_level_variable_declaration"
+            | "initialized_identifier_list"
+            | "variable_declarator"
+            | "initialized_variable_definition"
+            | "initialized_identifier"
+            | "var_spec"
+            | "type_switch_statement"
+            | "assignment"
+            | "assignment_expression"
+            | "assignment_statement"
+            | "binary_operator"
+            | "short_var_declaration"
+    )
+}
+
 /// Native simple-local write operands. Complex patterns intentionally have no
 /// whole-value alias mapping. This helper never parses or walks a second tree.
 pub(crate) fn local_write_sources(node: Node<'_>) -> Vec<(Node<'_>, Option<Node<'_>>)> {
-    let mut root = node;
-    while root.kind() == "expression_statement" && root.named_child_count() == 1 {
-        root = root.named_child(0).unwrap_or(root);
-    }
     fn scalar(value: Node<'_>) -> Node<'_> {
         if value.kind() == "expression_list" && value.named_child_count() == 1 {
             value.named_child(0).unwrap_or(value)
@@ -1517,163 +1554,180 @@ pub(crate) fn local_write_sources(node: Node<'_>) -> Vec<(Node<'_>, Option<Node<
             value
         }
     }
-    match root.kind() {
-        "variable_assignment" => root
-            .child_by_field_name("name")
-            .map(|target| vec![(target, root.child_by_field_name("value"))])
-            .unwrap_or_default(),
-
-        "static_item" | "const_item" => root
-            .child_by_field_name("name")
-            .map(|target| vec![(target, root.child_by_field_name("value"))])
-            .unwrap_or_default(),
-
-        "declaration" | "declaration_command" => native_operand_children(root)
-            .into_iter()
-            .filter(|n| matches!(n.kind(), "init_declarator" | "variable_assignment"))
-            .map(|n| {
-                (
-                    n.child_by_field_name("declarator")
-                        .or_else(|| n.child_by_field_name("name"))
-                        .unwrap_or(n),
-                    n.child_by_field_name("value"),
-                )
-            })
-            .collect(),
-        "property_declaration" | "val_definition" | "var_definition" => {
-            let target = root
-                .child_by_field_name("pattern")
-                .or_else(|| root.child_by_field_name("name"))
-                .or_else(|| {
-                    native_operand_children(root)
-                        .into_iter()
-                        .find(|n| n.kind() == "variable_declaration")
-                        .and_then(|n| n.named_child(0))
-                });
-            target
-                .map(|n| {
-                    vec![(
+    let mut out = Vec::new();
+    let mut worklist: smallvec::SmallVec<[(Node<'_>, usize); 8]> = smallvec::smallvec![(node, 0)];
+    while let Some((mut root, depth)) = worklist.pop() {
+        if depth >= EXPRESSION_DEPTH_LIMIT {
+            continue;
+        }
+        for _ in 0..EXPRESSION_DEPTH_LIMIT {
+            if root.kind() == "expression_statement" && root.named_child_count() == 1 {
+                if let Some(child) = root.named_child(0) {
+                    root = child;
+                    continue;
+                }
+            }
+            break;
+        }
+        match root.kind() {
+            "variable_assignment" => {
+                if let Some(target) = root.child_by_field_name("name") {
+                    out.push((target, root.child_by_field_name("value")));
+                }
+            }
+            "static_item" | "const_item" => {
+                if let Some(target) = root.child_by_field_name("name") {
+                    out.push((target, root.child_by_field_name("value")));
+                }
+            }
+            "declaration" | "declaration_command" => {
+                let mut cursor = root.walk();
+                for n in root.named_children(&mut cursor) {
+                    if matches!(n.kind(), "init_declarator" | "variable_assignment") {
+                        out.push((
+                            n.child_by_field_name("declarator")
+                                .or_else(|| n.child_by_field_name("name"))
+                                .unwrap_or(n),
+                            n.child_by_field_name("value"),
+                        ));
+                    }
+                }
+            }
+            "property_declaration" | "val_definition" | "var_definition" => {
+                let target = root
+                    .child_by_field_name("pattern")
+                    .or_else(|| root.child_by_field_name("name"))
+                    .or_else(|| {
+                        let mut c = root.walk();
+                        root.named_children(&mut c)
+                            .find(|n| n.kind() == "variable_declaration")
+                            .and_then(|n| n.named_child(0))
+                    });
+                if let Some(n) = target {
+                    out.push((
                         n.child_by_field_name("bound_identifier").unwrap_or(n),
                         root.child_by_field_name("value")
                             .or_else(|| initializer_after_equals(root)),
-                    )]
-                })
-                .unwrap_or_default()
-        }
-        "let_declaration" | "let_statement" => root
-            .child_by_field_name("pattern")
-            .map(|target| vec![(target, root.child_by_field_name("value").map(scalar))])
-            .unwrap_or_default(),
-        "var_declaration" | "var_spec_list" => native_operand_children(root)
-            .into_iter()
-            .flat_map(local_write_sources)
-            .collect(),
-        "variable_declaration"
-            if native_operand_children(root)
-                .iter()
-                .any(|n| n.kind() == "assignment_statement") =>
-        {
-            native_operand_children(root)
-                .into_iter()
-                .flat_map(local_write_sources)
-                .collect()
-        }
-        "variable_declaration"
-        | "lexical_declaration"
-        | "local_variable_declaration"
-        | "local_declaration_statement"
-        | "field_declaration"
-        | "constant_declaration"
-        | "top_level_variable_declaration"
-        | "initialized_identifier_list" => native_operand_children(root)
-            .into_iter()
-            .flat_map(local_write_sources)
-            .collect(),
-        "variable_declarator"
-        | "initialized_variable_definition"
-        | "initialized_identifier"
-        | "var_spec" => root
-            .child_by_field_name("name")
-            .map(|target| {
-                vec![(
-                    target,
-                    root.child_by_field_name("value")
-                        .or_else(|| initializer_after_equals(root))
-                        .map(scalar),
-                )]
-            })
-            .unwrap_or_default(),
-        "type_switch_statement" => root
-            .child_by_field_name("alias")
-            .and_then(|n| n.named_child(0))
-            .map(|alias| vec![(alias, root.child_by_field_name("value"))])
-            .unwrap_or_default(),
-        "assignment"
-        | "assignment_expression"
-        | "assignment_statement"
-        | "binary_operator"
-        | "short_var_declaration" => {
-            let Some(left) = root
-                .child_by_field_name("left")
-                .or_else(|| root.child_by_field_name("target"))
-                .or_else(|| {
-                    native_operand_children(root)
-                        .into_iter()
-                        .find(|n| n.kind() == "variable_list")
-                })
-                .or_else(|| {
-                    if root.kind() == "assignment" {
-                        root.named_child(0)
-                    } else {
-                        None
-                    }
-                })
-            else {
-                return vec![];
-            };
-            let left = if left.kind() == "directly_assignable_expression" {
-                left.named_child(0).unwrap_or(left)
-            } else {
-                left
-            };
-            let Some(right) = root
-                .child_by_field_name("right")
-                .or_else(|| root.child_by_field_name("result"))
-                .or_else(|| {
-                    native_operand_children(root)
-                        .into_iter()
-                        .find(|n| n.kind() == "expression_list")
-                })
-                .or_else(|| {
-                    if root.kind() == "assignment" {
-                        root.named_child(1)
-                    } else {
-                        None
-                    }
-                })
-            else {
-                return vec![(left, None)];
-            };
-            let lefts = if matches!(left.kind(), "expression_list" | "variable_list") {
-                native_operand_children(left)
-            } else {
-                smallvec::smallvec![left]
-            };
-            let rights = if right.kind() == "expression_list" {
-                native_operand_children(right)
-            } else {
-                smallvec::smallvec![right]
-            };
-            if lefts.len() != rights.len() {
-                return lefts.into_iter().map(|n| (n, None)).collect();
+                    ));
+                }
             }
-            lefts
-                .into_iter()
-                .zip(rights.into_iter().map(Some))
-                .collect()
+            "let_declaration" | "let_statement" => {
+                if let Some(target) = root.child_by_field_name("pattern") {
+                    out.push((target, root.child_by_field_name("value").map(scalar)));
+                }
+            }
+            "var_declaration"
+            | "var_spec_list"
+            | "variable_declaration"
+            | "lexical_declaration"
+            | "local_variable_declaration"
+            | "local_declaration_statement"
+            | "field_declaration"
+            | "constant_declaration"
+            | "top_level_variable_declaration"
+            | "initialized_identifier_list" => {
+                let start = worklist.len();
+                let mut cursor = root.walk();
+                for child in root.named_children(&mut cursor) {
+                    worklist.push((child, depth + 1));
+                }
+                worklist[start..].reverse();
+            }
+            "variable_declarator"
+            | "initialized_variable_definition"
+            | "initialized_identifier"
+            | "var_spec" => {
+                if let Some(target) = root.child_by_field_name("name") {
+                    out.push((
+                        target,
+                        root.child_by_field_name("value")
+                            .or_else(|| initializer_after_equals(root))
+                            .map(scalar),
+                    ));
+                }
+            }
+            "type_switch_statement" => {
+                if let Some(alias) = root
+                    .child_by_field_name("alias")
+                    .and_then(|n| n.named_child(0))
+                {
+                    out.push((alias, root.child_by_field_name("value")));
+                }
+            }
+            "assignment"
+            | "assignment_expression"
+            | "assignment_statement"
+            | "binary_operator"
+            | "short_var_declaration" => {
+                if root.kind() == "binary_operator"
+                    && !root
+                        .child_by_field_name("operator")
+                        .is_some_and(|op| op.kind() == "=")
+                {
+                    continue;
+                }
+                let Some(left) = root
+                    .child_by_field_name("left")
+                    .or_else(|| root.child_by_field_name("target"))
+                    .or_else(|| {
+                        let mut c = root.walk();
+                        root.named_children(&mut c)
+                            .find(|n| n.kind() == "variable_list")
+                    })
+                    .or_else(|| {
+                        if root.kind() == "assignment" {
+                            root.named_child(0)
+                        } else {
+                            None
+                        }
+                    })
+                else {
+                    continue;
+                };
+                let left = if left.kind() == "directly_assignable_expression" {
+                    left.named_child(0).unwrap_or(left)
+                } else {
+                    left
+                };
+                let Some(right) = root
+                    .child_by_field_name("right")
+                    .or_else(|| root.child_by_field_name("result"))
+                    .or_else(|| {
+                        let mut c = root.walk();
+                        root.named_children(&mut c)
+                            .find(|n| n.kind() == "expression_list")
+                    })
+                    .or_else(|| {
+                        if root.kind() == "assignment" {
+                            root.named_child(1)
+                        } else {
+                            None
+                        }
+                    })
+                else {
+                    out.push((left, None));
+                    continue;
+                };
+                let lefts = if matches!(left.kind(), "expression_list" | "variable_list") {
+                    native_operand_children(left)
+                } else {
+                    smallvec::smallvec![left]
+                };
+                let rights = if right.kind() == "expression_list" {
+                    native_operand_children(right)
+                } else {
+                    smallvec::smallvec![right]
+                };
+                if lefts.len() != rights.len() {
+                    out.extend(lefts.into_iter().map(|n| (n, None)));
+                    continue;
+                }
+                out.extend(lefts.into_iter().zip(rights.into_iter().map(Some)));
+            }
+            _ => {}
         }
-        _ => vec![],
     }
+    out
 }
 
 // Only selected values flow through a conditional. Its condition remains a

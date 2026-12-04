@@ -8,7 +8,7 @@ fn direct_declarations_and_escaped_names_are_distinguished() {
     for (language, source) in [
         (
             "java",
-            "class A{static Y forward(Y value){return value;}public static Y entry(Y value){return forward(value);}void escape(){F f=A::forward;}}",
+            "class A{private static Y forward(Y value){return value;}static Y pkgVisible(Y value){return value;}public static Y entry(Y value){return forward(value);}void escape(){F f=A::forward;}}",
         ),
         (
             "typescript",
@@ -69,4 +69,17 @@ fn pattern_and_catch_bindings_cannot_shadow_a_constructor_silently() {
         let f = facts("typescript", source);
         assert!(f.shadowed_names.contains("W"), "{source}: {f:?}");
     }
+}
+
+#[test]
+fn java_package_private_methods_are_not_marked_private() {
+    let f = facts(
+        "java",
+        "class A { static int pkgHelper(int x) { return x; } private static int privHelper(int x) { return x; } }",
+    );
+    assert_eq!(
+        f.private_functions.len(),
+        1,
+        "only explicit `private` Java static methods are file-private: {f:?}"
+    );
 }

@@ -552,11 +552,12 @@ pub fn extract_all_single_pass_in_repo(
                 if pushed_scope {
                     stack.push(Visit::LeaveScope);
                 }
-                for i in (0..node.child_count()).rev() {
-                    if let Some(child) = node.child(i) {
-                        stack.push(Visit::Pre(child, depth + 1));
-                    }
+                let child_start = stack.len();
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    stack.push(Visit::Pre(child, depth + 1));
                 }
+                stack[child_start..].reverse();
             }
         }
     }
@@ -631,18 +632,13 @@ pub fn extract_all_single_pass_in_repo(
     );
     crate::member_contracts::stamp_owners(&mut result.symbols);
     crate::member_contracts::qualify_heritage(&result.symbols, &mut result.relations);
-    let contracts = crate::member_contracts::CallContracts::new(
-        &result.symbols,
-        root,
-        source,
-        result
-            .file_namespace
-            .as_deref()
-            .unwrap_or_default()
-            .to_owned(),
-    );
     let values = lexical_targets.value_visibility();
-    lexical_targets.apply(file_path, &result.symbols, &mut result.relations);
+    lexical_targets.apply_with_visibility(
+        file_path,
+        &result.symbols,
+        &mut result.relations,
+        &values,
+    );
     let import_index = rgctl_plugin_api::ImportCallIndex::new(&result.symbols);
     for (node, range) in constructor_sites {
         crate::semantics::annotate_import_call(
@@ -653,23 +649,35 @@ pub fn extract_all_single_pass_in_repo(
             &mut result.relations[range],
         );
     }
-    let namespace_calls = crate::semantics::NamespaceCalls::new(&result.symbols);
-    for (node, range) in import_call_sites {
-        namespace_calls.annotate(node, source, &values, &mut result.relations[range.clone()]);
-        crate::semantics::annotate_import_call(
-            node,
-            source,
-            &import_index,
-            &values,
-            &mut result.relations[range.clone()],
-        );
-        contracts.annotate(
-            node,
-            source,
+    if !import_call_sites.is_empty() {
+        let contracts = crate::member_contracts::CallContracts::new(
             &result.symbols,
-            &values,
-            &mut result.relations[range],
+            root,
+            source,
+            result
+                .file_namespace
+                .as_deref()
+                .unwrap_or_default()
+                .to_owned(),
         );
+        let namespace_calls = crate::semantics::NamespaceCalls::new(&result.symbols);
+        for (node, range) in import_call_sites {
+            namespace_calls.annotate(node, source, &values, &mut result.relations[range.clone()]);
+            crate::semantics::annotate_import_call(
+                node,
+                source,
+                &import_index,
+                &values,
+                &mut result.relations[range.clone()],
+            );
+            contracts.annotate(
+                node,
+                source,
+                &result.symbols,
+                &values,
+                &mut result.relations[range],
+            );
+        }
     }
     Ok(result)
 }

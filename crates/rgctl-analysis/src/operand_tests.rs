@@ -509,3 +509,38 @@ fn aggregate_construction_and_interpolated_calls_are_not_literal_constants() {
         "interpolated call disconnected from return expression"
     );
 }
+
+#[test]
+fn python_binary_operator_is_not_treated_as_field_or_local_write() {
+    let source = "class A:\n    def f(self, x):\n        return self.count + x + 1\n";
+    let cfg = build_cfg_for_function("python", source, "f").unwrap();
+    assert!(
+        cfg.operands.field_writes.is_empty(),
+        "arithmetic binary_operator must not emit field_writes: {:?}",
+        cfg.operands.field_writes
+    );
+    assert!(
+        cfg.operands.local_writes.iter().all(|w| {
+            cfg.operands
+                .local_slots
+                .get(w.slot.0 as usize)
+                .and_then(|&n| cfg.operands.operand_name(n))
+                .is_some_and(|name| matches!(name, "self" | "x"))
+        }),
+        "arithmetic binary_operator must not invent local writes: {:?}",
+        cfg.operands.local_writes
+    );
+}
+
+#[test]
+fn module_cfg_with_unreachable_code_round_trips_through_bincode() {
+    let source = "def helper():\n    return 1\nx = 1\nreturn x\ny = x\n";
+    let parsed = crate::cfg_builder::ParsedSourceFile::parse("python", source.as_bytes()).unwrap();
+    let cfg = parsed
+        .build_module_cfg("python", source.as_bytes())
+        .unwrap();
+    let encoded = bincode::serialize(&cfg).expect("serialize module cfg");
+    let decoded: crate::cfg::ControlFlowGraph =
+        bincode::deserialize(&encoded).expect("deserialize module cfg after dead-block pruning");
+    assert!(decoded.operands.valid_references());
+}

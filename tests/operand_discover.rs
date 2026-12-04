@@ -15,7 +15,14 @@ fn relocated_unchanged_callable_rebuilds_its_operand_locations() {
         std::fs::write(&path, &shifted).unwrap();
         let output = Command::new(env!("CARGO_BIN_EXE_rgctl"))
             .current_dir(tmp.path())
-            .args(["discover", ".", "--languages", "javascript", "--with-cfg"])
+            .args([
+                "discover",
+                ".",
+                "--languages",
+                "javascript",
+                "--with-cfg",
+                "--with-operands",
+            ])
             .output()
             .unwrap();
         assert!(

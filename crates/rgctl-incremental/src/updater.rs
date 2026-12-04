@@ -372,8 +372,9 @@ impl IncrementalUpdater {
             .collect();
 
         let facts = Arc::new(FactsCache::load(repo_root));
-        let extractor =
-            Extractor::new(Arc::clone(&self.registry)).with_facts_cache(Arc::clone(&facts));
+        let extractor = Extractor::new(Arc::clone(&self.registry))
+            .with_repo_root(repo_root)
+            .with_facts_cache(Arc::clone(&facts));
         let spill_dir = work_root.join("spill_delta");
         if spill_dir.exists() {
             std::fs::remove_dir_all(&spill_dir)?;
@@ -606,8 +607,9 @@ impl IncrementalUpdater {
             .collect();
 
         let facts = Arc::new(FactsCache::load(repo_root));
-        let extractor =
-            Extractor::new(Arc::clone(&self.registry)).with_facts_cache(Arc::clone(&facts));
+        let extractor = Extractor::new(Arc::clone(&self.registry))
+            .with_repo_root(repo_root)
+            .with_facts_cache(Arc::clone(&facts));
         let spill_dir = repo_root.join(".rgctl").join("spill_delta");
         if spill_dir.exists() {
             std::fs::remove_dir_all(&spill_dir)?;
@@ -764,8 +766,9 @@ impl IncrementalUpdater {
         }
 
         let facts = Arc::new(FactsCache::load(repo_root));
-        let extractor =
-            Extractor::new(Arc::clone(&self.registry)).with_facts_cache(Arc::clone(&facts));
+        let extractor = Extractor::new(Arc::clone(&self.registry))
+            .with_repo_root(repo_root)
+            .with_facts_cache(Arc::clone(&facts));
         let mut builder = GraphBuilder::new();
         builder.set_materialize_fields(Self::fields_enabled(repo_root));
         let (stream_stats, tails, _lossless_sidecars) = stream_into_graph(
@@ -784,22 +787,29 @@ impl IncrementalUpdater {
         let nodes_added = new_nodes.len();
         let edges_added = new_edges.len();
         let delta_ids: FxHashSet<Uuid> = new_nodes.iter().map(|n| n.id).collect();
-        preserved_incoming.retain(|edge| delta_ids.contains(&edge.to));
+        preserved_incoming.retain(|edge| {
+            delta_ids.contains(&edge.to)
+                || (edge.edge_type == EdgeType::Overrides && delta_ids.contains(&edge.from))
+        });
 
         {
             let backend = graph.backend_mut();
             backend.insert_nodes_batch(new_nodes)?;
             backend.insert_edges_batch(new_edges)?;
         }
-        let incoming_sources: FxHashSet<_> =
-            preserved_incoming.iter().map(|edge| edge.from).collect();
-        let mut surviving_sources = FxHashSet::default();
+        let needed_endpoints: FxHashSet<_> = preserved_incoming
+            .iter()
+            .flat_map(|edge| [edge.from, edge.to])
+            .collect();
+        let mut surviving_endpoints = FxHashSet::default();
         graph.backend().for_each_node(|node| {
-            if incoming_sources.contains(&node.id) {
-                surviving_sources.insert(node.id);
+            if needed_endpoints.contains(&node.id) {
+                surviving_endpoints.insert(node.id);
             }
         })?;
-        preserved_incoming.retain(|edge| surviving_sources.contains(&edge.from));
+        preserved_incoming.retain(|edge| {
+            surviving_endpoints.contains(&edge.from) && surviving_endpoints.contains(&edge.to)
+        });
         let restored_edges = preserved_incoming.len();
         graph.backend_mut().insert_edges_batch(preserved_incoming)?;
 
@@ -1033,13 +1043,71 @@ impl ImportContextFiles {
     }
 }
 
-/// Index hot ownership rows once and traverse CSR endpoints without UUID hashes.
+/// Traverse CSR `Uses` edges from `Import` rows starting only at `seeds`
+/// without scanning every edge in the base snapshot (`PRACTICES.md` P5, P8).
 fn source_import_context_paths(
     repo_root: &Path,
     base: &ColumnarGraphMmap,
     seeds: &[String],
 ) -> Result<Vec<String>> {
+    if seeds.is_empty() {
+        return Ok(Vec::new());
+    }
     let mut context = ImportContextFiles::new(repo_root);
+    if let Some(csr) = base.csr() {
+        let mut imports_by_file: FxHashMap<usize, Vec<u32>> = FxHashMap::default();
+        for row in 0..base.node_count() {
+            if base.node_type_at(row)? != NodeType::Import {
+                continue;
+            }
+            if let Some(raw) = base.node_file_path_str(row)?
+                && let Some(file_idx) = context.intern(raw)
+            {
+                imports_by_file
+                    .entry(file_idx)
+                    .or_default()
+                    .push(row as u32);
+            }
+        }
+        let mut pending: Vec<usize> = seeds
+            .iter()
+            .filter_map(|seed| {
+                context
+                    .relative_key(seed)
+                    .and_then(|key| context.by_path.get(&key).copied())
+            })
+            .collect();
+        let mut visited: FxHashSet<usize> = FxHashSet::default();
+        let mut paths = Vec::new();
+        const MAX_CONTEXT_FILES: usize = 65_536;
+        while let Some(file_idx) = pending.pop() {
+            if paths.len() >= MAX_CONTEXT_FILES || !visited.insert(file_idx) {
+                continue;
+            }
+            let Ok(physical) = context.root.join(&context.files[file_idx]).canonicalize() else {
+                continue;
+            };
+            if !physical.starts_with(&context.root) || !physical.is_file() {
+                continue;
+            }
+            paths.push(context.files[file_idx].clone());
+            if let Some(import_rows) = imports_by_file.get(&file_idx) {
+                for &row in import_rows {
+                    for &to_row in csr.out_neighbors_of_type(row, EdgeType::Uses) {
+                        if let Some(raw) = base.node_file_path_str(to_row as usize)?
+                            && let Some(target_idx) = context.intern(raw)
+                            && target_idx != file_idx
+                            && !visited.contains(&target_idx)
+                        {
+                            pending.push(target_idx);
+                        }
+                    }
+                }
+            }
+        }
+        paths.sort();
+        return Ok(paths);
+    }
     let mut owners = vec![None; base.node_count()];
     let mut imports = vec![false; base.node_count()];
     for row in 0..base.node_count() {
@@ -1098,10 +1166,15 @@ fn source_import_context_paths_in_memory(
     graph.backend().for_each_edge(|edge| {
         if let (Some(&(Some(source), _)), Some(&(Some(target), _))) =
             (owners.get(&edge.from), owners.get(&edge.to))
-            && !selected.contains(&source)
-            && !original.contains(&source)
-            && selected.contains(&target)
-            && !original.contains(&target)
+            && ((!selected.contains(&source)
+                && !original.contains(&source)
+                && selected.contains(&target)
+                && !original.contains(&target))
+                || (edge.edge_type == EdgeType::Overrides
+                    && selected.contains(&source)
+                    && !original.contains(&source)
+                    && !selected.contains(&target)
+                    && !original.contains(&target)))
         {
             preserved.push(edge.clone());
         }

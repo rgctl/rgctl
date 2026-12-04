@@ -41,6 +41,10 @@ pub struct CfgAnalysisOptions {
     pub taint_rules: Option<Arc<TaintRuleSet>>,
     /// Extract AST skeletons on workers (`--with-ast-skeleton`).
     pub with_ast_skeleton: bool,
+    /// Lower and persist full procedural operand pools into `cfg_pdg.archive.bin`
+    /// (`--with-operands` / `RGCTL_WITH_OPERANDS=1`). Default off so `--with-cfg` / `--full`
+    /// stays lean; on-demand `inspect` / operand queries lower operands directly from source.
+    pub with_operands: bool,
     /// Optional target `(archive_path, graph_digest)` for direct streaming v3 archive writes.
     pub archive_output: Option<(PathBuf, String)>,
 }
@@ -252,6 +256,7 @@ struct CfgWorkContext<'a> {
     dfg_loops: bool,
     taint_rules: Option<&'a Arc<TaintRuleSet>>,
     with_ast_skeleton: bool,
+    with_operands: bool,
 }
 
 fn is_bodiless_declaration_node(func: &Node) -> bool {
@@ -461,6 +466,7 @@ fn run_cfg_analysis_batch_impl(
         dfg_loops: options.dfg_loops,
         taint_rules: options.taint_rules.as_ref(),
         with_ast_skeleton: options.with_ast_skeleton,
+        with_operands: options.with_operands,
     };
 
     let worker_threads = options
@@ -895,6 +901,7 @@ fn process_file_group(
                 ctx.dfg_loops,
                 ctx.taint_rules,
                 ctx.with_ast_skeleton,
+                ctx.with_operands,
             )
         })
         .collect()
@@ -1016,6 +1023,7 @@ fn compute_function_cfg(
     dfg_loops: bool,
     taint_rules: Option<&Arc<TaintRuleSet>>,
     with_ast_skeleton: bool,
+    with_operands: bool,
 ) -> Result<CfgFunctionWork, CfgSkipReason> {
     let total_start = timings.is_some().then(Instant::now);
 
@@ -1037,16 +1045,38 @@ fn compute_function_cfg(
         });
     let mut cfg_data = if let Some(p) = parsed {
         if let Some((start, end)) = exact_bytes {
-            p.build_cfg_for_byte_range(language, bytes, &func_node.name, start, end)
-                .map_err(map_cfg_build_error)?
+            if with_operands {
+                p.build_cfg_for_byte_range(language, bytes, &func_node.name, start, end)
+            } else {
+                p.build_cfg_for_byte_range_without_operands(
+                    language,
+                    bytes,
+                    &func_node.name,
+                    start,
+                    end,
+                )
+            }
+            .map_err(map_cfg_build_error)?
         } else {
             match (func_node.start_line, func_node.end_line) {
-                (Some(start), Some(end)) => p
-                    .build_cfg_for_node_span(language, bytes, &func_node.name, start, end)
-                    .map_err(map_cfg_build_error)?,
-                _ => p
-                    .build_cfg(language, bytes, &func_node.name)
-                    .map_err(map_cfg_build_error)?,
+                (Some(start), Some(end)) => if with_operands {
+                    p.build_cfg_for_node_span(language, bytes, &func_node.name, start, end)
+                } else {
+                    p.build_cfg_for_node_span_without_operands(
+                        language,
+                        bytes,
+                        &func_node.name,
+                        start,
+                        end,
+                    )
+                }
+                .map_err(map_cfg_build_error)?,
+                _ => if with_operands {
+                    p.build_cfg(language, bytes, &func_node.name)
+                } else {
+                    p.build_cfg_without_operands(language, bytes, &func_node.name)
+                }
+                .map_err(map_cfg_build_error)?,
             }
         }
     } else {

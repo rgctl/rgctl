@@ -802,7 +802,7 @@ fn walk_cpp_calls(
     }
     let imports = rgctl_plugin_api::ImportCallIndex::new(symbols);
     let visibility = lexical_targets.value_visibility();
-    lexical_targets.apply(file_path, symbols, relations);
+    lexical_targets.apply_with_visibility(file_path, symbols, relations, &visibility);
     for (node, start, end) in pending_imports {
         if let Some(call) = crate::semantics::import_call(&imports, &visibility, node, source) {
             for relation in &mut relations[start..end] {

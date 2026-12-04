@@ -86,6 +86,12 @@ pub struct FileExtraction {
     pub lossless_frame: Option<rgctl_graph::LosslessFrame>,
     /// Worker-built Green-CST columns when lossless is active.
     pub green_cst: Option<rgctl_graph::CstFileColumns>,
+    /// Language dispatch policy captured on the extract worker (avoids merge-thread plugin lookup).
+    pub dispatch_policy: Option<rgctl_plugin_api::DispatchPolicy>,
+    /// Language signature matcher captured on the extract worker.
+    pub signature_matcher: Option<rgctl_plugin_api::SignatureMatcher>,
+    /// File-level module namespace for relative import targets (avoids symbol smuggling).
+    pub file_namespace: Option<Box<str>>,
 }
 
 /// Lightweight remainder after pass-1 graph population (symbols committed; source dropped).
@@ -275,10 +281,15 @@ impl Extractor {
                         && let Some(relative) = path.strip_prefix(module.as_ref())
                         && (relative.is_empty() || relative.starts_with('/'))
                     {
-                        binding.target_file = Some(
-                            format!("{}/", root.join(relative.trim_start_matches('/')).display())
-                                .into_boxed_str(),
-                        );
+                        let joined = root.join(relative.trim_start_matches('/'));
+                        let raw = joined.to_string_lossy().replace('\\', "/");
+                        let trimmed = raw.trim_start_matches("./").trim_end_matches('/');
+                        let dir_key = if trimmed.is_empty() {
+                            "/".to_owned()
+                        } else {
+                            format!("{trimmed}/")
+                        };
+                        binding.target_file = Some(dir_key.into_boxed_str());
                     }
                 }
             }
@@ -287,10 +298,13 @@ impl Extractor {
                 logical_path.unwrap_or(path),
                 &mut extracted,
             );
-            if matches!(
+            let file_namespace: Option<Box<str>> = matches!(
                 plugin.language_id(),
                 "javascript" | "typescript" | "python" | "dart"
-            ) && let Some(namespace) = extracted.file_namespace.as_deref()
+            )
+            .then(|| extracted.file_namespace.as_deref().map(Box::<str>::from))
+            .flatten();
+            if let Some(namespace) = file_namespace.as_deref()
                 && let Some(symbol) = extracted
                     .symbols
                     .iter_mut()
@@ -302,6 +316,9 @@ impl Extractor {
                     .resolution_namespace
                     .get_or_insert_with(|| namespace.into());
             }
+            let rules = plugin.semantics();
+            let dispatch_policy = rules.map(|r| r.dispatch_policy);
+            let signature_matcher = rules.and_then(|r| r.signature_matcher);
             let config_usages = ConfigUsageDetector::detect(plugin.language_id(), &source, path);
             let (symbol_preps, encoded_nodes_arena) =
                 prepare_symbol_pass1(&source, &extracted.symbols);
@@ -320,6 +337,9 @@ impl Extractor {
                 content_blobs: extracted.content_blobs,
                 lossless_frame,
                 green_cst,
+                dispatch_policy,
+                signature_matcher,
+                file_namespace,
             });
         }
 
@@ -340,6 +360,9 @@ impl Extractor {
                 content_blobs: HashMap::new(),
                 lossless_frame: None,
                 green_cst: None,
+                dispatch_policy: None,
+                signature_matcher: None,
+                file_namespace: None,
             });
         }
 
@@ -358,6 +381,9 @@ impl Extractor {
                 content_blobs: HashMap::new(),
                 lossless_frame: None,
                 green_cst: None,
+                dispatch_policy: None,
+                signature_matcher: None,
+                file_namespace: None,
             });
         }
 
@@ -435,19 +461,29 @@ impl Extractor {
 
         let mut profile = Pass1Profile::default();
         builder.begin_file_batch(&extraction.path);
-        if let Ok(plugin) = self
-            .registry
-            .get_plugin_for_file_with_source(Path::new(&extraction.path), &extraction.source)
+        let path_lossy = extraction.path.to_string_lossy();
+        if let Some(policy) = extraction.dispatch_policy {
+            builder.register_dispatch_policy(&path_lossy, policy);
+        }
+        if let Some(matcher) = extraction.signature_matcher {
+            builder.register_signature_matcher(&path_lossy, matcher);
+        }
+        if let Some(namespace) = extraction.file_namespace.take() {
+            builder.register_file_namespace(&path_lossy, namespace);
+        }
+        if extraction.dispatch_policy.is_none()
+            && extraction.signature_matcher.is_none()
+            && let Ok(plugin) = self
+                .registry
+                .get_plugin_for_file_with_source(Path::new(&extraction.path), &extraction.source)
             && let Some(rules) = plugin.semantics()
         {
-            builder.register_dispatch_policy(
-                &extraction.path.to_string_lossy(),
-                rules.dispatch_policy,
-            );
+            builder.register_dispatch_policy(&path_lossy, rules.dispatch_policy);
             if let Some(matcher) = rules.signature_matcher {
-                builder.register_signature_matcher(&extraction.path.to_string_lossy(), matcher);
+                builder.register_signature_matcher(&path_lossy, matcher);
             }
         }
+        drop(path_lossy);
 
         let file_id = builder.ensure_file_node_with_source(
             &extraction.path,
@@ -463,27 +499,30 @@ impl Extractor {
                     .then_some(extraction.encoded_nodes_arena.as_slice());
                 for (symbol, prep) in extraction
                     .symbols
-                    .iter()
+                    .iter_mut()
                     .zip(extraction.symbol_preps.iter())
                 {
+                    let sig = symbol.callable_signature.take();
                     builder.add_symbol_with_prep_encoded(
                         symbol,
                         file_id,
                         None,
                         Some(prep),
                         encoded_arena,
+                        sig,
                     );
                 }
             } else {
                 let source =
                     (!extraction.source.is_empty()).then_some(extraction.source.as_slice());
                 let line_offsets = source.map(line_start_offsets);
-                for symbol in &extraction.symbols {
+                for symbol in &mut extraction.symbols {
                     let body = source.and_then(|bytes| {
                         let offsets = line_offsets.as_ref()?;
                         symbol_body_from_source(bytes, offsets, symbol)
                     });
-                    builder.add_symbol_with_prep_encoded(symbol, file_id, body, None, None);
+                    let sig = symbol.callable_signature.take();
+                    builder.add_symbol_with_prep_encoded(symbol, file_id, body, None, None, sig);
                 }
             }
             profile.symbol_processing += symbol_start.elapsed();

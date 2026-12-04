@@ -233,8 +233,8 @@ pub(crate) fn declaration(
                     ty: p.param_type.as_deref().map(|t| evidence(t, &vars)),
                     optional: p.default_value.is_some()
                         || param_nodes.get(i).is_some_and(|node| {
-                            (0..node.child_count())
-                                .any(|i| node.child(i).is_some_and(|n| n.kind() == "="))
+                            let mut c = node.walk();
+                            node.children(&mut c).any(|n| n.kind() == "=")
                         }),
                     variadic: raw
                         .split_whitespace()
@@ -259,12 +259,14 @@ fn canonical_type(
     let raw: String = raw.chars().filter(|c| !c.is_whitespace()).collect();
     let split = raw.find(['<', '?']).unwrap_or(raw.len());
     let (base, suffix) = raw.split_at(split);
-    let nominal = if let Some(known) = types
-        .get(base)
-        .and_then(Option::as_ref)
-        .or_else(|| imports.get(base))
-    {
-        known.clone()
+    let nominal = if let Some(known) = types.get(base) {
+        match known {
+            Some(qualified) => qualified.clone(),
+            // Ambiguous same-file simple type name: do not fabricate package.base.
+            None => base.to_owned(),
+        }
+    } else if let Some(imported) = imports.get(base) {
+        imported.clone()
     } else if matches!(
         base,
         "String"
@@ -291,22 +293,29 @@ fn canonical_type(
 }
 
 pub(crate) fn qualify_extensions(symbols: &mut [Symbol], package: Option<&str>) {
-    let types = symbols
-        .iter()
-        .filter(|s| {
-            matches!(
-                s.symbol_type,
-                rgctl_plugin_api::SymbolType::Class
-                    | rgctl_plugin_api::SymbolType::Interface
-                    | rgctl_plugin_api::SymbolType::Enum
-            )
-        })
-        .filter_map(|s| {
-            s.qualified_name
-                .as_ref()
-                .map(|q| (s.name.clone(), Some(q.clone())))
-        })
-        .collect();
+    if !symbols.iter().any(|s| s.extension_receiver_type.is_some()) {
+        return;
+    }
+    let mut types: HashMap<String, Option<String>> = HashMap::new();
+    for s in symbols.iter().filter(|s| {
+        matches!(
+            s.symbol_type,
+            rgctl_plugin_api::SymbolType::Class
+                | rgctl_plugin_api::SymbolType::Interface
+                | rgctl_plugin_api::SymbolType::Enum
+        )
+    }) {
+        if let Some(q) = s.qualified_name.as_ref() {
+            types
+                .entry(s.name.clone())
+                .and_modify(|existing| {
+                    if existing.as_deref() != Some(q.as_str()) {
+                        *existing = None;
+                    }
+                })
+                .or_insert_with(|| Some(q.clone()));
+        }
+    }
     let imports = symbols
         .iter()
         .filter_map(|s| {
@@ -668,6 +677,7 @@ impl Index {
         let vars: Vec<_> = owner
             .callable_signature
             .as_deref()
+            .filter(|s| !s.type_parameters.is_empty() || !s.owner_type_parameters.is_empty())
             .map(|s| {
                 s.type_parameters
                     .iter()
@@ -710,24 +720,28 @@ impl Index {
                     .then_some(lexical_type)
                     .flatten()
             });
-        let extension = canonical_receiver.as_deref().and_then(|name| {
-            let candidates = self
-                .extensions
-                .get(&(name.to_owned(), selector_text.to_owned()))?;
-            let visible = |entry: &&(usize, usize, String)| {
-                entry.0 <= node.start_byte() && node.end_byte() <= entry.1
-            };
-            let selected = candidates
-                .iter()
-                .filter(visible)
-                .min_by_key(|entry| entry.1 - entry.0)?;
-            candidates
-                .iter()
-                .filter(visible)
-                .filter(|entry| entry.1 - entry.0 == selected.1 - selected.0)
-                .all(|entry| entry.2 == selected.2)
-                .then_some(selected.2.as_str())
-        });
+        let extension = if self.extensions.is_empty() {
+            None
+        } else {
+            canonical_receiver.as_deref().and_then(|name| {
+                let candidates = self
+                    .extensions
+                    .get(&(name.to_owned(), selector_text.to_owned()))?;
+                let visible = |entry: &&(usize, usize, String)| {
+                    entry.0 <= node.start_byte() && node.end_byte() <= entry.1
+                };
+                let selected = candidates
+                    .iter()
+                    .filter(visible)
+                    .min_by_key(|entry| entry.1 - entry.0)?;
+                candidates
+                    .iter()
+                    .filter(visible)
+                    .filter(|entry| entry.1 - entry.0 == selected.1 - selected.0)
+                    .all(|entry| entry.2 == selected.2)
+                    .then_some(selected.2.as_str())
+            })
+        };
         for relation in relations
             .iter_mut()
             .filter(|r| r.relation_type == RelationType::Calls)
@@ -779,11 +793,22 @@ impl Index {
                 && !matches!(receiver_text, "this" | "super")
             {
                 // No value binding exists: Kotlin's explicit package/type path
-                // retains the whole written path and never drops its prefix.
-                let target = navigation.utf8_text(source).unwrap_or("").trim();
+                // retains the whole written path, or qualifies a same-file/imported
+                // object/type receiver against its declared FQN.
+                let resolved_owner = self
+                    .types
+                    .get(receiver_text)
+                    .and_then(Option::as_deref)
+                    .or_else(|| self.imports.get(receiver_text).map(String::as_str));
+                let target = if let Some(owner) = resolved_owner {
+                    relation.to_type_hint = Some(owner.to_owned());
+                    format!("{owner}.{selector_text}")
+                } else {
+                    navigation.utf8_text(source).unwrap_or("").trim().to_owned()
+                };
                 relation.call_binding = CallBinding::Qualified;
-                relation.to = target.to_owned();
-                relation.to_qualified_hint = Some(target.to_owned());
+                relation.to = target.clone();
+                relation.to_qualified_hint = Some(target);
                 relation.to_qualified_hint_origin = QualifiedNameOrigin::Native;
             }
         }
@@ -800,6 +825,7 @@ impl Index {
         let vars: Vec<_> = owner
             .callable_signature
             .as_deref()
+            .filter(|s| !s.type_parameters.is_empty() || !s.owner_type_parameters.is_empty())
             .map(|s| {
                 s.type_parameters
                     .iter()
@@ -826,18 +852,24 @@ impl Index {
                 .filter(|n| matches!(n.kind(), "argument" | "value_argument"))
             {
                 let mut cursor = argument.walk();
-                let children: Vec<_> = argument.named_children(&mut cursor).collect();
-                let expression = children.last().copied();
+                let mut first_child = None;
+                let mut last_child = None;
+                for child in argument.named_children(&mut cursor) {
+                    if first_child.is_none() {
+                        first_child = Some(child);
+                    }
+                    last_child = Some(child);
+                }
+                let expression = last_child;
                 let raw = argument.utf8_text(source).unwrap_or("");
                 let named = if KOTLIN {
-                    (0..argument.child_count())
-                        .any(|i| argument.child(i).is_some_and(|n| n.kind() == "="))
+                    let mut c = argument.walk();
+                    argument.children(&mut c).any(|n| n.kind() == "=")
                 } else {
                     child(argument, "name_colon").is_some()
                 };
                 let name = if named {
-                    children
-                        .first()
+                    first_child
                         .and_then(|n| n.utf8_text(source).ok())
                         .map(|s| s.trim_end_matches(':').trim().into())
                 } else {

@@ -506,11 +506,23 @@ impl SignatureNames {
                     .declared
                     .insert(package.map_or(name.clone(), |package| format!("{package}.{name}")));
             }
-            for i in (0..node.child_count()).rev() {
-                if let Some(child) = node.child(i) {
-                    pending.push((child, depth + 1));
-                }
+            // SignatureNames only needs type/record/interface/enum declarations;
+            // skip method/constructor bodies so we don't walk every statement in the file.
+            if matches!(
+                node.kind(),
+                "method_declaration"
+                    | "constructor_declaration"
+                    | "compact_constructor_declaration"
+                    | "static_initializer"
+            ) {
+                continue;
             }
+            let mut cursor = node.walk();
+            let start = pending.len();
+            for child in node.named_children(&mut cursor) {
+                pending.push((child, depth + 1));
+            }
+            pending[start..].reverse();
         }
         result
     }

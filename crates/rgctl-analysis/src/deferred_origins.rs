@@ -66,11 +66,16 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
                 }
                 let asyncio_runner = name == Some("run")
                     && site.receiver.is_some_and(|receiver| {
-                        matches!(
-                            cfg.operands.expressions[receiver.0 as usize].kind,
-                            ExpressionKind::Name(n)
-                                if cfg.operands.operand_name(n) == Some("asyncio")
-                        )
+                        cfg.operands
+                            .expressions
+                            .get(receiver.0 as usize)
+                            .is_some_and(|e| {
+                                matches!(
+                                    e.kind,
+                                    ExpressionKind::Name(n)
+                                        if cfg.operands.operand_name(n) == Some("asyncio")
+                                )
+                            })
                     });
                 if asyncio_runner && let Some(first) = arguments.first() {
                     self.edge(
@@ -87,7 +92,10 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
                 && name == Some("make")
                 && site.receiver.is_none()
                 && arguments.first().is_some_and(|a| {
-                    cfg.operands.expressions[a.value.0 as usize].kind == ExpressionKind::ChannelType
+                    cfg.operands
+                        .expressions
+                        .get(a.value.0 as usize)
+                        .is_some_and(|e| e.kind == ExpressionKind::ChannelType)
                 })
             {
                 self.seed(OriginSeed {

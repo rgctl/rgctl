@@ -185,11 +185,12 @@ impl<'source> LocalCallables<'source> {
                     }
                 }
             }
-            for index in (0..node.named_child_count()).rev() {
-                if let Some(child) = node.named_child(index) {
-                    stack.push((child, depth + 1));
-                }
+            let mut cursor = node.walk();
+            let start = stack.len();
+            for child in node.named_children(&mut cursor) {
+                stack.push((child, depth + 1));
             }
+            stack[start..].reverse();
         }
         self.namespace_prefixes = (0..self.namespace_scopes.len())
             .map(|scope| self.build_namespace_lookup("", scope, true))
@@ -731,8 +732,11 @@ fn nominal_constraint_bounds(
     let mut expanded = HashSet::new();
     let mut nominal = Vec::new();
     while let Some((parameter, depth)) = pending.pop() {
-        if depth > 2048 || parameter.bounds.is_empty() {
+        if depth > 2048 {
             return None;
+        }
+        if parameter.bounds.is_empty() {
+            continue;
         }
         if !expanded.insert((parameter.owner.as_ref(), parameter.name.as_ref())) {
             continue;

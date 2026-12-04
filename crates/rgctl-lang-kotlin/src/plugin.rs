@@ -425,7 +425,11 @@ impl KotlinPlugin {
             return_type: None,
             parameters: vec![],
             fields,
-            modifiers: vec![],
+            modifiers: if kind_meta == "companion_object" {
+                vec!["companion".to_string()]
+            } else {
+                vec![]
+            },
             documentation: None,
             metadata: serde_json::json!({
                 "language": "kotlin",

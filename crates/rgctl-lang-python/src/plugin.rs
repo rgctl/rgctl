@@ -6,15 +6,16 @@
 use crate::single_pass::{
     extract_all_single_pass, extract_all_single_pass_in_repo, python_ast_handlers,
 };
+#[cfg(test)]
+use rgctl_plugin_api::RelationType;
 use rgctl_plugin_api::{
-    AstHandlerTable, CallFileIndex, ComplexityMetrics, Error, ExtractAllResult, Field,
-    LanguagePlugin, Parameter, Relation, RelationType, Result, SourceLocation, Symbol, SymbolType,
-    complexity_from_metadata, containing_function, parse_with_pool,
-    push_call_relation_from_indexed_with_binding,
+    AstHandlerTable, ComplexityMetrics, Error, ExtractAllResult, Field, LanguagePlugin, Parameter,
+    Relation, Result, SourceLocation, Symbol, SymbolType, complexity_from_metadata,
+    parse_with_pool,
 };
 use rgctl_plugin_helpers::{
-    containing_class_name, extract_decorator_relations, extract_python_class_extends_relations,
-    extract_python_import_symbols, python_simple_type_name, record_symbol_spans,
+    containing_class_name, extract_python_import_symbols, python_simple_type_name,
+    record_symbol_spans,
 };
 use rgctl_semantic::type_inference::TypeInferencer;
 use std::borrow::Cow;
@@ -674,204 +675,6 @@ impl PythonPlugin {
         traverse_for_symbols(root, source, &file_path_str, &mut symbols, self)?;
         Ok(symbols)
     }
-
-    fn extract_heritage(
-        &self,
-        root: Node,
-        source: &[u8],
-        file_path: &Path,
-        relations: &mut Vec<Relation>,
-    ) -> Result<()> {
-        const MAX_DEPTH: usize = 2048;
-        let file_path_str = file_path.to_string_lossy();
-        let mut stack = vec![(root, 0usize)];
-        while let Some((node, depth)) = stack.pop() {
-            if depth > MAX_DEPTH {
-                continue;
-            }
-            if node.kind() == "class_definition" {
-                relations.extend(extract_python_class_extends_relations(
-                    node,
-                    source,
-                    &file_path_str,
-                    "python",
-                ));
-            }
-            for i in (0..node.child_count()).rev() {
-                if let Some(child) = node.child(i) {
-                    stack.push((child, depth + 1));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn extract_instantiations(
-        &self,
-        root: Node,
-        source: &[u8],
-        file_path: &Path,
-        symbols: &[Symbol],
-        relations: &mut Vec<Relation>,
-    ) -> Result<()> {
-        const MAX_DEPTH: usize = 2048;
-        let function_symbols: Vec<&Symbol> = symbols
-            .iter()
-            .filter(|s| {
-                s.symbol_type == SymbolType::Function
-                    && s.metadata.get("kind").and_then(|v| v.as_str()) != Some("lambda")
-            })
-            .collect();
-        let class_names: std::collections::HashSet<String> = symbols
-            .iter()
-            .filter(|s| s.symbol_type == SymbolType::Class)
-            .map(|s| s.name.clone())
-            .collect();
-        let file_path_str = file_path.to_string_lossy();
-        let mut stack = vec![(root, 0usize)];
-
-        while let Some((node, depth)) = stack.pop() {
-            if depth > MAX_DEPTH {
-                continue;
-            }
-            if node.kind() == "call" {
-                if let Some(from_fn) = containing_function(node, &function_symbols) {
-                    let from = from_fn
-                        .qualified_name
-                        .clone()
-                        .unwrap_or_else(|| from_fn.name.clone());
-                    if let Some(target) = instantiation_target(node, source, &class_names) {
-                        let identity_start = relations.len();
-                        relations.push(Relation {
-                            from,
-                            to: target.clone(),
-                            relation_type: RelationType::Instantiates,
-                            location: rgctl_plugin_helpers::python_source_location(
-                                node,
-                                &file_path_str,
-                            ),
-                            metadata: serde_json::json!({ "language": "python" }),
-                            to_qualified_hint: Some(target),
-                            to_type_hint: None,
-                            ..Default::default()
-                        });
-                        rgctl_plugin_helpers::callable_identity::call(
-                            node,
-                            source,
-                            rgctl_plugin_helpers::callable_identity::Policy::Python,
-                            Some(from_fn),
-                            &mut relations[identity_start..],
-                        );
-                    }
-                }
-            }
-
-            for i in (0..node.child_count()).rev() {
-                if let Some(child) = node.child(i) {
-                    stack.push((child, depth + 1));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn relations_from_tree(
-        &self,
-        root: Node,
-        source: &[u8],
-        file_path: &Path,
-        symbols: &[Symbol],
-    ) -> Result<Vec<Relation>> {
-        let mut relations = Vec::new();
-        self.walk_python_calls(root, source, file_path, symbols, &mut relations);
-        self.extract_heritage(root, source, file_path, &mut relations)?;
-        extract_decorator_relations(
-            root,
-            source,
-            &file_path.to_string_lossy(),
-            "python",
-            &mut relations,
-        );
-        self.extract_instantiations(root, source, file_path, symbols, &mut relations)?;
-        Ok(relations)
-    }
-
-    fn walk_python_calls(
-        &self,
-        root: Node,
-        source: &[u8],
-        file_path: &Path,
-        symbols: &[Symbol],
-        relations: &mut Vec<Relation>,
-    ) {
-        const MAX_DEPTH: usize = 2048;
-        let function_symbols: Vec<&Symbol> = symbols
-            .iter()
-            .filter(|s| {
-                s.symbol_type == SymbolType::Function
-                    && s.metadata.get("kind").and_then(|v| v.as_str()) != Some("lambda")
-            })
-            .collect();
-        let call_file_index = CallFileIndex::new(file_path, symbols);
-        let mut lexical_targets =
-            rgctl_plugin_api::LexicalCallTargets::with_semantics(&crate::semantics::SEMANTICS);
-        let mut stack = vec![(root, 0usize)];
-        let mut import_call_sites = Vec::new();
-
-        while let Some((node, depth)) = stack.pop() {
-            lexical_targets.observe(node, source);
-            if depth > MAX_DEPTH {
-                continue;
-            }
-
-            if node.kind() == "call"
-                && let Some(from_fn) = containing_function(node, &function_symbols)
-            {
-                let identity_start = relations.len();
-                push_call_relation_from_indexed_with_binding(
-                    node,
-                    source,
-                    file_path,
-                    symbols,
-                    &call_file_index,
-                    from_fn,
-                    "python",
-                    crate::semantics::call_binding(node),
-                    relations,
-                );
-                rgctl_plugin_helpers::callable_identity::call(
-                    node,
-                    source,
-                    rgctl_plugin_helpers::callable_identity::Policy::Python,
-                    Some(from_fn),
-                    &mut relations[identity_start..],
-                );
-                import_call_sites.push((node, from_fn, identity_start..relations.len()));
-            }
-
-            for i in (0..node.child_count()).rev() {
-                if let Some(child) = node.child(i) {
-                    stack.push((child, depth + 1));
-                }
-            }
-        }
-        let values = lexical_targets.value_visibility();
-        lexical_targets.apply(file_path, symbols, relations);
-        let import_index = rgctl_plugin_api::ImportCallIndex::new(symbols);
-        let receiver_index =
-            crate::semantics::ReceiverBindings::new(root, source, symbols, &values);
-        for (node, caller, range) in import_call_sites {
-            crate::semantics::annotate_import_call(
-                node,
-                source,
-                &import_index,
-                &values,
-                caller,
-                &mut relations[range.clone()],
-            );
-            receiver_index.annotate(node, source, &values, caller, &mut relations[range]);
-        }
-    }
 }
 
 fn infer_field_type_from_rhs(node: Node, source: &[u8]) -> Option<String> {
@@ -955,30 +758,9 @@ impl LanguagePlugin for PythonPlugin {
         &self,
         file_path: &Path,
         source: &[u8],
-        symbols: &[Symbol],
+        _symbols: &[Symbol],
     ) -> Result<Vec<Relation>> {
-        let tree = self.parse(file_path, source)?;
-        let root = tree.root_node();
-        let mut relations = self.relations_from_tree(root, source, file_path, symbols)?;
-        let mut sym_copy = symbols.to_vec();
-        rgctl_plugin_helpers::apply_framework_catalog(
-            "python",
-            source,
-            Some(root),
-            &mut sym_copy,
-            &mut relations,
-        );
-        rgctl_plugin_helpers::qualified_names::qualify_python_file(
-            file_path,
-            &mut sym_copy,
-            &mut relations,
-        );
-        rgctl_plugin_helpers::callable_identity::finish(
-            rgctl_plugin_helpers::callable_identity::Policy::Python,
-            &mut sym_copy,
-            &mut relations,
-        );
-        Ok(relations)
+        Ok(extract_all_single_pass(self, file_path, source)?.relations)
     }
 
     fn extract_all(&self, file_path: &Path, source: &[u8]) -> Result<ExtractAllResult> {

@@ -456,8 +456,8 @@ pub fn extract_all_single_pass(
                         }
                     }
                     "function_declaration" => {
-                        member_calls.declaration(node, ctx.symbols.len());
                         if let Some(name) = lua_function_decl_name(node, source) {
+                            let symbol_idx = ctx.symbols.len();
                             let binding = FunctionName {
                                 name,
                                 local: crate::semantics::is_local_function(node),
@@ -470,6 +470,9 @@ pub fn extract_all_single_pass(
                                 &file_path_str,
                                 &mut function_owners,
                             );
+                            if ctx.symbols.len() > symbol_idx {
+                                member_calls.declaration(node, symbol_idx);
+                            }
                         }
                     }
                     "assignment_statement" => {
@@ -597,7 +600,7 @@ pub fn extract_all_single_pass(
         &mut relations,
     );
 
-    lexical_targets.apply(file_path, &ctx.symbols, &mut relations);
+    lexical_targets.apply_with_visibility(file_path, &ctx.symbols, &mut relations, &visibility);
     for (node, range) in member_sites {
         member_targets.annotate(
             node,

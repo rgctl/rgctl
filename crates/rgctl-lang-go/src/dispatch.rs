@@ -132,8 +132,9 @@ impl<'a> Dispatch<'a> {
             }
             if this.types.contains_key(name) {
                 this.ambiguous_types.insert(name);
+            } else {
+                this.order.push(name);
             }
-            this.order.push(name);
             this.types.insert(
                 name,
                 TypeFacts {
@@ -558,6 +559,56 @@ impl<'a> Dispatch<'a> {
             start_column: 0,
             end_column: 0,
         };
+        let mut interface_contracts: Vec<(&'a str, Vec<(&'a str, &'a str)>)> = Vec::new();
+        for &required_name in &self.order {
+            if !self
+                .types
+                .get(required_name)
+                .is_some_and(|facts| facts.interface)
+            {
+                continue;
+            }
+            let mut names = HashSet::new();
+            let mut pending = vec![required_name];
+            let mut seen = HashSet::new();
+            let mut steps = 0usize;
+            while let Some(owner) = pending.pop() {
+                if steps >= 2048 {
+                    break;
+                }
+                steps += 1;
+                if !seen.insert(owner) {
+                    continue;
+                }
+                if let Some(facts) = self.types.get(owner) {
+                    names.extend(facts.methods.keys().copied());
+                    pending.extend(facts.embeds.iter().map(|t| t.name));
+                }
+            }
+            if names.is_empty() {
+                continue;
+            }
+            let mut contracts = Vec::with_capacity(names.len());
+            let mut valid = true;
+            for method in names {
+                let expected = self.method_set(
+                    TypeRef {
+                        name: required_name,
+                        pointer: false,
+                    },
+                    method,
+                    false,
+                );
+                if expected.len() != 1 {
+                    valid = false;
+                    break;
+                }
+                contracts.push((method, expected[0].contract));
+            }
+            if valid {
+                interface_contracts.push((required_name, contracts));
+            }
+        }
         for name in &self.order {
             let Some(facts) = self.types.get(name) else {
                 continue;
@@ -581,52 +632,22 @@ impl<'a> Dispatch<'a> {
             if facts.interface {
                 continue;
             }
-            for required_name in &self.order {
-                if !self
-                    .types
-                    .get(required_name)
-                    .is_some_and(|facts| facts.interface)
-                {
-                    continue;
-                }
-                let mut names = HashSet::new();
-                let mut pending = vec![*required_name];
-                let mut seen = HashSet::new();
-                while let Some(owner) = pending.pop() {
-                    if !seen.insert(owner) {
-                        continue;
-                    }
-                    if let Some(facts) = self.types.get(owner) {
-                        names.extend(facts.methods.keys().copied());
-                        pending.extend(facts.embeds.iter().map(|t| t.name));
-                    }
-                }
-                if names.is_empty() {
-                    continue;
-                }
+            for (required_name, required_contracts) in &interface_contracts {
                 // Implements links nominal declarations: either T or *T can
                 // supply the contract. Call eligibility is checked separately.
-                let satisfied = names.iter().all(|method| {
-                    let actual = self.method_set(
-                        TypeRef {
-                            name,
-                            pointer: true,
-                        },
-                        method,
-                        false,
-                    );
-                    let expected = self.method_set(
-                        TypeRef {
-                            name: required_name,
-                            pointer: false,
-                        },
-                        method,
-                        false,
-                    );
-                    actual.len() == 1
-                        && expected.len() == 1
-                        && actual[0].contract == expected[0].contract
-                });
+                let satisfied = required_contracts
+                    .iter()
+                    .all(|(method, expected_contract)| {
+                        let actual = self.method_set(
+                            TypeRef {
+                                name,
+                                pointer: true,
+                            },
+                            method,
+                            false,
+                        );
+                        actual.len() == 1 && actual[0].contract == *expected_contract
+                    });
                 if satisfied {
                     relations.push(Relation {
                         from: (*name).into(),

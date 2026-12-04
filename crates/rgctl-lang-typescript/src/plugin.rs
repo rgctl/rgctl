@@ -1157,7 +1157,7 @@ impl TypeScriptPlugin {
             rgctl_plugin_helpers::qualified_names::file_module(file_path),
         );
         let values = lexical_targets.value_visibility();
-        lexical_targets.apply(file_path, symbols, relations);
+        lexical_targets.apply_with_visibility(file_path, symbols, relations, &values);
         let import_index = rgctl_plugin_api::ImportCallIndex::new(symbols);
         let namespace_calls = crate::semantics::NamespaceCalls::new(symbols);
         for (node, range) in import_call_sites {
@@ -1170,24 +1170,6 @@ impl TypeScriptPlugin {
                 &mut relations[range.clone()],
             );
             contracts.annotate(node, source, symbols, &values, &mut relations[range]);
-        }
-    }
-
-    pub(crate) fn is_unresolved_call(&self, call: Node, source: &[u8]) -> bool {
-        let Some(func) = call.child_by_field_name("function") else {
-            return false;
-        };
-        if func.kind() != "member_expression" {
-            return false;
-        }
-        let property = func.child_by_field_name("property");
-        match property.map(|p| p.kind()) {
-            Some("property_identifier") | Some("private_property_identifier") => false,
-            Some("computed_property_name") => true,
-            None => true,
-            _ => property
-                .and_then(|p| p.utf8_text(source).ok())
-                .is_some_and(|t| t.starts_with('[')),
         }
     }
 
@@ -1625,9 +1607,6 @@ impl TypeScriptPlugin {
                 relation.to_type_hint.clone_from(&type_hint);
                 relation.to_qualified_hint.clone_from(&qualified_hint);
                 relation.inferred_callable_owner = false;
-                if self.is_unresolved_call(node, source) {
-                    relation.metadata["unresolved"] = serde_json::Value::Bool(true);
-                }
             }
         }
     }

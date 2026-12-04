@@ -784,3 +784,19 @@ fn java_functional_interface_calls_reach_canonical_lambda_bodies() {
         assert_eq!(f.reaches_x(), allocation == "X");
     }
 }
+
+#[test]
+fn java_instance_and_call_field_access_do_not_emit_static_external_reads() {
+    let source = "package p; class Box { int inst; Box get() { return this; } int f() { this.inst = 1; return this.inst + get().inst; } }";
+    let f = Fixture::new("java", source, &["get", "f"]);
+    assert!(
+        f.facts.external_reads.is_empty(),
+        "instance/call field reads must not emit @java static external_reads: {:?}",
+        f.facts.external_reads
+    );
+    assert!(
+        f.facts.external_stores.is_empty(),
+        "instance field stores must not emit @java static external_stores: {:?}",
+        f.facts.external_stores
+    );
+}

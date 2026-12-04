@@ -487,6 +487,70 @@ impl ParsedSourceFile {
         None
     }
 
+    /// Build CFG for a uniquely named function using the cached parse tree,
+    /// skipping procedural operand lowering (`OperandStatus::NotBuilt`) for fast
+    /// archive-only passes (`--with-cfg` without `--with-operands`).
+    pub fn build_cfg_without_operands(
+        &self,
+        language: &str,
+        source: &[u8],
+        function_name: &str,
+    ) -> Result<ControlFlowGraph> {
+        let loc = self.locations.get(function_name).ok_or_else(|| {
+            Error::NotFound(format!("function '{function_name}' not found in file"))
+        })?;
+        let func_node = self
+            .tree
+            .root_node()
+            .named_descendant_for_byte_range(loc.start_byte, loc.end_byte)
+            .ok_or_else(|| {
+                Error::NotFound(format!(
+                    "function '{function_name}' CST node missing at {}..{}",
+                    loc.start_byte, loc.end_byte
+                ))
+            })?;
+        build_cfg_from_function_node_inner(language, func_node, source, function_name, false)
+    }
+
+    /// Build CFG for a function matching `(start_line, end_line)`, skipping operand lowering.
+    pub fn build_cfg_for_node_span_without_operands(
+        &self,
+        language: &str,
+        source: &[u8],
+        function_name: &str,
+        start_line: usize,
+        end_line: usize,
+    ) -> Result<ControlFlowGraph> {
+        if let Some(func_node) = self.function_node_for_span(function_name, start_line, end_line) {
+            return build_cfg_from_function_node_inner(
+                language,
+                func_node,
+                source,
+                function_name,
+                false,
+            );
+        }
+        self.build_cfg_without_operands(language, source, function_name)
+    }
+
+    /// Build CFG by seeking `[start_byte, end_byte)`, skipping operand lowering.
+    pub fn build_cfg_for_byte_range_without_operands(
+        &self,
+        language: &str,
+        source: &[u8],
+        function_name: &str,
+        start_byte: usize,
+        end_byte: usize,
+    ) -> Result<ControlFlowGraph> {
+        let func_node = seek_function_node(&self.tree, language, start_byte, end_byte)?
+            .ok_or_else(|| {
+                Error::NotFound(format!(
+                    "function '{function_name}' not found at byte range {start_byte}..{end_byte}"
+                ))
+            })?;
+        build_cfg_from_function_node_inner(language, func_node, source, function_name, false)
+    }
+
     /// Build CFG by seeking the CST node covering `[start_byte, end_byte)`.
     pub fn build_cfg_for_byte_range(
         &self,
@@ -984,6 +1048,16 @@ fn build_cfg_from_function_node(
     source: &[u8],
     function_name: &str,
 ) -> Result<ControlFlowGraph> {
+    build_cfg_from_function_node_inner(language, func_node, source, function_name, true)
+}
+
+fn build_cfg_from_function_node_inner(
+    language: &str,
+    func_node: Node,
+    source: &[u8],
+    function_name: &str,
+    capture_operands: bool,
+) -> Result<ControlFlowGraph> {
     if language == "java"
         && let Some(name) = rgctl_plugin_helpers::java::initialization_name(func_node)
         && name == function_name
@@ -991,8 +1065,11 @@ fn build_cfg_from_function_node(
         let static_ = name == "<clinit>";
         let roots = rgctl_plugin_helpers::java::initialization_roots(func_node, static_);
         let mut cfg = ControlFlowGraph::new();
-        cfg.operands =
-            crate::operands::lower_operand_roots(language, func_node, func_node, &roots, source)?;
+        if capture_operands {
+            cfg.operands = crate::operands::lower_operand_roots(
+                language, func_node, func_node, &roots, source,
+            )?;
+        }
         let mut builder = CfgBuilder::new(&mut cfg, language);
         builder.seed_formal_definitions(func_node.start_position().row + 1)?;
         for root in roots {
@@ -1011,7 +1088,7 @@ fn build_cfg_from_function_node(
         source,
         function_name,
     );
-    if let Some(body) = function_body_node(func_node, language) {
+    if capture_operands && let Some(body) = function_body_node(func_node, language) {
         cfg.operands = crate::operands::lower_function_operands(language, func_node, body, source)?;
     }
     let mut builder = CfgBuilder::new(&mut cfg, language);
@@ -1243,20 +1320,6 @@ impl<'a> CfgBuilder<'a> {
         }
         self.cfg.prune_unreachable_blocks();
         self.cfg.contract_empty_blocks();
-        let blocks = &self.cfg.blocks;
-        let retained = |position: crate::operands::StatementRef| {
-            blocks
-                .get(&position.block)
-                .is_some_and(|b| (position.index as usize) < b.statements.len())
-        };
-        self.cfg
-            .operands
-            .local_uses
-            .retain(|u| retained(u.statement));
-        self.cfg
-            .operands
-            .local_writes
-            .retain(|w| retained(w.statement));
         Ok(())
     }
 

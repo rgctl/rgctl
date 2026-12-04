@@ -39,10 +39,8 @@ impl GraphBuilder {
                     .call_site_start_byte
                     .is_some_and(|at| start <= at && at < end)
                     && self
-                        .symbol_files
-                        .get(id)
-                        .and_then(|file| self.file_str(*file))
-                        == Some(relation.location.file.as_str())
+                        .lookup_file_id(&relation.location.file)
+                        .is_some_and(|rel_file| self.symbol_files.get(id) == Some(&rel_file))
             })
             && self.call_base_candidate_eligible(id, relation)
     }
@@ -78,12 +76,9 @@ impl GraphBuilder {
                 && (!free_only || !self.member_method_ids.contains(id))
         };
         // Language and binding eligibility precede locality and uniqueness.
-        let same_file = |id: &Uuid| {
-            self.symbol_files
-                .get(id)
-                .and_then(|file| self.file_str(*file))
-                == Some(relation.location.file.as_str())
-        };
+        let rel_file = self.lookup_file_id(&relation.location.file);
+        let same_file =
+            |id: &Uuid| rel_file.is_some_and(|rf| self.symbol_files.get(id) == Some(&rf));
         let local = local && ids.iter().any(|id| eligible(id) && same_file(id));
         let eligible = |id: &Uuid| eligible(id) && (!local || same_file(id));
         if let Some(selected) = self.select_signature_candidate(ids, relation, eligible) {
@@ -229,8 +224,13 @@ impl GraphBuilder {
                 if let Some(hint) = relation.to_type_hint.as_deref() {
                     let selector =
                         method_simple_name(&relation.to, relation.to_qualified_hint.as_deref());
+                    let simple_hint = type_simple_name(hint);
+                    let mut family = String::with_capacity(simple_hint.len() + 2 + selector.len());
                     for sep in [".", "::", "#"] {
-                        let family = format!("{}{sep}{selector}", type_simple_name(hint));
+                        family.clear();
+                        family.push_str(simple_hint);
+                        family.push_str(sep);
+                        family.push_str(selector);
                         if let Some(ids) = self
                             .symbols_by_qualified
                             .get(&family)

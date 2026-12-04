@@ -30,7 +30,8 @@ pub(super) fn capability(symbol: &Symbol) -> OverrideCapability {
 }
 impl GraphBuilder {
     pub(crate) fn register_dispatch_policy(&mut self, file: &str, policy: DispatchPolicy) {
-        self.dispatch_policies.insert(file.into(), policy);
+        let file_id = self.intern_file(file);
+        self.dispatch_policies.insert(file_id, policy);
     }
     pub(super) fn index_dispatch_symbol(
         &mut self,
@@ -57,7 +58,7 @@ impl GraphBuilder {
             );
             let policy = self
                 .dispatch_policies
-                .get(&symbol.location.file)
+                .get(&file)
                 .copied()
                 .unwrap_or_default();
             self.override_resolver.add_type(node.id, kind, policy);
@@ -179,52 +180,39 @@ impl GraphBuilder {
         })
     }
 
-    fn inherited_signature_candidates(&self, chain: &[Uuid], name: &str) -> Vec<Uuid> {
+    pub(super) fn inherited_signature_candidates(&self, chain: &[Uuid], name: &str) -> Vec<Uuid> {
+        if chain.len() == 1 {
+            return self
+                .override_resolver
+                .direct_methods(chain[0], name)
+                .to_vec();
+        }
         let mut candidates = Vec::new();
-        let mut hidden = FxHashSet::default();
+        let mut hidden: FxHashSet<&str> = FxHashSet::default();
+        let mut layer: SmallVec<[&str; 4]> = SmallVec::new();
         for ancestor in chain {
-            let mut layer = FxHashSet::default();
-            for id in self.override_resolver.direct_methods(*ancestor, name) {
-                let identity = self.method_identities.get(id);
+            let direct = self.override_resolver.direct_methods(*ancestor, name);
+            if direct.is_empty() {
+                continue;
+            }
+            layer.clear();
+            for id in direct {
+                let identity = self.method_identities.get(id).map(String::as_str);
                 if identity.is_some_and(|identity| hidden.contains(identity)) {
                     continue;
                 }
                 candidates.push(*id);
                 if let Some(identity) = identity {
-                    layer.insert(identity.clone());
+                    layer.push(identity);
                 }
             }
-            hidden.extend(layer);
+            hidden.extend(layer.drain(..));
         }
         candidates
     }
 
-    /// Derive receiver membership from exact declaring types, not name aliases.
-    pub(super) fn index_dispatch_members(&mut self) {
-        let members: Vec<_> = self
-            .pending_override_methods
-            .iter()
-            .filter_map(|method| {
-                let owner =
-                    self.resolve_exact_dispatch_type(&method.owner, self.file_str(method.file))?;
-                matches!(
-                    self.node_types.get(&owner),
-                    Some(
-                        NodeType::Class
-                            | NodeType::Struct
-                            | NodeType::Interface
-                            | NodeType::Enum
-                            | NodeType::Annotation
-                    )
-                )
-                .then_some(method.id)
-            })
-            .collect();
-        self.member_method_ids.extend(members);
-    }
-
-    pub(super) fn prepare_dispatch(&mut self) {
-        if self.dispatch_ready {
+    fn drain_pending_override_methods(&mut self) {
+        if self.pending_override_methods.is_empty() {
             return;
         }
         let pending = std::mem::take(&mut self.pending_override_methods);
@@ -273,6 +261,18 @@ impl GraphBuilder {
         } else {
             unresolved
         };
+    }
+
+    /// Derive receiver membership from exact declaring types, not name aliases.
+    pub(super) fn index_dispatch_members(&mut self) {
+        self.drain_pending_override_methods();
+    }
+
+    pub(super) fn prepare_dispatch(&mut self) {
+        if self.dispatch_ready {
+            return;
+        }
+        self.drain_pending_override_methods();
         self.override_resolver.prepare();
         self.dispatch_ready = true;
     }
@@ -364,7 +364,8 @@ impl GraphBuilder {
         candidates.retain(|id| self.dispatch_candidate_eligible(id, relation));
         let (Some(call), Some(matcher)) = (
             relation.call_signature.as_deref(),
-            self.signature_matchers.get(&relation.location.file),
+            self.lookup_file_id(&relation.location.file)
+                .and_then(|file| self.signature_matchers.get(&file)),
         ) else {
             return unique_matching(&candidates, |_| true);
         };

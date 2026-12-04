@@ -48,6 +48,7 @@ pub(crate) struct AnalysisOptions<'a> {
     pub git_since: String,
     pub with_dfg_loops: bool,
     pub with_ast_skeleton: bool,
+    pub with_operands: bool,
     pub write_json_graph: bool,
     pub with_dashboard: bool,
     pub export_migration_hints: bool,
@@ -100,6 +101,7 @@ pub(crate) fn run_full_analysis(
         git_since,
         with_dfg_loops,
         with_ast_skeleton,
+        with_operands,
         write_json_graph,
         with_dashboard,
         export_migration_hints,
@@ -122,8 +124,11 @@ pub(crate) fn run_full_analysis(
     let human_output = !json_output;
     let run_start = Instant::now();
     let mut profile = DiscoverStageReport::default();
-    // Taint / DFG loops / AST skeleton need CFG/PDG.
-    let run_cfg_pass = with_cfg || with_taint || with_dfg_loops || with_ast_skeleton;
+    // Taint / DFG loops / AST skeleton / Operands need CFG/PDG.
+    let with_operands = with_operands
+        || std::env::var_os("RGCTL_WITH_OPERANDS").is_some_and(|v| v != "0" && v != "false");
+    let run_cfg_pass =
+        with_cfg || with_taint || with_dfg_loops || with_ast_skeleton || with_operands;
     let materialize_fields = run_cfg_pass || force_materialize_fields;
     profile.cfg_enabled = run_cfg_pass;
     profile.security_enabled = with_security;
@@ -879,6 +884,7 @@ pub(crate) fn run_full_analysis(
                 dfg_loops: with_dfg_loops,
                 taint_rules: taint_rule_set,
                 with_ast_skeleton,
+                with_operands,
                 archive_output: Some((archive_path.clone(), graph_digest.clone())),
             },
             file_sources.as_ref(),

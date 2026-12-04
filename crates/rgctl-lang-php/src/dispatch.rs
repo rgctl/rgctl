@@ -127,14 +127,19 @@ impl<'a> Facts<'a> {
         let declarations: HashMap<_, _> = symbols
             .iter()
             .enumerate()
-            .filter_map(|(index, symbol)| symbol.start_byte.map(|start| (start as usize, index)))
+            .filter_map(|(index, symbol)| {
+                Some((
+                    (symbol.start_byte? as usize, symbol.end_byte? as usize),
+                    index,
+                ))
+            })
             .collect();
         let mut pending = vec![(root, Site::default(), 0usize)];
         while let Some((node, mut site, depth)) = pending.pop() {
             if depth > 2048 {
                 continue;
             }
-            if let Some(&index) = declarations.get(&node.start_byte()) {
+            if let Some(&index) = declarations.get(&(node.start_byte(), node.end_byte())) {
                 let symbol = &symbols[index];
                 if is_type(symbol)
                     && matches!(

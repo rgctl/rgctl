@@ -17,4 +17,6 @@ doctest = false
 tree-sitter-language = "0.1"
 
 [build-dependencies]
-cc = "~1.2.1"
+cc = "1.2"
+
+[workspace]

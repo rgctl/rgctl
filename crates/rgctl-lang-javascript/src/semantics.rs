@@ -60,6 +60,9 @@ pub(crate) struct ReceiverTargets {
     instances: std::collections::HashMap<(usize, usize), (String, usize)>,
     self_calls: std::collections::HashMap<usize, usize>,
     field_slots: std::collections::HashMap<String, std::collections::HashSet<String>>,
+    prototype_self_calls: std::collections::HashMap<usize, String>,
+    prototype_methods:
+        std::collections::HashMap<(String, String), Option<(String, QualifiedNameOrigin)>>,
 }
 
 impl ReceiverTargets {
@@ -105,13 +108,34 @@ impl ReceiverTargets {
             .collect();
         let mut instances = std::collections::HashMap::new();
         let mut self_calls = std::collections::HashMap::new();
+        let mut prototype_self_calls = std::collections::HashMap::new();
+        let mut prototype_methods: std::collections::HashMap<
+            (String, String),
+            Option<(String, QualifiedNameOrigin)>,
+        > = std::collections::HashMap::new();
+        let fn_symbols_by_start: std::collections::HashMap<usize, (&str, QualifiedNameOrigin)> =
+            symbols
+                .iter()
+                .filter(|s| matches!(s.symbol_type, SymbolType::Function | SymbolType::Method))
+                .filter_map(|s| {
+                    Some((
+                        s.start_byte? as usize,
+                        (
+                            s.qualified_name.as_deref().unwrap_or(s.name.as_str()),
+                            s.qualified_name_origin,
+                        ),
+                    ))
+                })
+                .collect();
         let mut replacing_constructors = std::collections::HashSet::new();
         let mut method_slots = std::collections::HashSet::new();
         let mut declared_fields = std::collections::HashSet::new();
         let mut assignments = std::collections::HashMap::new();
         let mut mutated_instances = std::collections::HashSet::new();
-        let mut pending = vec![(root, 0usize, None, None)];
-        while let Some((node, depth, inherited_owner, inherited_constructor)) = pending.pop() {
+        let mut pending = vec![(root, 0usize, None, None, None::<&str>)];
+        while let Some((node, depth, inherited_owner, inherited_constructor, inherited_fn)) =
+            pending.pop()
+        {
             if depth > 2048 {
                 continue;
             }
@@ -201,15 +225,64 @@ impl ReceiverTargets {
             {
                 replacing_constructors.insert(owner);
             }
+            let fn_owner = match node.kind() {
+                "function_declaration"
+                | "function_expression"
+                | "generator_function"
+                | "generator_function_declaration" => node
+                    .child_by_field_name("name")
+                    .and_then(|n| n.utf8_text(source).ok()),
+                "method_definition" => None,
+                _ => inherited_fn,
+            };
+            if node.kind() == "assignment_expression"
+                && let Some(left) = node.child_by_field_name("left")
+                && let Some(right) = node.child_by_field_name("right")
+                && matches!(
+                    right.kind(),
+                    "function_expression" | "generator_function" | "arrow_function"
+                )
+                && left.kind() == "member_expression"
+                && let Some(proto) = left.child_by_field_name("object")
+                && proto.kind() == "member_expression"
+                && proto
+                    .child_by_field_name("property")
+                    .and_then(|p| p.utf8_text(source).ok())
+                    == Some("prototype")
+                && let Some(ctor) = proto
+                    .child_by_field_name("object")
+                    .filter(|o| o.kind() == "identifier")
+                    .and_then(|o| o.utf8_text(source).ok())
+                && let Some(prop) = left
+                    .child_by_field_name("property")
+                    .and_then(|p| p.utf8_text(source).ok())
+                && let Some(&(qn, origin)) = fn_symbols_by_start
+                    .get(&right.start_byte())
+                    .or_else(|| fn_symbols_by_start.get(&node.start_byte()))
+            {
+                let key = (ctor.to_owned(), prop.to_owned());
+                let val = (qn.to_owned(), origin);
+                prototype_methods
+                    .entry(key)
+                    .and_modify(|slot| {
+                        if slot.as_ref() != Some(&val) {
+                            *slot = None;
+                        }
+                    })
+                    .or_insert(Some(val));
+            }
             if node.kind() == "call_expression"
-                && let Some(owner) = self_owner
                 && node
                     .child_by_field_name("function")
                     .filter(|member| member.kind() == "member_expression")
                     .and_then(|member| member.child_by_field_name("object"))
                     .is_some_and(|object| object.kind() == "this")
             {
-                self_calls.insert(node.start_byte(), owner);
+                if let Some(owner) = self_owner {
+                    self_calls.insert(node.start_byte(), owner);
+                } else if let Some(ctor) = fn_owner {
+                    prototype_self_calls.insert(node.start_byte(), ctor.to_owned());
+                }
             }
             if node.kind() == "variable_declarator" {
                 if let Some((identifier, owner)) =
@@ -220,7 +293,7 @@ impl ReceiverTargets {
             }
             let mut cursor = node.walk();
             for child in node.named_children(&mut cursor) {
-                pending.push((child, depth + 1, self_owner, constructor_owner));
+                pending.push((child, depth + 1, self_owner, constructor_owner, fn_owner));
             }
         }
         let replacing_owners: std::collections::HashSet<_> = replacing_constructors
@@ -249,6 +322,8 @@ impl ReceiverTargets {
             instances,
             self_calls,
             field_slots,
+            prototype_self_calls,
+            prototype_methods,
         }
     }
 
@@ -392,6 +467,25 @@ impl ReceiverTargets {
             None
         };
         let Some(owner) = owner else {
+            if object.kind() == "this"
+                && let Some(ctor) = self.prototype_self_calls.get(&call.start_byte())
+                && let Some(property) = member
+                    .child_by_field_name("property")
+                    .and_then(|p| p.utf8_text(source).ok())
+                && let Some(Some((target_qn, origin))) = self
+                    .prototype_methods
+                    .get(&(ctor.clone(), property.to_owned()))
+            {
+                for relation in relations {
+                    if relation.relation_type == rgctl_plugin_api::RelationType::Calls
+                        && relation.call_binding == rgctl_plugin_api::CallBinding::Receiver
+                    {
+                        relation.call_binding = rgctl_plugin_api::CallBinding::Qualified;
+                        relation.to_qualified_hint = Some(target_qn.clone());
+                        relation.to_qualified_hint_origin = *origin;
+                    }
+                }
+            }
             return;
         };
         let Some(property) = member

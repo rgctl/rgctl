@@ -225,8 +225,9 @@ pub fn source_signature(
                 .and_then(|qualified| qualified.rsplit_once('.').map(|(owner, _)| owner))
                 .unwrap_or(name);
             let class_owner = enclosing
-                .rfind(&format!(".{name}"))
-                .map(|start| &enclosing[..start + 1 + name.len()])
+                .rmatch_indices(name)
+                .find(|(idx, _)| *idx > 0 && enclosing.as_bytes()[*idx - 1] == b'.')
+                .map(|(idx, _)| &enclosing[..idx + name.len()])
                 .unwrap_or(enclosing);
             owner_type_parameters.extend(source_type_parameters(
                 ancestor,
@@ -238,13 +239,19 @@ pub fn source_signature(
         parent = ancestor.parent();
     }
     // Inner callable parameters shadow same-spelled owner parameters.
-    let mut seen = std::collections::HashSet::new();
-    let scope: Vec<_> = type_parameters
-        .iter()
-        .chain(&owner_type_parameters)
-        .filter(|parameter| seen.insert(parameter.name.as_ref()))
-        .cloned()
-        .collect();
+    let scope: Vec<_> = if type_parameters.is_empty() && owner_type_parameters.is_empty() {
+        Vec::new()
+    } else {
+        let mut seen = std::collections::HashSet::with_capacity(
+            type_parameters.len() + owner_type_parameters.len(),
+        );
+        type_parameters
+            .iter()
+            .chain(&owner_type_parameters)
+            .filter(|parameter| seen.insert(parameter.name.as_ref()))
+            .cloned()
+            .collect()
+    };
     let parameter_owner = if node.kind() == "compact_constructor_declaration" {
         enclosing_type(node).unwrap_or(node)
     } else {
@@ -409,6 +416,7 @@ pub fn source_call_signature(
     let scope: Vec<_> = caller
         .callable_signature
         .as_deref()
+        .filter(|s| !s.type_parameters.is_empty() || !s.owner_type_parameters.is_empty())
         .map(|signature| {
             signature
                 .type_parameters

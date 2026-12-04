@@ -33,7 +33,7 @@ pub struct CallableValue {
 }
 #[derive(Default)]
 pub(super) struct CallableState {
-    requirements: HashMap<ValueRef, Vec<CallableCandidate>>,
+    requirements: rustc_hash::FxHashMap<(ValueRef, Uuid), Vec<CallableCandidate>>,
     values: HashMap<OriginId, HashSet<CallableValue>>,
     origin_values: HashMap<OriginId, Vec<ValueRef>>,
     invocations: HashMap<ValueRef, Vec<CallRef>>,
@@ -58,7 +58,7 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
             }
             self.callables
                 .requirements
-                .entry(requirement.value)
+                .entry((requirement.value, requirement.type_id))
                 .or_default()
                 .push(candidate);
             if self
@@ -160,7 +160,10 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
             // Function-object invocation conventions are language-specific.
             // A receiver carrying a callable does not make arbitrary members
             // (e.g. Java toString) invocations of that callable.
-            let name = match cfg.operands.expressions[call.callee.0 as usize].kind {
+            let Some(callee_expr) = cfg.operands.expressions.get(call.callee.0 as usize) else {
+                continue;
+            };
+            let name = match callee_expr.kind {
                 ExpressionKind::Name(name) | ExpressionKind::Member(name) => {
                     cfg.operands.operand_name(name)
                 }
@@ -216,8 +219,7 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
             if matches!(
                 cfg.operands.language,
                 OperandLanguage::JavaScript | OperandLanguage::TypeScript
-            ) && let ExpressionKind::Member(name) =
-                cfg.operands.expressions[call.callee.0 as usize].kind
+            ) && let ExpressionKind::Member(name) = callee_expr.kind
                 && let Some(receiver) = call.receiver
             {
                 let value = ValueRef {
@@ -235,20 +237,17 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
         }
     }
     pub(super) fn callable_fact(&mut self, value: ValueRef, origin: OriginId) {
-        let requirements = self
-            .callables
-            .requirements
-            .get(&value)
-            .cloned()
-            .unwrap_or_default();
-        for candidate in requirements {
-            if !self.step() {
-                return;
-            }
-            if candidate
-                .requirement
-                .is_some_and(|r| self.output.seeds[origin.0 as usize].type_id == Some(r.type_id))
-            {
+        if let Some(type_id) = self.output.seeds[origin.0 as usize].type_id {
+            let requirements = self
+                .callables
+                .requirements
+                .get(&(value, type_id))
+                .cloned()
+                .unwrap_or_default();
+            for candidate in requirements {
+                if !self.step() {
+                    return;
+                }
                 self.callable_value(candidate.value, candidate.callee, candidate.receiver);
             }
         }
@@ -287,7 +286,11 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
                         OperandLanguage::JavaScript | OperandLanguage::TypeScript
                     )
                     && let Some(site) = cfg.operands.calls.get(call.site.0 as usize)
-                    && matches!(cfg.operands.expressions[site.callee.0 as usize].kind, ExpressionKind::Member(name) if cfg.operands.operand_name(name) == Some("apply"))
+                    && cfg
+                        .operands
+                        .expressions
+                        .get(site.callee.0 as usize)
+                        .is_some_and(|e| matches!(e.kind, ExpressionKind::Member(name) if cfg.operands.operand_name(name) == Some("apply")))
                 {
                     self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(call));
                 }
@@ -308,7 +311,9 @@ impl<C: InterproceduralCfgAccess + ?Sized> Query<'_, C> {
                 let Some(cfg) = self.icfg.get_cfg(call.caller) else {
                     continue;
                 };
-                let site = &cfg.operands.calls[call.site.0 as usize];
+                let Some(site) = cfg.operands.calls.get(call.site.0 as usize) else {
+                    continue;
+                };
                 if site.arguments.len > 1 {
                     self.diagnostic(OriginDiagnostic::UnsupportedCallableArguments(call));
                 }

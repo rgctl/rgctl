@@ -131,8 +131,7 @@ impl<'a> CompanionCalls<'a> {
                     })
                     .or_insert(Some(qualified));
             }
-            if symbol.metadata.get("kind").and_then(|kind| kind.as_str())
-                == Some("companion_object")
+            if symbol.modifiers.iter().any(|m| m == "companion")
                 && let Some((owner, _)) = qualified.rsplit_once('.')
             {
                 companions.insert(qualified, owner);

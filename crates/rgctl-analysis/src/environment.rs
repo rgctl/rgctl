@@ -108,6 +108,7 @@ pub struct EnvironmentFacts {
     pub diagnostics: Vec<EnvironmentDiagnostic>,
 }
 /// One prepared procedure, including the module initializer record.
+#[derive(Clone, Copy)]
 pub struct EnvironmentProcedure<'a> {
     /// Canonical function or query-local module UUID.
     pub id: Uuid,
@@ -312,6 +313,9 @@ impl ParsedSourceFile {
         procedures: &[EnvironmentProcedure<'_>],
         limits: EnvironmentLimits,
     ) -> Result<EnvironmentFacts> {
+        let mut procedures = procedures.to_vec();
+        procedures.sort_by_key(|p| p.id);
+        let procedures = &procedures;
         let root = self.tree().root_node();
         let root_span = span(root)?;
         let ids: HashMap<_, _> = procedures
@@ -632,6 +636,9 @@ impl ParsedSourceFile {
                 a.scope.end,
                 &a.name,
                 a.visibility.map(|s| (s.start, s.end)),
+                a.owner,
+                a.field,
+                a.class.map(|s| (s.start, s.end)),
                 a.at.start,
             )
                 .cmp(&(
@@ -639,11 +646,19 @@ impl ParsedSourceFile {
                     b.scope.end,
                     &b.name,
                     b.visibility.map(|s| (s.start, s.end)),
+                    b.owner,
+                    b.field,
+                    b.class.map(|s| (s.start, s.end)),
                     b.at.start,
                 ))
         });
         decls.dedup_by(|a, b| {
-            a.scope == b.scope && a.name == b.name && a.visibility == b.visibility
+            a.scope == b.scope
+                && a.name == b.name
+                && a.visibility == b.visibility
+                && a.owner == b.owner
+                && a.field == b.field
+                && a.class == b.class
         });
         let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
         for (i, d) in decls.iter().enumerate() {

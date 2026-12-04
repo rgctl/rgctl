@@ -115,12 +115,54 @@ impl ReceiverBindings {
         struct Scope<'s> {
             locals: HashMap<&'s str, String>,
             namespace: String,
+            branch_writes: Vec<HashSet<&'s str>>,
         }
         enum Visit<'t, 's> {
             Enter(Node<'t>, usize),
             Assign(&'s str, Option<String>),
             LeaveScope,
-            ClearLocals,
+            LeaveBranch(HashMap<&'s str, String>),
+        }
+        fn collect_assigned_locals<'s>(
+            node: Node<'_>,
+            source: &'s [u8],
+            out: &mut HashSet<&'s str>,
+        ) {
+            let mut work = vec![(node, 0usize)];
+            while let Some((cur, depth)) = work.pop() {
+                if depth > 2048 {
+                    continue;
+                }
+                if matches!(cur.kind(), "assignment" | "operator_assignment")
+                    && let Some(left) = cur.child_by_field_name("left")
+                {
+                    let mut lefts = vec![(left, 0usize)];
+                    while let Some((lhs, ldepth)) = lefts.pop() {
+                        if ldepth > 2048 {
+                            continue;
+                        }
+                        if lhs.kind() == "identifier" {
+                            if let Ok(name) = lhs.utf8_text(source) {
+                                out.insert(name);
+                            }
+                        } else if matches!(
+                            lhs.kind(),
+                            "left_assignment_list"
+                                | "destructured_left_assignment"
+                                | "rest_assignment"
+                        ) {
+                            let mut c = lhs.walk();
+                            for ch in lhs.named_children(&mut c) {
+                                lefts.push((ch, ldepth + 1));
+                            }
+                        }
+                    }
+                }
+                let mut c = cur.walk();
+                for ch in cur.named_children(&mut c) {
+                    work.push((ch, depth + 1));
+                }
+            }
         }
         let declared: HashSet<_> = symbols
             .iter()
@@ -131,6 +173,7 @@ impl ReceiverBindings {
         let mut scopes = vec![Scope {
             locals: HashMap::new(),
             namespace: String::new(),
+            branch_writes: Vec::new(),
         }];
         let mut stack = vec![Visit::Enter(root, 0)];
         while let Some(visit) = stack.pop() {
@@ -138,13 +181,23 @@ impl ReceiverBindings {
                 Visit::LeaveScope => {
                     scopes.pop();
                 }
-                Visit::ClearLocals => {
+                Visit::LeaveBranch(pre_branch) => {
                     if let Some(scope) = scopes.last_mut() {
-                        scope.locals.clear();
+                        let written = scope.branch_writes.pop().unwrap_or_default();
+                        scope.locals = pre_branch;
+                        for name in &written {
+                            scope.locals.remove(name);
+                        }
+                        if let Some(parent_writes) = scope.branch_writes.last_mut() {
+                            parent_writes.extend(written);
+                        }
                     }
                 }
                 Visit::Assign(name, owner) => {
                     if let Some(scope) = scopes.last_mut() {
+                        if let Some(writes) = scope.branch_writes.last_mut() {
+                            writes.insert(name);
+                        }
                         if let Some(owner) = owner {
                             scope.locals.insert(name, owner);
                         } else {
@@ -187,11 +240,19 @@ impl ReceiverBindings {
                         // Blocks can mutate captured Ruby locals. Do not carry
                         // their writes or shadowed parameters across scopes.
                         if matches!(kind, "lambda" | "block" | "do_block") {
-                            scope.locals.clear();
+                            let mut assigned = HashSet::new();
+                            collect_assigned_locals(node, source, &mut assigned);
+                            for name in assigned {
+                                scope.locals.remove(name);
+                                if let Some(writes) = scope.branch_writes.last_mut() {
+                                    writes.insert(name);
+                                }
+                            }
                         }
                         scopes.push(Scope {
                             locals: HashMap::new(),
                             namespace,
+                            branch_writes: Vec::new(),
                         });
                         stack.push(Visit::LeaveScope);
                     }
@@ -200,34 +261,51 @@ impl ReceiverBindings {
                     };
                     if matches!(
                         kind,
+                        "while" | "until" | "for" | "while_modifier" | "until_modifier"
+                    ) {
+                        // Invalidate any local assigned inside a loop before entering,
+                        // while preserving untouched locals.
+                        let mut assigned = HashSet::new();
+                        collect_assigned_locals(node, source, &mut assigned);
+                        for name in &assigned {
+                            scope.locals.remove(name);
+                        }
+                        let pre_branch = scope.locals.clone();
+                        scope.branch_writes.push(assigned);
+                        stack.push(Visit::LeaveBranch(pre_branch));
+                    } else if matches!(
+                        kind,
                         "if" | "unless"
                             | "case"
                             | "when"
                             | "in"
                             | "else"
                             | "elsif"
-                            | "while"
-                            | "until"
-                            | "for"
                             | "rescue"
                             | "ensure"
                             | "conditional"
                             | "if_modifier"
                             | "unless_modifier"
-                            | "while_modifier"
-                            | "until_modifier"
                     ) {
-                        // No branch/loop join is claimed as a proven value.
-                        scope.locals.clear();
-                        stack.push(Visit::ClearLocals);
+                        // No branch join is claimed as a proven value, but locals
+                        // never written inside the branch retain their proven owner.
+                        let pre_branch = scope.locals.clone();
+                        scope.branch_writes.push(HashSet::new());
+                        stack.push(Visit::LeaveBranch(pre_branch));
                     }
                     if matches!(kind, "assignment" | "operator_assignment") {
                         if let Some(left) = node.child_by_field_name("left") {
-                            let mut lefts = vec![left];
-                            while let Some(left) = lefts.pop() {
+                            let mut lefts = vec![(left, 0usize)];
+                            while let Some((left, ldepth)) = lefts.pop() {
+                                if ldepth > 2048 {
+                                    continue;
+                                }
                                 if left.kind() == "identifier" {
                                     if let Ok(name) = left.utf8_text(source) {
                                         scope.locals.remove(name);
+                                        if let Some(writes) = scope.branch_writes.last_mut() {
+                                            writes.insert(name);
+                                        }
                                     }
                                 } else if matches!(
                                     left.kind(),
@@ -235,11 +313,12 @@ impl ReceiverBindings {
                                         | "destructured_left_assignment"
                                         | "rest_assignment"
                                 ) {
-                                    for i in (0..left.named_child_count()).rev() {
-                                        if let Some(child) = left.named_child(i) {
-                                            lefts.push(child);
-                                        }
+                                    let mut c = left.walk();
+                                    let start = lefts.len();
+                                    for child in left.named_children(&mut c) {
+                                        lefts.push((child, ldepth + 1));
                                     }
+                                    lefts[start..].reverse();
                                 }
                             }
                             if kind == "assignment" && left.kind() == "identifier" {
@@ -275,11 +354,12 @@ impl ReceiverBindings {
                             }
                         }
                     }
-                    for i in (0..node.named_child_count()).rev() {
-                        if let Some(child) = node.named_child(i) {
-                            stack.push(Visit::Enter(child, depth + 1));
-                        }
+                    let mut c = node.walk();
+                    let start = stack.len();
+                    for child in node.named_children(&mut c) {
+                        stack.push(Visit::Enter(child, depth + 1));
                     }
+                    stack[start..].reverse();
                 }
             }
         }

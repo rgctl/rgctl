@@ -135,17 +135,26 @@ impl OverrideResolver {
         }
         for facts in self.types.values_mut() {
             for family in facts.methods.values_mut() {
-                let implemented: HashSet<_> = family
+                if family.len() <= 1 {
+                    continue;
+                }
+                let has_decl = family
                     .iter()
-                    .filter_map(|id| self.methods.get(id))
-                    .filter(|method| !method.declaration)
-                    .map(|method| method.identity.as_deref())
-                    .collect();
-                family.retain(|id| {
-                    self.methods.get(id).is_some_and(|method| {
-                        !method.declaration || !implemented.contains(&method.identity.as_deref())
-                    })
-                });
+                    .any(|id| self.methods.get(id).is_some_and(|m| m.declaration));
+                if has_decl {
+                    let implemented: HashSet<_> = family
+                        .iter()
+                        .filter_map(|id| self.methods.get(id))
+                        .filter(|method| !method.declaration)
+                        .map(|method| method.identity.as_deref())
+                        .collect();
+                    family.retain(|id| {
+                        self.methods.get(id).is_some_and(|method| {
+                            !method.declaration
+                                || !implemented.contains(&method.identity.as_deref())
+                        })
+                    });
+                }
                 family.sort_unstable();
             }
         }
@@ -243,8 +252,14 @@ impl OverrideResolver {
     }
 
     fn linearize(&mut self, id: Uuid) -> Vec<Uuid> {
+        if self.invalid.contains(&id) {
+            return vec![id];
+        }
+        if self.types.get(&id).is_none_or(|f| f.bases.is_empty()) {
+            return vec![id];
+        }
         let bases = self.ordered_bases(id);
-        if self.invalid.contains(&id) || bases.iter().any(|base| self.invalid.contains(base)) {
+        if bases.iter().any(|base| self.invalid.contains(base)) {
             self.invalid.insert(id);
             return vec![id];
         }
@@ -384,9 +399,8 @@ impl OverrideResolver {
         }
     }
 
-    fn matching(&self, child: &OverrideMethod, owner: Uuid) -> Vec<Uuid> {
+    fn matching(&self, child: &OverrideMethod, owner: Uuid, own_len: usize) -> Vec<Uuid> {
         let family = self.direct_methods(owner, &child.name);
-        let own = self.direct_methods(child.owner, &child.name);
         family
             .iter()
             .copied()
@@ -394,7 +408,7 @@ impl OverrideResolver {
                 self.methods.get(id).is_some_and(|parent| {
                     parent.identity == child.identity
                         && (child.identity.is_some()
-                            || (family.len() == 1 && own.len() == 1)
+                            || (family.len() == 1 && own_len == 1)
                             || (child.signature_family && parent.signature_family))
                 })
             })
@@ -414,13 +428,17 @@ impl OverrideResolver {
             {
                 continue;
             }
+            let Some(owner) = self.types.get(&child.owner) else {
+                continue;
+            };
+            if owner.bases.is_empty() {
+                continue;
+            }
             let preferred = self.direct_methods(child.owner, &child.name);
             if !preferred.contains(&child.id) {
                 continue;
             }
-            let Some(owner) = self.types.get(&child.owner) else {
-                continue;
-            };
+            let own_len = preferred.len();
             let mut stack: Vec<_> = owner
                 .bases
                 .iter()
@@ -435,7 +453,7 @@ impl OverrideResolver {
                 if owner.policy == DispatchPolicy::GoPromotion && kind == HeritageKind::Embedding {
                     continue;
                 }
-                let matches = self.matching(child, ancestor);
+                let matches = self.matching(child, ancestor, own_len);
                 if !matches.is_empty() {
                     let valid_family = matches.len() == 1
                         || (child.signature_family

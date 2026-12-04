@@ -570,7 +570,7 @@ pub fn extract_all_single_pass(
 
     let visibility = lexical_targets.value_visibility();
     let mut dispatch_facts = crate::dispatch::Facts::new(root, source, file_path, &ctx.symbols);
-    lexical_targets.apply(file_path, &ctx.symbols, &mut relations);
+    lexical_targets.apply_with_visibility(file_path, &ctx.symbols, &mut relations, &visibility);
     let import_calls = crate::semantics::ImportCalls::new(&ctx.symbols);
     let namespace_calls = crate::semantics::NamespaceCalls::new(&ctx.symbols);
     for (node, range) in import_call_sites {

@@ -530,6 +530,12 @@ pub fn qualify_in_repo(language: &str, logical_path: &Path, result: &mut Extract
                             None => {
                                 rel.to_qualified_hint = None;
                                 rel.to_qualified_hint_origin = QualifiedNameOrigin::Native;
+                                if rel.call_binding == rgctl_plugin_api::CallBinding::Qualified
+                                    && !rel.to.contains('.')
+                                    && !rel.to.contains("::")
+                                {
+                                    rel.call_binding = rgctl_plugin_api::CallBinding::Named;
+                                }
                             }
                         }
                     }

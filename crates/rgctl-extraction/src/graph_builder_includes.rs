@@ -56,11 +56,11 @@ impl GraphBuilder {
     pub(super) fn add_pooled_include_reference(
         &mut self,
         symbol: &Symbol,
+        key: &str,
         file_id: Uuid,
         prep: Option<&SymbolPass1Prep>,
         encoded_arena: Option<&[u8]>,
     ) -> Uuid {
-        let key = pool_key(symbol).expect("include reference");
         // This is only an internal lookup partition, never a physical node path.
         let partition = self.intern_file("c_include");
         if let Some(id) = self.get_symbol_id(partition, key, NodeType::Import) {

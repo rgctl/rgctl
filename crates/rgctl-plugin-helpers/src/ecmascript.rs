@@ -216,7 +216,7 @@ pub fn extract_reexport_symbols(
                     .or_else(|| default_export_class_name(declaration, source))
             };
             if let Some(target) = target {
-                let mut symbol = import_symbol(
+                let mut symbol = import_symbol_inner(
                     "export-binding:default",
                     declaration,
                     file_path,
@@ -225,6 +225,7 @@ pub fn extract_reexport_symbols(
                     None,
                     Some("default"),
                     Some(&target),
+                    false,
                 );
                 if let Some(binding) = symbol.import_binding.as_mut() {
                     binding.exported = true;
@@ -259,7 +260,7 @@ pub fn extract_reexport_symbols(
                 || node
                     .utf8_text(source)
                     .is_ok_and(|text| text.trim_start().starts_with("export type "));
-            let mut symbol = import_symbol(
+            let mut symbol = import_symbol_inner(
                 &format!("export-binding:{local}"),
                 spec,
                 file_path,
@@ -268,6 +269,7 @@ pub fn extract_reexport_symbols(
                 module,
                 Some(local),
                 Some(original),
+                false,
             );
             if let Some(binding) = symbol.import_binding.as_mut() {
                 binding.exported = true;
@@ -446,19 +448,55 @@ fn import_symbol(
     local: Option<&str>,
     imported: Option<&str>,
 ) -> Symbol {
-    let mut meta = serde_json::json!({ "language": language });
-    if is_type_only {
-        meta["is_type_only"] = serde_json::Value::Bool(true);
-    }
-    if let Some(module) = module {
-        meta["module"] = serde_json::Value::String(module.to_string());
-    }
-    if let Some(local) = local {
-        meta["local"] = serde_json::Value::String(local.to_string());
-    }
+    import_symbol_inner(
+        name,
+        node,
+        file_path,
+        language,
+        is_type_only,
+        module,
+        local,
+        imported,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn import_symbol_inner(
+    name: &str,
+    node: Node,
+    file_path: &str,
+    language: &str,
+    is_type_only: bool,
+    module: Option<&str>,
+    local: Option<&str>,
+    imported: Option<&str>,
+    emit_legacy_meta: bool,
+) -> Symbol {
+    let meta = if emit_legacy_meta {
+        let mut meta = serde_json::json!({ "language": language });
+        if is_type_only {
+            meta["is_type_only"] = serde_json::Value::Bool(true);
+        }
+        if let Some(module) = module {
+            meta["module"] = serde_json::Value::String(module.to_string());
+        }
+        if let Some(local) = local {
+            meta["local"] = serde_json::Value::String(local.to_string());
+        }
+        meta
+    } else {
+        serde_json::Value::Null
+    };
+    let lang = match language {
+        "typescript" => std::borrow::Cow::Borrowed("typescript"),
+        "javascript" => std::borrow::Cow::Borrowed("javascript"),
+        other => std::borrow::Cow::Owned(other.to_owned()),
+    };
     let mut symbol = Symbol {
         name: name.to_string(),
         symbol_type: SymbolType::Import,
+        language: Some(lang),
         import_binding: local.map(|local| {
             Box::new(ImportBinding {
                 local: local.into(),

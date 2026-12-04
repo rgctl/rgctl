@@ -44,7 +44,8 @@ pub(crate) fn stamp_owners(symbols: &mut [Symbol]) {
             if !matches!(
                 symbol.symbol_type,
                 SymbolType::Function | SymbolType::Method
-            ) {
+            ) || symbol.qualified_name_origin != rgctl_plugin_api::QualifiedNameOrigin::Native
+            {
                 return None;
             }
             let (owner, _) = symbol.qualified_name.as_deref()?.rsplit_once('.')?;
@@ -96,6 +97,9 @@ struct Slot {
 // contract; an unconstrained variable must not capture a same-named class.
 fn generic_bounds(root: Node<'_>, source: &[u8]) -> HashMap<u32, HashMap<String, Option<String>>> {
     let mut bounds = HashMap::new();
+    if !source.windows(7).any(|w| w == b"extends") {
+        return bounds;
+    }
     let mut pending = vec![(root, 0usize)];
     while let Some((node, depth)) = pending.pop() {
         if depth > 2048 {
@@ -140,7 +144,9 @@ pub(crate) struct CallContracts {
     parameters: HashMap<(usize, String), String>,
     namespaces: HashSet<String>,
     named: HashMap<String, Vec<usize>>,
-    file_module: String,
+    top_level_named: HashMap<String, Vec<usize>>,
+    prototype_methods:
+        HashMap<(String, String), Option<(String, rgctl_plugin_api::QualifiedNameOrigin)>>,
 }
 
 impl CallContracts {
@@ -148,10 +154,11 @@ impl CallContracts {
         symbols: &[Symbol],
         root: Node<'_>,
         source: &[u8],
-        file_module: String,
+        _file_module: String,
     ) -> Self {
         let types = type_names(symbols);
         let bounds = generic_bounds(root, source);
+        let prototype_methods = collect_prototype_methods(root, source, symbols);
         let mut index = Self {
             types,
             slots: HashMap::new(),
@@ -164,17 +171,33 @@ impl CallContracts {
                 .flatten()
                 .collect(),
             named: HashMap::new(),
-            file_module,
+            top_level_named: HashMap::new(),
+            prototype_methods,
         };
         for (i, symbol) in symbols
             .iter()
             .enumerate()
             .filter(|(_, s)| matches!(s.symbol_type, SymbolType::Function | SymbolType::Method))
         {
-            if symbol.dispatch_owner.is_none()
-                && let Some(qualified) = &symbol.qualified_name
-            {
-                index.named.entry(qualified.clone()).or_default().push(i);
+            if symbol.dispatch_owner.is_none() {
+                if symbol.qualified_name.is_none()
+                    || (symbol.qualified_name_origin == rgctl_plugin_api::QualifiedNameOrigin::File
+                        && symbol.qualified_name.as_deref().is_none_or(|q| {
+                            // Top-level free functions have at most one `.` (`file_module.name`).
+                            q.strip_suffix(&symbol.name)
+                                .and_then(|prefix| prefix.strip_suffix('.'))
+                                .is_none_or(|owner| !owner.contains('.'))
+                        }))
+                {
+                    index
+                        .top_level_named
+                        .entry(symbol.name.clone())
+                        .or_default()
+                        .push(i);
+                }
+                if let Some(qualified) = &symbol.qualified_name {
+                    index.named.entry(qualified.clone()).or_default().push(i);
+                }
             }
             index
                 .callers
@@ -296,16 +319,20 @@ impl CallContracts {
                 );
             }
             let binding = values.binding_at(receiver, node.start_byte());
-            let typed = caller.and_then(|i| {
-                let symbol = &symbols[i];
-                let formal = binding.is_some_and(|binding| {
-                    Some(binding.visibility.0 as u32) == symbol.start_byte
-                        && Some(binding.visibility.1 as u32) == symbol.end_byte
-                });
-                formal
-                    .then(|| self.parameters.get(&(i, receiver.to_owned())))
-                    .flatten()
-            });
+            let typed = if self.parameters.is_empty() {
+                None
+            } else {
+                caller.and_then(|i| {
+                    let symbol = &symbols[i];
+                    let formal = binding.is_some_and(|binding| {
+                        Some(binding.visibility.0 as u32) == symbol.start_byte
+                            && Some(binding.visibility.1 as u32) == symbol.end_byte
+                    });
+                    formal
+                        .then(|| self.parameters.get(&(i, receiver.to_owned())))
+                        .flatten()
+                })
+            };
             let selected_type = typed.and_then(|ty| self.types.get(ty.trim()).copied().flatten());
             let (owner, static_member) = if let Some(owner) = selected_type {
                 (Some(owner), false)
@@ -326,6 +353,18 @@ impl CallContracts {
                 (None, false)
             };
             let Some(owner) = owner else {
+                if !self.prototype_methods.is_empty()
+                    && object.kind() == "this"
+                    && let Some(caller_idx) = caller
+                    && let Some(Some((target_qn, origin))) = self
+                        .prototype_methods
+                        .get(&(symbols[caller_idx].name.clone(), name.to_owned()))
+                {
+                    relation.call_binding = CallBinding::Qualified;
+                    relation.to_qualified_hint = Some(target_qn.clone());
+                    relation.to_qualified_hint_origin = *origin;
+                    continue;
+                }
                 // Do not capture a global or a static class hidden by a value.
                 // Import/namespace policies run separately after this selector.
                 if binding.is_none() && self.namespaces.contains(receiver) {
@@ -400,19 +439,46 @@ impl CallContracts {
                 && !relation.indirect_call
                 && relation.import_call.is_none()
         }) {
+            let caller_is_file_rooted = self
+                .callers
+                .get(&relation.from)
+                .and_then(|indices| {
+                    indices.iter().copied().find(|&i| {
+                        symbols[i]
+                            .start_byte
+                            .is_some_and(|start| start as usize <= node.start_byte())
+                            && symbols[i]
+                                .end_byte
+                                .is_some_and(|end| node.end_byte() <= end as usize)
+                    })
+                })
+                .is_some_and(|i| {
+                    symbols[i].qualified_name.is_none()
+                        || symbols[i].qualified_name_origin
+                            == rgctl_plugin_api::QualifiedNameOrigin::File
+                });
             let mut scope = relation.from.as_str();
             let mut family = None;
             for _ in 0..2048 {
                 if let Some(candidate) = self.named.get(&format!("{scope}.{name}")) {
-                    family = Some(candidate);
-                    break;
+                    // Never allow a file-module prefix (e.g. `app.run`) to capture
+                    // a `Native`/`Lexical` namespace member (`namespace app { function helper }`).
+                    let matches_scope_origin = !caller_is_file_rooted
+                        || candidate.iter().any(|&i| {
+                            symbols[i].qualified_name_origin
+                                == rgctl_plugin_api::QualifiedNameOrigin::File
+                        });
+                    if matches_scope_origin {
+                        family = Some(candidate);
+                        break;
+                    }
                 }
                 let Some((parent, _)) = scope.rsplit_once('.') else {
                     break;
                 };
                 scope = parent;
             }
-            let family = family.or_else(|| self.named.get(&format!("{}.{name}", self.file_module)));
+            let family = family.or_else(|| self.top_level_named.get(name));
             let Some(family) = family else {
                 continue;
             };
@@ -437,13 +503,88 @@ impl CallContracts {
             let target = &symbols[index];
             let qualified = target.qualified_name.as_deref().unwrap_or(&target.name);
             relation.to = qualified.into();
-            relation.to_qualified_hint = Some(qualified.into());
+            relation.to_qualified_hint = target.qualified_name.clone();
             relation.to_qualified_hint_origin = target.qualified_name_origin;
             relation.to_identity_discriminator =
                 Some(target.identity_discriminator_str().unwrap_or("").into());
             relation.to_type_hint = None;
             relation.inferred_callable_owner = false;
-            relation.call_binding = CallBinding::Qualified;
+            if target.qualified_name.is_some() {
+                relation.call_binding = CallBinding::Qualified;
+            }
         }
     }
+}
+
+fn collect_prototype_methods(
+    root: Node<'_>,
+    source: &[u8],
+    symbols: &[Symbol],
+) -> HashMap<(String, String), Option<(String, rgctl_plugin_api::QualifiedNameOrigin)>> {
+    if !source.windows(9).any(|w| w == b"prototype") {
+        return HashMap::new();
+    }
+    let fn_symbols_by_start: HashMap<usize, (&str, rgctl_plugin_api::QualifiedNameOrigin)> =
+        symbols
+            .iter()
+            .filter(|s| matches!(s.symbol_type, SymbolType::Function | SymbolType::Method))
+            .filter_map(|s| {
+                Some((
+                    s.start_byte? as usize,
+                    (
+                        s.qualified_name.as_deref().unwrap_or(s.name.as_str()),
+                        s.qualified_name_origin,
+                    ),
+                ))
+            })
+            .collect();
+    let mut out: HashMap<
+        (String, String),
+        Option<(String, rgctl_plugin_api::QualifiedNameOrigin)>,
+    > = HashMap::new();
+    let mut stack = vec![(root, 0usize)];
+    while let Some((node, depth)) = stack.pop() {
+        if depth > 2048 {
+            continue;
+        }
+        if node.kind() == "assignment_expression"
+            && let Some(left) = node.child_by_field_name("left")
+            && let Some(right) = node.child_by_field_name("right")
+            && matches!(
+                right.kind(),
+                "function_expression" | "generator_function" | "arrow_function"
+            )
+            && left.kind() == "member_expression"
+            && let Some(proto) = left.child_by_field_name("object")
+            && proto.kind() == "member_expression"
+            && proto
+                .child_by_field_name("property")
+                .and_then(|p| p.utf8_text(source).ok())
+                == Some("prototype")
+            && let Some(ctor) = proto
+                .child_by_field_name("object")
+                .filter(|o| o.kind() == "identifier")
+                .and_then(|o| o.utf8_text(source).ok())
+            && let Some(prop) = left
+                .child_by_field_name("property")
+                .and_then(|p| p.utf8_text(source).ok())
+            && let Some(&(qn, origin)) = fn_symbols_by_start
+                .get(&right.start_byte())
+                .or_else(|| fn_symbols_by_start.get(&node.start_byte()))
+        {
+            let val = (qn.to_owned(), origin);
+            out.entry((ctor.to_owned(), prop.to_owned()))
+                .and_modify(|slot| {
+                    if slot.as_ref() != Some(&val) {
+                        *slot = None;
+                    }
+                })
+                .or_insert(Some(val));
+        }
+        let mut cursor = node.walk();
+        for child in node.named_children(&mut cursor) {
+            stack.push((child, depth + 1));
+        }
+    }
+    out
 }

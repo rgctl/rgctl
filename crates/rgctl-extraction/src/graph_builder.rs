@@ -155,8 +155,12 @@ pub(crate) struct Pass2WorkerScratch {
     bare_fn_cache: FxHashMap<String, Option<Uuid>>,
     /// `resolve_scoped_callable` cache when `identity == None && arguments == None && !free_only`.
     scoped_none_cache: FxHashMap<String, Option<Option<Uuid>>>,
-    /// Calls cache includes source file/language; binding-sensitive facts are never memoized here.
-    named_call_cache: FxHashMap<(u32, String, String), Option<Uuid>>,
+    /// Cross-file zero-alloc cache for bare C calls with no same-file definition.
+    bare_c_call_cache: FxHashMap<String, Option<Uuid>>,
+    /// Per-file zero-alloc cache for bare Named calls, cleared on file change.
+    file_named_cache_file: Option<u32>,
+    file_named_cache_lang: Option<&'static str>,
+    file_named_cache: FxHashMap<String, Option<Uuid>>,
 }
 
 /// Deterministic Pass-2 resolution plan computed read-only against `&GraphBuilder`.
@@ -166,9 +170,6 @@ pub(crate) enum NonInheritancePlan {
         from_id: Option<Uuid>,
         binding_id: Option<Uuid>,
         to_id: Option<Uuid>,
-    },
-    FastRejectPark {
-        from_id: Option<Uuid>,
     },
     Standard {
         from_id: Option<Uuid>,
@@ -253,15 +254,12 @@ pub struct GraphBuilder {
     hot_functions: Vec<HotFunctionSummary>,
     /// AnnotatedWith argument text keyed for sidecar (columnar edges drop properties).
     annotation_args: Vec<AnnotationArgEntry>,
-    /// Child type simple name → direct bases `(base_simple_name, is_interface)`.
-    /// Populated from Extends / Implements / IncludesClass / InheritsClass in pass 2.
-    inheritance_bases: HashMap<String, Vec<(String, bool)>>,
     /// Unresolved / external-stub relations parked for cross-repo merge.
     parked_relations: Vec<ParkedRelationRecord>,
     declaration_ids: FxHashSet<Uuid>,
     callable_parameters: FxHashMap<Uuid, String>,
     override_resolver: rgctl_graph::override_resolution::OverrideResolver,
-    dispatch_policies: FxHashMap<String, rgctl_plugin_api::DispatchPolicy>,
+    dispatch_policies: FxHashMap<u32, rgctl_plugin_api::DispatchPolicy>,
     dispatch_type_names: FxHashMap<Uuid, Box<str>>,
     dispatch_type_kinds: FxHashMap<Uuid, rgctl_plugin_api::DispatchTypeKind>,
     /// Source C# types whose declared base could not resolve to source facts.
@@ -270,7 +268,7 @@ pub struct GraphBuilder {
     pending_override_methods: Vec<dispatch::PendingMethod>,
     dispatch_ready: bool,
     callable_signatures: FxHashMap<Uuid, Box<rgctl_plugin_api::CallableSignature>>,
-    signature_matchers: FxHashMap<String, rgctl_plugin_api::SignatureMatcher>,
+    signature_matchers: FxHashMap<u32, rgctl_plugin_api::SignatureMatcher>,
     /// Shared dispatch contracts, available even when graph nodes spill to disk.
     method_identities: FxHashMap<Uuid, String>,
     /// Type members cannot be selected as free functions by lexical fallback.
@@ -357,6 +355,15 @@ impl GraphBuilder {
         self.file_intern_map.reserve(est_files);
         self.tracker_mapping.reserve(est_files);
         self.file_line_spans.reserve(est_files);
+        self.dispatch_policies.reserve(est_files);
+        self.dispatch_type_names.reserve(est_symbols / 8);
+        self.dispatch_type_kinds.reserve(est_symbols / 8);
+        self.callable_identities.reserve(est_symbols / 4);
+    }
+
+    pub(crate) fn register_file_namespace(&mut self, file: &str, namespace: Box<str>) {
+        let file_id = self.intern_file(file);
+        self.import_file_modules.entry(file_id).or_insert(namespace);
     }
 
     /// When true, materialize `Symbol.fields` as `Variable` graph nodes (CPG / `--with-cfg`).
@@ -686,8 +693,31 @@ impl GraphBuilder {
     }
 
     fn commit_edge(&mut self, edge: Edge) {
+        self.commit_edge_with_spill_pad(edge, [0u8; 7]);
+    }
+
+    /// Commit an edge; when spilling, `spill_pad` carries its columnar metadata.
+    ///
+    /// Spilled edges should not get `Edge::properties` (P3), so metadata the
+    /// snapshot has a column for (`call_site_line`) is passed as a precomputed 7-byte
+    /// pad instead; any properties the edge does carry are merged in field by field,
+    /// never dropped. Ignored in memory mode, where the edge's properties carry it.
+    fn commit_edge_with_spill_pad(&mut self, edge: Edge, spill_pad: [u8; 7]) {
         if let Some(spill) = self.spill.as_mut() {
-            if let Err(e) = spill.append_edge(&edge) {
+            let res = if spill_pad == [0u8; 7] {
+                spill.append_edge(&edge)
+            } else {
+                let pad = if edge.properties.is_empty() {
+                    spill_pad
+                } else {
+                    rgctl_graph::segmented_spill::merge_edge_pads(
+                        spill_pad,
+                        rgctl_graph::segmented_spill::encode_edge_pad_of(&edge),
+                    )
+                };
+                spill.append_edge_with_pad(edge.from, edge.to, edge.edge_type, pad)
+            };
+            if let Err(e) = res {
                 self.spill_error = Some(e.to_string());
             } else {
                 self.spilled_edges += 1;
@@ -798,7 +828,7 @@ impl GraphBuilder {
         body: Option<&str>,
         prep: Option<&SymbolPass1Prep>,
     ) -> Uuid {
-        self.add_symbol_with_prep_encoded(symbol, file_id, body, prep, None)
+        self.add_symbol_with_prep_encoded(symbol, file_id, body, prep, None, None)
     }
 
     /// Add a symbol using worker-precomputed spill bytes when spilling and non-colliding.
@@ -809,9 +839,10 @@ impl GraphBuilder {
         body: Option<&str>,
         prep: Option<&SymbolPass1Prep>,
         encoded_arena: Option<&[u8]>,
+        owned_signature: Option<Box<rgctl_plugin_api::CallableSignature>>,
     ) -> Uuid {
-        if includes::pool_key(symbol).is_some() {
-            return self.add_pooled_include_reference(symbol, file_id, prep, encoded_arena);
+        if let Some(key) = includes::pool_key(symbol) {
+            return self.add_pooled_include_reference(symbol, key, file_id, prep, encoded_arena);
         }
         let node_type = symbol_type_to_node_type(symbol.symbol_type);
         let import_discriminator = import_identity::discriminator(symbol);
@@ -875,7 +906,7 @@ impl GraphBuilder {
             let end = start + len as usize;
             if let Some(encoded_bytes) = arena.get(start..end) {
                 let parts = SymbolNodeParts::from_symbol(symbol, id);
-                self.index_symbol_source_facts(symbol, id, node_type, file_intern);
+                self.index_symbol_source_facts(symbol, id, node_type, file_intern, owned_signature);
                 if node_type == NodeType::Function && !self.node_types.contains_key(&id) {
                     let (cyclomatic, cognitive, loc) = p.hot_metrics.unwrap_or((1, 1, 0));
                     self.hot_functions.push(HotFunctionSummary {
@@ -923,18 +954,17 @@ impl GraphBuilder {
                     self.callable_parameters.insert(id, parameters.to_owned());
                 }
                 self.symbol_files.insert(id, file_intern);
-                self.index_symbol_resolution_parts(
-                    &key_name,
-                    parts.name,
-                    parts.qualified_name,
-                    id,
-                    p.is_field_label,
-                    has_identity_discriminator
-                        || symbol.import_binding.as_ref().is_some_and(|binding| {
-                            binding.scope_owner.is_some() || binding.arity.is_some()
-                        }),
-                    generated_qualified,
-                );
+                if node_type != NodeType::Import && symbol.import_binding.is_none() {
+                    self.index_symbol_resolution_parts(
+                        &key_name,
+                        parts.name,
+                        parts.qualified_name,
+                        id,
+                        p.is_field_label,
+                        has_identity_discriminator,
+                        generated_qualified,
+                    );
+                }
                 self.symbol_index.insert(
                     (
                         key_file_intern,
@@ -1008,14 +1038,14 @@ impl GraphBuilder {
                     | NodeType::Enum
                     | NodeType::Module
                     | NodeType::Annotation
-            ) && let Some(policy) = self.dispatch_policies.get(&symbol.location.file)
+            ) && let Some(policy) = self.dispatch_policies.get(&file_intern)
             {
                 node.properties
                     .insert("dispatch_policy".into(), policy.as_str().into());
             }
         }
         let id = node.id;
-        self.index_symbol_source_facts(symbol, id, node_type, file_intern);
+        self.index_symbol_source_facts(symbol, id, node_type, file_intern, owned_signature);
         if node_type == NodeType::Function && !self.node_types.contains_key(&id) {
             let cyclomatic = metrics.as_ref().map_or(1, |m| m.cyclomatic) as u32;
             let cognitive = metrics
@@ -1067,7 +1097,9 @@ impl GraphBuilder {
             self.callable_parameters.insert(id, parameters.to_owned());
         }
         self.symbol_files.insert(id, file_intern);
-        self.index_symbol_resolution(&key_name, &node, generated_qualified);
+        if node_type != NodeType::Import && symbol.import_binding.is_none() {
+            self.index_symbol_resolution(&key_name, &node, generated_qualified);
+        }
         self.symbol_index.insert(
             (
                 key_file_intern,
@@ -1095,6 +1127,7 @@ impl GraphBuilder {
         id: Uuid,
         node_type: NodeType,
         file_intern: u32,
+        owned_signature: Option<Box<rgctl_plugin_api::CallableSignature>>,
     ) {
         if node_type == NodeType::Function
             && let Some(receiver) = symbol.extension_receiver_type.as_deref()
@@ -1136,8 +1169,8 @@ impl GraphBuilder {
                 },
             );
         }
-        if let Some(signature) = &symbol.callable_signature {
-            self.callable_signatures.insert(id, signature.clone());
+        if let Some(signature) = owned_signature.or_else(|| symbol.callable_signature.clone()) {
+            self.callable_signatures.insert(id, signature);
         }
     }
 
@@ -1507,7 +1540,8 @@ impl GraphBuilder {
         file: &str,
         matcher: rgctl_plugin_api::SignatureMatcher,
     ) {
-        self.signature_matchers.insert(file.to_owned(), matcher);
+        let file_id = self.intern_file(file);
+        self.signature_matchers.insert(file_id, matcher);
     }
 
     /// Select only among an established source family, never discover a receiver.
@@ -1519,16 +1553,13 @@ impl GraphBuilder {
     ) -> Option<Option<Uuid>> {
         use rgctl_plugin_api::SignatureMatch;
         let call = relation.call_signature.as_deref()?;
-        let matcher = self.signature_matchers.get(&relation.location.file)?;
+        let rel_file = self.lookup_file_id(&relation.location.file)?;
+        let matcher = self.signature_matchers.get(&rel_file)?;
         let eligible = |id: &Uuid| {
             eligible(id)
                 && (!relation.lexical_callable_target
                     || ((relation.call_binding != rgctl_plugin_api::CallBinding::Named
-                        || self
-                            .symbol_files
-                            .get(id)
-                            .and_then(|file| self.file_str(*file))
-                            == Some(relation.location.file.as_str()))
+                        || self.symbol_files.get(id) == Some(&rel_file))
                         && self
                             .callable_identities
                             .get(id)
@@ -1672,7 +1703,9 @@ impl GraphBuilder {
     ) -> Option<Option<Uuid>> {
         let (identity, arguments) = evidence;
         let typed_arguments = proof.is_some_and(|proof| proof.call_signature.is_some())
-            && self.signature_matchers.contains_key(file);
+            && self
+                .lookup_file_id(file)
+                .is_some_and(|file_id| self.signature_matchers.contains_key(&file_id));
         let search_arguments = typed_arguments || (arguments.is_some() && identity.is_none());
         let direct = |name: &str| {
             let candidates = self
@@ -1699,14 +1732,15 @@ impl GraphBuilder {
                 // a suffix bucket may also contain Owner::name methods. Keep
                 // the existing exact-family precedence before suffix ambiguity.
                 // Signature matchers still own overload selection when present.
-                if let Some(identity) = identity
-                    && self
-                        .select_signature_candidate(candidates, proof, |id| {
+                if let Some(identity) = identity {
+                    if let Some(selected) =
+                        self.select_signature_candidate(candidates, proof, |id| {
                             self.call_candidate_eligible(id, proof)
                                 && (!free_only || !self.member_method_ids.contains(id))
                         })
-                        .is_none()
-                {
+                    {
+                        return Some(selected);
+                    }
                     let key: Cow<'_, str> = if identity.is_empty() {
                         Cow::Borrowed(name)
                     } else {
@@ -1782,22 +1816,8 @@ impl GraphBuilder {
             && let Some((owner, method)) = split_owner_method(name)
             && let Some(owner) = self.resolve_dispatch_type(owner, Some(file))
         {
-            let mut candidates = Vec::new();
-            let mut hidden = FxHashSet::default();
-            for ancestor in self.override_resolver.chain(owner) {
-                let mut layer = FxHashSet::default();
-                for id in self.override_resolver.direct_methods(*ancestor, method) {
-                    let identity = self.method_identities.get(id);
-                    if identity.is_some_and(|identity| hidden.contains(identity)) {
-                        continue;
-                    }
-                    candidates.push(*id);
-                    if let Some(identity) = identity {
-                        layer.insert(identity.clone());
-                    }
-                }
-                hidden.extend(layer);
-            }
+            let candidates =
+                self.inherited_signature_candidates(self.override_resolver.chain(owner), method);
             if !candidates.is_empty()
                 && let Some(selected) = self.select_signature_candidate(&candidates, proof, |id| {
                     (!free_only || !self.member_method_ids.contains(id))
@@ -1906,7 +1926,7 @@ impl GraphBuilder {
             if relation.import_call.is_some() && !relation.indirect_call {
                 return self.resolve_import_plan(relation);
             }
-            let cache_key = (relation.call_binding == rgctl_plugin_api::CallBinding::Named
+            let cacheable = relation.call_binding == rgctl_plugin_api::CallBinding::Named
                 && !relation.indirect_call
                 && relation.dispatch.is_none()
                 && relation.receiver_type_lookup.is_none()
@@ -1920,21 +1940,65 @@ impl GraphBuilder {
                 && relation.call_signature.is_none()
                 && relation.to_identity_discriminator_str().is_none()
                 && relation.argument_identity_discriminator_str().is_none()
-                && relation.explicit_generic_arity_val().is_none())
-            .then(|| self.lookup_file_id(&relation.location.file))
-            .flatten()
-            .map(|file| {
-                (
-                    file,
-                    relation.language_str().unwrap_or("").to_owned(),
-                    relation.to.clone(),
-                )
-            });
-            let to_id = if let Some(key) = cache_key {
-                *scratch
-                    .named_call_cache
-                    .entry(key)
-                    .or_insert_with(|| self.resolve_bound_call_target(relation))
+                && relation.explicit_generic_arity_val().is_none()
+                && relation.to_qualified_hint_origin
+                    != rgctl_plugin_api::QualifiedNameOrigin::Package;
+            let to_id = if cacheable {
+                let lang = relation.language_str();
+                if lang == Some("c")
+                    && self
+                        .unique_same_file_symbol(&relation.to, &relation.location.file, true)
+                        .is_none()
+                {
+                    if let Some(&cached) = scratch.bare_c_call_cache.get(relation.to.as_str()) {
+                        cached
+                    } else {
+                        let resolved = self.resolve_bound_call_target(relation);
+                        scratch
+                            .bare_c_call_cache
+                            .insert(relation.to.clone(), resolved);
+                        resolved
+                    }
+                } else if let Some(file) = self.lookup_file_id(&relation.location.file) {
+                    let lang_static = match lang {
+                        Some("c") => Some("c"),
+                        Some("cpp") => Some("cpp"),
+                        Some("java") => Some("java"),
+                        Some("python") => Some("python"),
+                        Some("javascript") => Some("javascript"),
+                        Some("typescript") => Some("typescript"),
+                        Some("rust") => Some("rust"),
+                        Some("go") => Some("go"),
+                        Some("csharp") => Some("csharp"),
+                        Some("ruby") => Some("ruby"),
+                        Some("php") => Some("php"),
+                        Some("kotlin") => Some("kotlin"),
+                        Some("groovy") => Some("groovy"),
+                        _ => None,
+                    };
+                    if scratch.file_named_cache_file != Some(file)
+                        || scratch.file_named_cache_lang != lang_static
+                    {
+                        scratch.file_named_cache.clear();
+                        scratch.file_named_cache_file = Some(file);
+                        scratch.file_named_cache_lang = lang_static;
+                    }
+                    if lang_static.is_some() {
+                        if let Some(&cached) = scratch.file_named_cache.get(relation.to.as_str()) {
+                            cached
+                        } else {
+                            let resolved = self.resolve_bound_call_target(relation);
+                            scratch
+                                .file_named_cache
+                                .insert(relation.to.clone(), resolved);
+                            resolved
+                        }
+                    } else {
+                        self.resolve_bound_call_target(relation)
+                    }
+                } else {
+                    self.resolve_bound_call_target(relation)
+                }
             } else {
                 self.resolve_bound_call_target(relation)
             };
@@ -1952,55 +2016,8 @@ impl GraphBuilder {
         if relation.import_call.is_some() && !relation.indirect_call {
             return self.resolve_import_plan(relation);
         }
-        let is_calls = relation.relation_type == RelationType::Calls;
+        let is_calls = false;
         let lang = relation.language_str();
-        if is_calls
-            && lang == Some("c")
-            && !self.c_preferred_impl.contains_key(&relation.to)
-            && self
-                .unique_same_file_symbol(&relation.to, &relation.location.file, true)
-                .is_none()
-        {
-            let can_resolve = if let Some(&cached) = scratch.bare_fn_cache.get(relation.to.as_str())
-            {
-                cached.is_some()
-            } else {
-                let resolved = self.symbols_by_suffix.get(&relation.to).and_then(|ids| {
-                    self.unique_typed(ids, Some(NodeType::Function))
-                        .or_else(|| {
-                            single_c_preferred_impl(
-                                ids,
-                                &self.symbol_files,
-                                &self.interned_file_is_dot_c,
-                                &self.declaration_ids,
-                            )
-                        })
-                });
-                scratch.bare_fn_cache.insert(relation.to.clone(), resolved);
-                resolved.is_some()
-            };
-            if !can_resolve {
-                let mut from_id = self.resolve_symbol_readonly_typed(
-                    &relation.from,
-                    &relation.location.file,
-                    None,
-                    None,
-                    Some(NodeType::Function),
-                    Some(&mut scratch.bare_fn_cache),
-                );
-                if from_id.is_none() {
-                    from_id =
-                        self.unique_same_file_symbol(&relation.from, &relation.location.file, true);
-                }
-                if from_id.is_none() {
-                    from_id = self
-                        .symbols_by_qualified
-                        .get(&relation.from)
-                        .and_then(|ids| self.unique_typed(ids, Some(NodeType::Function)));
-                }
-                return NonInheritancePlan::FastRejectPark { from_id };
-            }
-        }
 
         let expected_callable = if is_puppet_class_relation(relation) {
             Some(NodeType::PuppetClass)
@@ -2170,18 +2187,6 @@ impl GraphBuilder {
                 to_id,
             } => {
                 self.apply_import_plan(relation, from_id, binding_id, to_id);
-                Ok(())
-            }
-            NonInheritancePlan::FastRejectPark { from_id } => {
-                if let Some(from) = from_id {
-                    self.park_relation_if_needed(
-                        relation,
-                        from,
-                        None,
-                        relation.to_type_hint.clone(),
-                        relation.to_qualified_hint.clone(),
-                    );
-                }
                 Ok(())
             }
             NonInheritancePlan::Standard {
@@ -2692,6 +2697,13 @@ impl GraphBuilder {
             }
             let spilling = self.spill.is_some();
             let mut edge = Edge::new(from, to, edge_type);
+            // P3: no `edge.properties` while spilling. `call_site_line` has a pad
+            // column, so it goes straight into the spill key instead.
+            let spill_pad = if spilling && relation.relation_type == RelationType::Calls {
+                rgctl_graph::segmented_spill::call_site_line_pad(relation.location.start_line)
+            } else {
+                [0u8; 7]
+            };
             if !spilling && relation.relation_type == RelationType::Calls {
                 edge = edge.with_property(
                     "call_site_line".to_string(),
@@ -2716,31 +2728,6 @@ impl GraphBuilder {
                 }
             }
             if is_inheritance_relation(relation.relation_type) {
-                let child = type_simple_name(&relation.from);
-                let parent = type_simple_name(
-                    relation
-                        .to_qualified_hint
-                        .as_deref()
-                        .unwrap_or(relation.to.as_str()),
-                );
-                let is_iface = target_is_interface_node
-                    || matches!(
-                        relation.relation_type,
-                        RelationType::Implements | RelationType::IncludesClass
-                    )
-                    || relation.to_type_hint.as_deref().is_some_and(|h| {
-                        matches!(
-                            h.to_ascii_lowercase().as_str(),
-                            "interface" | "trait" | "module" | "annotation"
-                        )
-                    });
-                let prepend_front = !relation.metadata.is_null()
-                    && relation
-                        .metadata
-                        .get("mixin")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|m| matches!(m, "include" | "prepend"));
-                self.record_inheritance(child, parent, is_iface, prepend_front);
                 self.record_dispatch_base(from, to, relation);
             }
             if relation.relation_type == RelationType::AnnotatedWith
@@ -2800,7 +2787,7 @@ impl GraphBuilder {
             {
                 self.append_target_vocab(to, target_vocab);
             }
-            self.commit_edge(edge);
+            self.commit_edge_with_spill_pad(edge, spill_pad);
         }
         Ok(())
     }
@@ -2852,26 +2839,6 @@ impl GraphBuilder {
             *slot |= b;
         }
         node.token_bloom = Some(cur);
-    }
-
-    fn record_inheritance(
-        &mut self,
-        child: &str,
-        parent: &str,
-        is_interface: bool,
-        prepend_front: bool,
-    ) {
-        if child.is_empty() || parent.is_empty() || child == parent {
-            return;
-        }
-        let entry = self.inheritance_bases.entry(child.to_string()).or_default();
-        if !entry.iter().any(|(p, _)| p == parent) {
-            if prepend_front {
-                entry.insert(0, (parent.to_string(), is_interface));
-            } else {
-                entry.push((parent.to_string(), is_interface));
-            }
-        }
     }
 
     /// Compatibility lookup over the same prepared declaration-identity index.
@@ -3387,7 +3354,7 @@ impl GraphBuilder {
 
     fn matches_expected(&self, id: &Uuid, expected: Option<NodeType>) -> bool {
         match expected {
-            None => true,
+            None => self.node_types.get(id) != Some(&NodeType::Import),
             Some(NodeType::Function) => self.is_callable_id(*id),
             Some(kind) => self.node_types.get(id) == Some(&kind),
         }
@@ -5552,6 +5519,121 @@ class Library {
             builder.edge_count(),
             before + 1,
             "expected CALLS edge for cross-namespace C++ hint"
+        );
+    }
+
+    /// End to end through the `rgctl discover` path: `GraphBuilder::with_spill` must
+    /// carry `call_site_line` into the snapshot (via the spill pad, P3 — no edge
+    /// properties), matching the in-memory builder line for line and digest for digest.
+    #[test]
+    fn spilling_builder_preserves_call_site_line_like_in_memory() {
+        use rgctl_graph::{SnapshotNodeStore, write_columnar_from_nodes_edges};
+
+        let func = |name: &str, line: usize| Symbol {
+            name: name.to_string(),
+            symbol_type: SymbolType::Function,
+            qualified_name: Some(format!("app::{name}")),
+            location: SourceLocation {
+                file: "app.cpp".to_string(),
+                start_line: line,
+                end_line: line + 2,
+                start_column: 0,
+                end_column: 1,
+            },
+            metadata: serde_json::json!({ "language": "cpp" }),
+            ..Default::default()
+        };
+        let call = |from: &str, to: &str, line: usize| Relation {
+            from: format!("app::{from}"),
+            to: to.to_string(),
+            relation_type: RelationType::Calls,
+            location: SourceLocation {
+                file: "app.cpp".to_string(),
+                start_line: line,
+                end_line: line,
+                start_column: 0,
+                end_column: 1,
+            },
+            metadata: serde_json::json!({ "language": "cpp" }),
+            to_qualified_hint: Some(format!("app::{to}")),
+            ..Default::default()
+        };
+        // Two calls main -> helper (duplicate edge, different lines) and one call
+        // whose line exceeds the v5 u16 pad column.
+        let relations = [
+            call("main", "helper", 256),
+            call("main", "helper", 10),
+            call("main", "helper", 50),
+            call("main", "big", 70_000),
+        ];
+        let populate = |builder: &mut GraphBuilder| {
+            let file = builder.ensure_file_node(Path::new("app.cpp"));
+            for (name, line) in [("main", 1), ("helper", 100), ("big", 200)] {
+                builder.add_symbol(&func(name, line), file);
+            }
+            builder.build_resolution_indexes();
+            for rel in &relations {
+                builder.add_relation(rel).unwrap();
+            }
+        };
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut spilling = GraphBuilder::with_spill(dir.path().join("spill")).unwrap();
+        populate(&mut spilling);
+        let spill_path = dir.path().join("spill.bin");
+        let spill_digest =
+            rgctl_graph::write_columnar_from_spill(spilling.finish_spill().unwrap(), &spill_path)
+                .unwrap();
+
+        let mut in_memory = GraphBuilder::new();
+        populate(&mut in_memory);
+        let (nodes, edges) = in_memory.into_graph();
+        let mem_path = dir.path().join("mem.bin");
+        let mem_digest = write_columnar_from_nodes_edges(nodes, edges, &mem_path).unwrap();
+
+        let calls = |path: &Path| {
+            let prepared = SnapshotNodeStore::open(path).unwrap().prepared().unwrap();
+            let name = |id: Uuid| {
+                prepared
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == id)
+                    .map(|n| n.name.to_string())
+                    .unwrap()
+            };
+            let mut out: Vec<_> = prepared
+                .edges
+                .iter()
+                .filter(|e| e.edge_type == EdgeType::Calls)
+                .map(|e| {
+                    (
+                        name(e.from),
+                        name(e.to),
+                        e.get_property("call_site_line").map(str::to_string),
+                    )
+                })
+                .collect();
+            out.sort();
+            out
+        };
+        let expected = vec![
+            (
+                "main".to_string(),
+                "big".to_string(),
+                Some("65535".to_string()),
+            ),
+            // Duplicate edge: earliest call site wins (numeric, not LE byte order).
+            (
+                "main".to_string(),
+                "helper".to_string(),
+                Some("10".to_string()),
+            ),
+        ];
+        assert_eq!(calls(&spill_path), expected, "spilled discover path");
+        assert_eq!(calls(&mem_path), expected, "in-memory path");
+        assert_eq!(
+            spill_digest, mem_digest,
+            "spill and in-memory digests agree"
         );
     }
 

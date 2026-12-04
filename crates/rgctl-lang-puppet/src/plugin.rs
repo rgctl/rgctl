@@ -493,6 +493,7 @@ impl PuppetPlugin {
                             location: Self::loc(node, file_path),
                             signature: Some(format!("{ty} {{ '{title}': ... }}")),
                             language: Some(Cow::Borrowed("puppet")),
+                            // PRACTICES P1: waived (queried via rgctl-graph query `resource:<type>` -> find_node_ids_by_property("resource_type"))
                             metadata: serde_json::json!({
                                 "resource_type": ty,
                                 "title": title
