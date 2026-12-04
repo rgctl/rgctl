@@ -1,7 +1,7 @@
 //! Symbol and relationship extraction
 
 use crate::discovery::{DiscoveryConfig, FileDiscoverer};
-use crate::facts_cache::{FactsCache, facts_key_for_hash};
+use crate::facts_cache::{FactsCache, facts_key_for_path_hash};
 use crate::graph_builder::{
     GraphBuilder, build_node_from_symbol, is_inheritance_relation, overload_disc_for_symbol,
 };
@@ -27,6 +27,7 @@ pub struct Extractor {
     lossless: bool,
     /// Session / repo root used to store repo-relative paths in lossless sidecars.
     repo_root: Option<PathBuf>,
+    go_module: Option<Arc<str>>,
 }
 
 /// Precomputed pass-1 work for one symbol (filled on extract workers).
@@ -85,6 +86,12 @@ pub struct FileExtraction {
     pub lossless_frame: Option<rgctl_graph::LosslessFrame>,
     /// Worker-built Green-CST columns when lossless is active.
     pub green_cst: Option<rgctl_graph::CstFileColumns>,
+    /// Language dispatch policy captured on the extract worker (avoids merge-thread plugin lookup).
+    pub dispatch_policy: Option<rgctl_plugin_api::DispatchPolicy>,
+    /// Language signature matcher captured on the extract worker.
+    pub signature_matcher: Option<rgctl_plugin_api::SignatureMatcher>,
+    /// File-level module namespace for relative import targets (avoids symbol smuggling).
+    pub file_namespace: Option<Box<str>>,
 }
 
 /// Lightweight remainder after pass-1 graph population (symbols committed; source dropped).
@@ -118,6 +125,7 @@ impl Extractor {
             facts: None,
             lossless: false,
             repo_root: None,
+            go_module: None,
         }
     }
 
@@ -135,7 +143,24 @@ impl Extractor {
 
     /// Set the repo root so lossless frames / CST entries use repo-relative paths.
     pub fn with_repo_root(mut self, root: impl Into<PathBuf>) -> Self {
-        self.repo_root = Some(root.into());
+        let root = root.into();
+        self.go_module = std::fs::read_to_string(root.join("go.mod"))
+            .ok()
+            .and_then(|text| {
+                text.lines().find_map(|line| {
+                    let mut fields = line.split_whitespace();
+                    (fields.next() == Some("module"))
+                        .then(|| {
+                            fields.next().map(|name| {
+                                Arc::<str>::from(
+                                    name.trim_matches([char::from(34), char::from(96)]),
+                                )
+                            })
+                        })
+                        .flatten()
+                })
+            });
+        self.repo_root = Some(root);
         self
     }
 
@@ -192,7 +217,7 @@ impl Extractor {
                 .as_ref()
                 .and_then(|root| path.strip_prefix(root).ok());
             let mut extracted = if let Some(facts) = &self.facts {
-                let key = facts_key_for_hash(plugin.as_ref(), *digest.as_bytes());
+                let key = facts_key_for_path_hash(plugin.as_ref(), *digest.as_bytes(), path);
                 let cached = facts.get(&key).and_then(|mut hit| {
                     let old_file = hit
                         .symbols
@@ -208,6 +233,12 @@ impl Extractor {
                         let old_file = old.to_owned();
                         let new_file = path_str.to_string();
                         for sym in &mut hit.symbols {
+                            if let Some(binding) = &mut sym.import_binding
+                                && binding.target_file.as_deref()
+                                    == Some(sym.location.file.as_str())
+                            {
+                                binding.target_file = Some(new_file.as_str().into());
+                            }
                             sym.location.file = new_file.clone();
                         }
                         for rel in &mut hit.relations {
@@ -225,11 +256,15 @@ impl Extractor {
                 if let Some(cached) = cached {
                     cached
                 } else {
-                    let fresh = plugin.extract_all_in_repo(
-                        path,
-                        Some(Path::new("__rgctl_cache__")),
-                        &source,
-                    )?;
+                    let cache_module = if plugin
+                        .semantics()
+                        .is_some_and(|rules| rules.path_sensitive_facts)
+                    {
+                        logical_path
+                    } else {
+                        Some(Path::new("__rgctl_cache__"))
+                    };
+                    let fresh = plugin.extract_all_in_repo(path, cache_module, &source)?;
                     // Encode once into Arc<[u8]> — do not retain decoded trees in the cache.
                     facts.put(key, &fresh);
                     fresh
@@ -237,11 +272,53 @@ impl Extractor {
             } else {
                 plugin.extract_all_in_repo(path, logical_path, &source)?
             };
+            if plugin.language_id() == "go"
+                && let (Some(module), Some(root)) = (&self.go_module, &self.repo_root)
+            {
+                for symbol in &mut extracted.symbols {
+                    if let Some(binding) = symbol.import_binding.as_mut()
+                        && let Some(path) = binding.module.as_deref()
+                        && let Some(relative) = path.strip_prefix(module.as_ref())
+                        && (relative.is_empty() || relative.starts_with('/'))
+                    {
+                        let joined = root.join(relative.trim_start_matches('/'));
+                        let raw = joined.to_string_lossy().replace('\\', "/");
+                        let trimmed = raw.trim_start_matches("./").trim_end_matches('/');
+                        let dir_key = if trimmed.is_empty() {
+                            "/".to_owned()
+                        } else {
+                            format!("{trimmed}/")
+                        };
+                        binding.target_file = Some(dir_key.into_boxed_str());
+                    }
+                }
+            }
             rgctl_plugin_helpers::qualified_names::qualify_in_repo(
                 plugin.language_id(),
                 logical_path.unwrap_or(path),
                 &mut extracted,
             );
+            let file_namespace: Option<Box<str>> = matches!(
+                plugin.language_id(),
+                "javascript" | "typescript" | "python" | "dart"
+            )
+            .then(|| extracted.file_namespace.as_deref().map(Box::<str>::from))
+            .flatten();
+            if let Some(namespace) = file_namespace.as_deref()
+                && let Some(symbol) = extracted
+                    .symbols
+                    .iter_mut()
+                    .find(|symbol| symbol.import_binding.is_none())
+            {
+                // Carry the existing per-file qualification context once, not
+                // one duplicate namespace allocation for every declaration.
+                symbol
+                    .resolution_namespace
+                    .get_or_insert_with(|| namespace.into());
+            }
+            let rules = plugin.semantics();
+            let dispatch_policy = rules.map(|r| r.dispatch_policy);
+            let signature_matcher = rules.and_then(|r| r.signature_matcher);
             let config_usages = ConfigUsageDetector::detect(plugin.language_id(), &source, path);
             let (symbol_preps, encoded_nodes_arena) =
                 prepare_symbol_pass1(&source, &extracted.symbols);
@@ -260,6 +337,9 @@ impl Extractor {
                 content_blobs: extracted.content_blobs,
                 lossless_frame,
                 green_cst,
+                dispatch_policy,
+                signature_matcher,
+                file_namespace,
             });
         }
 
@@ -280,6 +360,9 @@ impl Extractor {
                 content_blobs: HashMap::new(),
                 lossless_frame: None,
                 green_cst: None,
+                dispatch_policy: None,
+                signature_matcher: None,
+                file_namespace: None,
             });
         }
 
@@ -298,6 +381,9 @@ impl Extractor {
                 content_blobs: HashMap::new(),
                 lossless_frame: None,
                 green_cst: None,
+                dispatch_policy: None,
+                signature_matcher: None,
+                file_namespace: None,
             });
         }
 
@@ -375,6 +461,30 @@ impl Extractor {
 
         let mut profile = Pass1Profile::default();
         builder.begin_file_batch(&extraction.path);
+        let path_lossy = extraction.path.to_string_lossy();
+        if let Some(policy) = extraction.dispatch_policy {
+            builder.register_dispatch_policy(&path_lossy, policy);
+        }
+        if let Some(matcher) = extraction.signature_matcher {
+            builder.register_signature_matcher(&path_lossy, matcher);
+        }
+        if let Some(namespace) = extraction.file_namespace.take() {
+            builder.register_file_namespace(&path_lossy, namespace);
+        }
+        if extraction.dispatch_policy.is_none()
+            && extraction.signature_matcher.is_none()
+            && let Ok(plugin) = self
+                .registry
+                .get_plugin_for_file_with_source(Path::new(&extraction.path), &extraction.source)
+            && let Some(rules) = plugin.semantics()
+        {
+            builder.register_dispatch_policy(&path_lossy, rules.dispatch_policy);
+            if let Some(matcher) = rules.signature_matcher {
+                builder.register_signature_matcher(&path_lossy, matcher);
+            }
+        }
+        drop(path_lossy);
+
         let file_id = builder.ensure_file_node_with_source(
             &extraction.path,
             (!extraction.source.is_empty()).then_some(extraction.source.as_slice()),
@@ -389,27 +499,30 @@ impl Extractor {
                     .then_some(extraction.encoded_nodes_arena.as_slice());
                 for (symbol, prep) in extraction
                     .symbols
-                    .iter()
+                    .iter_mut()
                     .zip(extraction.symbol_preps.iter())
                 {
+                    let sig = symbol.callable_signature.take();
                     builder.add_symbol_with_prep_encoded(
                         symbol,
                         file_id,
                         None,
                         Some(prep),
                         encoded_arena,
+                        sig,
                     );
                 }
             } else {
                 let source =
                     (!extraction.source.is_empty()).then_some(extraction.source.as_slice());
                 let line_offsets = source.map(line_start_offsets);
-                for symbol in &extraction.symbols {
+                for symbol in &mut extraction.symbols {
                     let body = source.and_then(|bytes| {
                         let offsets = line_offsets.as_ref()?;
                         symbol_body_from_source(bytes, offsets, symbol)
                     });
-                    builder.add_symbol_with_prep_encoded(symbol, file_id, body, None, None);
+                    let sig = symbol.callable_signature.take();
+                    builder.add_symbol_with_prep_encoded(symbol, file_id, body, None, None, sig);
                 }
             }
             profile.symbol_processing += symbol_start.elapsed();
@@ -806,7 +919,6 @@ fn prepare_symbol_pass1(source: &[u8], symbols: &[Symbol]) -> (Vec<SymbolPass1Pr
     }
     (preps, arena)
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

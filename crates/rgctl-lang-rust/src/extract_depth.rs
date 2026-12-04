@@ -28,7 +28,7 @@ pub fn module_prefix_from_path(path: &Path) -> Option<String> {
     if stem.is_empty() || stem == "mod" || stem == "lib" {
         return None;
     }
-    Some(stem.replace('/', "::"))
+    Some(stem.strip_suffix("/mod").unwrap_or(stem).replace('/', "::"))
 }
 
 pub fn qualify_with_module(prefix: Option<&str>, local: &str) -> String {
@@ -99,70 +99,126 @@ fn push_relation(
 /// Walk `use_declaration` and emit `Import` symbols.
 pub fn extract_use_symbols(node: Node, source: &[u8], file_path: &str) -> Vec<Symbol> {
     let mut out = Vec::new();
-    let mut stack = vec![node];
-    while let Some(n) = stack.pop() {
-        match n.kind() {
-            "use_as_clause" => {
-                let path = n
-                    .child_by_field_name("path")
-                    .or_else(|| n.child_by_field_name("name"))
-                    .and_then(|p| use_path_text(p, source));
-                let alias = n
-                    .child_by_field_name("alias")
-                    .and_then(|a| a.utf8_text(source).ok())
-                    .map(str::to_string);
-                if let Some(module_path) = path {
-                    let binding = alias.clone().unwrap_or_else(|| {
-                        module_path
-                            .rsplit("::")
-                            .next()
-                            .unwrap_or(&module_path)
-                            .to_string()
-                    });
-                    out.push(import_symbol(&binding, &module_path, alias, n, file_path));
-                }
-            }
-            "use_wildcard" => {
-                let mut symbol = Symbol {
-                    name: "*".to_string(),
-                    symbol_type: SymbolType::Import,
-                    qualified_name: Some("*".to_string()),
-                    location: loc(n, file_path),
-                    signature: None,
-                    return_type: None,
-                    parameters: vec![],
-                    fields: vec![],
-                    modifiers: vec![],
-                    documentation: None,
-                    metadata: serde_json::json!({
-                        "language": "rust",
-                        "module_path": "*",
-                        "is_glob": true,
-                    }),
-                    ..Default::default()
-                };
-                rgctl_plugin_helpers::record_symbol_spans(&mut symbol, n, None);
-                out.push(symbol);
-            }
-            "identifier" | "type_identifier" | "scoped_identifier" | "scoped_type_identifier"
-                if n.parent().is_some_and(|p| {
-                    matches!(p.kind(), "use_list" | "scoped_use_list" | "use_declaration")
-                }) =>
-            {
-                if let Some(module_path) = use_path_text(n, source) {
-                    let binding = module_path
-                        .rsplit("::")
-                        .next()
-                        .unwrap_or(&module_path)
-                        .to_string();
-                    out.push(import_symbol(&binding, &module_path, None, n, file_path));
-                }
-            }
-            _ => {}
+    let mut declarations = vec![(node, 0usize)];
+    while let Some((declaration, depth)) = declarations.pop() {
+        if depth > AST_MAX_DEPTH {
+            continue;
         }
-        let mut c = n.walk();
-        for ch in n.children(&mut c) {
-            stack.push(ch);
+        if declaration.kind() != "use_declaration" {
+            for child in declaration.named_children(&mut declaration.walk()) {
+                declarations.push((child, depth + 1));
+            }
+            continue;
+        }
+        let (scope, current_module, inline_depth) =
+            crate::semantics::import_context(declaration, source, file_path);
+        let Some(argument) = declaration.child_by_field_name("argument") else {
+            continue;
+        };
+        let mut pending = vec![(argument, String::new(), 0usize)];
+        while let Some((clause, prefix, depth)) = pending.pop() {
+            if depth > AST_MAX_DEPTH {
+                continue;
+            }
+            match clause.kind() {
+                "scoped_use_list" => {
+                    let path = clause
+                        .child_by_field_name("path")
+                        .and_then(|path| use_path_text(path, source))
+                        .unwrap_or_default();
+                    let prefix = crate::semantics::join_import_path(&prefix, &path);
+                    if let Some(list) = clause.child_by_field_name("list") {
+                        pending.push((list, prefix, depth + 1));
+                    }
+                }
+                "use_list" => {
+                    for child in clause.named_children(&mut clause.walk()) {
+                        pending.push((child, prefix.clone(), depth + 1));
+                    }
+                }
+                "use_wildcard" => {
+                    // Glob expansion has no explicit local name. Preserve its declaration
+                    // without guessing a runtime binding from all project symbols.
+                    let mut symbol = Symbol {
+                        name: "*".into(),
+                        symbol_type: SymbolType::Import,
+                        qualified_name: Some("*".into()),
+                        location: loc(clause, file_path),
+                        metadata: serde_json::json!({"language": "rust", "module_path": "*", "is_glob": true}),
+                        ..Default::default()
+                    };
+                    rgctl_plugin_helpers::record_symbol_spans(&mut symbol, clause, None);
+                    out.push(symbol);
+                }
+                "use_as_clause"
+                | "identifier"
+                | "type_identifier"
+                | "scoped_identifier"
+                | "scoped_type_identifier"
+                | "self"
+                | "crate"
+                | "super" => {
+                    let path_node = if clause.kind() == "use_as_clause" {
+                        clause.child_by_field_name("path")
+                    } else {
+                        Some(clause)
+                    };
+                    let Some(path) = path_node.and_then(|path| use_path_text(path, source)) else {
+                        continue;
+                    };
+                    let original = crate::semantics::join_import_path(&prefix, &path);
+                    let original = original.strip_suffix("::self").unwrap_or(&original);
+                    let alias = clause
+                        .child_by_field_name("alias")
+                        .and_then(|name| name.utf8_text(source).ok())
+                        .map(str::to_owned);
+                    let local = alias
+                        .as_deref()
+                        .unwrap_or_else(|| original.rsplit("::").next().unwrap_or(original));
+                    if local == "_" {
+                        continue;
+                    }
+                    let mut symbol =
+                        import_symbol(local, original, alias.clone(), clause, file_path);
+                    let canonical =
+                        crate::semantics::canonical_import_path(original, &current_module);
+                    let (module, imported) = canonical
+                        .rsplit_once("::")
+                        .map_or((None, canonical.as_str()), |(module, name)| {
+                            (Some(module), name)
+                        });
+                    let (steps, relative) = crate::semantics::parent_steps(original);
+                    let (module, target_file) = if steps > inline_depth {
+                        // Keep unresolved physical-file parent steps explicit.
+                        // The graph must prove the parent through mod declarations.
+                        let parent = "super::".repeat(steps - inline_depth);
+                        let relative = crate::semantics::join_import_path(
+                            parent.trim_end_matches("::"),
+                            relative,
+                        );
+                        let module = relative
+                            .rsplit_once("::")
+                            .map(|(module, _)| module.to_owned().into_boxed_str());
+                        (module, None)
+                    } else {
+                        (
+                            module.map(Box::<str>::from),
+                            (steps > 0).then(|| file_path.into()),
+                        )
+                    };
+                    symbol.import_binding = Some(Box::new(rgctl_plugin_api::ImportBinding {
+                        local: local.into(),
+                        target: original.into(),
+                        module,
+                        target_file,
+                        imported: Some(imported.into()),
+                        scope,
+                        ..Default::default()
+                    }));
+                    out.push(symbol);
+                }
+                _ => {}
+            }
         }
     }
     out
@@ -229,6 +285,7 @@ pub fn extract_mod_symbol(node: Node, source: &[u8], file_path: &str) -> Option<
         name: name.clone(),
         symbol_type: SymbolType::Module,
         qualified_name: Some(name),
+        module_target: crate::semantics::module_target(node, source, file_path),
         location: loc(node, file_path),
         signature: None,
         return_type: None,
@@ -772,6 +829,7 @@ pub fn visit_depth_relation_node(
     }
 }
 
+#[cfg(test)]
 pub fn walk_depth_relations(
     root: Node,
     source: &[u8],
@@ -901,7 +959,6 @@ fn is_assignment_lhs(node: Node) -> bool {
     }
     false
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

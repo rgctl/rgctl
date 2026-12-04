@@ -1,0 +1,28 @@
+{
+  "package": "tree-sitter-puppet@1.3.0+rgctl.1",
+  "upstream": {
+    "repository": "https://github.com/tree-sitter-grammars/tree-sitter-puppet",
+    "commit": "15f192929b7d317f5914de2b4accd37b349182a6",
+    "version": "1.3.0",
+    "license": "MIT"
+  },
+  "generator": {
+    "version": "0.27.2",
+    "abi": 14,
+    "command": "tree-sitter generate --abi 14"
+  },
+  "changes": [
+    "Allow a final expression after statements in a block.",
+    "Accept a class_identifier as a resource-reference head."
+  ],
+  "compatibility": {
+    "added_named_kinds": [],
+    "removed_named_kinds": [],
+    "changed_shapes": [
+      "block",
+      "resource_reference"
+    ],
+    "comment_metadata": "Generator annotates existing comment node extra:true; no semantic comment change."
+  },
+  "tests": "Production-only vendor package; no upstream tests/corpus/unit modules/doctests copied."
+}

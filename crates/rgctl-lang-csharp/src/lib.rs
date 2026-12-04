@@ -11,6 +11,8 @@
 use rgctl_registry::LanguageRegistry;
 use std::sync::Arc;
 
+mod signature;
+
 #[cfg(test)]
 mod ast_coverage;
 mod plugin;
@@ -22,3 +24,5 @@ pub use plugin::CSharpPlugin;
 pub fn register(registry: &mut LanguageRegistry) {
     registry.register_language_plugin(Arc::new(CSharpPlugin::new().expect("init CSharpPlugin")));
 }
+
+mod semantics;

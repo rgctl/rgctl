@@ -14,3 +14,6 @@ pub use plugin::GoPlugin;
 pub fn register(registry: &mut LanguageRegistry) {
     registry.register_language_plugin(Arc::new(GoPlugin::new().expect("init GoPlugin")));
 }
+
+mod dispatch;
+mod semantics;

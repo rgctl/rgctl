@@ -1,6 +1,7 @@
 //! Single-pass AST extraction for ERB (`ScopeStack` + `KindDispatchTable`).
 
-use crate::plugin::ErbPlugin;
+use crate::dependencies::DependencyIndex;
+use crate::plugin::{BlockOutput, ErbPlugin};
 use rgctl_plugin_api::*;
 use rgctl_plugin_api::{Error, Result};
 use std::path::Path;
@@ -53,6 +54,7 @@ pub fn extract_all_single_pass(
         message: e,
     })?;
     let root = tree.root_node();
+    let dependencies = DependencyIndex::new(root, source, file_path)?;
     let file_path_str = file_path.to_string_lossy();
     let dispatch = erb_dispatch();
 
@@ -100,8 +102,11 @@ pub fn extract_all_single_pass(
                     source,
                     &file_path_str,
                     &mut ordinals,
-                    &mut ctx.symbols,
-                    &mut relations,
+                    &dependencies,
+                    BlockOutput {
+                        symbols: &mut ctx.symbols,
+                        relations: &mut relations,
+                    },
                 );
 
                 let mut pushed_scope = false;

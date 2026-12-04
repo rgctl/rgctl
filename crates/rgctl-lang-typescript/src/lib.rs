@@ -22,3 +22,6 @@ pub fn register(registry: &mut LanguageRegistry) {
         TypeScriptPlugin::new().expect("init TypeScriptPlugin"),
     ));
 }
+
+mod member_contracts;
+mod semantics;

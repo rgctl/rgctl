@@ -7,10 +7,7 @@ use rgctl_plugin_api::*;
 use rgctl_plugin_api::{Error, Result};
 
 use crate::extract_depth::{
-    AST_MAX_DEPTH, extract_associated_type, extract_enum_variant_symbol, extract_extern_crate,
-    extract_macro_definition, extract_mod_symbol, extract_trait_symbols, extract_type_item,
-    extract_use_symbols, module_prefix_from_path, push_children, qualify_with_module,
-    walk_depth_relations,
+    AST_MAX_DEPTH, module_prefix_from_path, push_children, qualify_with_module,
 };
 use crate::single_pass::{extract_all_single_pass, rust_ast_handlers};
 use std::path::Path;
@@ -28,7 +25,7 @@ impl RustPlugin {
     /// Extract function node details.
     ///
     /// `impl_type` is the active `impl` receiver from [`ScopeStack`] (single-pass)
-    /// or a parent CST walk (legacy `symbols_from_tree`).
+    /// and is absent for function items nested inside methods.
     pub(crate) fn extract_function(
         &self,
         node: Node,
@@ -167,30 +164,6 @@ impl RustPlugin {
         Ok(symbol)
     }
 
-    /// Parent-walk fallback when no [`ScopeStack`] is available (legacy symbol walk).
-    fn find_containing_impl_type(&self, node: Node, source: &[u8]) -> Option<String> {
-        let mut current = node;
-        while let Some(parent) = current.parent() {
-            if parent.kind() == "impl_item" {
-                if let Some(ty) = parent
-                    .child_by_field_name("type")
-                    .and_then(|n| n.utf8_text(source).ok())
-                    .map(|s| s.rsplit("::").next().unwrap_or(s).trim().to_string())
-                {
-                    return Some(ty);
-                }
-                let mut cursor = parent.walk();
-                for child in parent.children(&mut cursor) {
-                    if child.kind() == "type_identifier" {
-                        return child.utf8_text(source).ok().map(str::to_string);
-                    }
-                }
-            }
-            current = parent;
-        }
-        None
-    }
-
     /// Extract function parameters
     fn extract_parameters(&self, params_node: Node, source: &[u8]) -> Result<Vec<Parameter>> {
         let mut parameters = Vec::new();
@@ -296,6 +269,7 @@ impl RustPlugin {
             } else {
                 SymbolType::Struct
             },
+            language: Some("rust".into()),
             qualified_name: Some(qn),
             location: SourceLocation {
                 file: file_path.to_string(),
@@ -509,185 +483,6 @@ impl RustPlugin {
 
         count
     }
-
-    fn parse(&self, file_path: &Path, source: &[u8]) -> Result<tree_sitter::Tree> {
-        parse_with_pool("rust", tree_sitter_rust::LANGUAGE.into(), source).map_err(|e| {
-            Error::ParseError {
-                file: file_path.to_path_buf(),
-                line: 0,
-                message: e,
-            }
-        })
-    }
-
-    fn symbols_from_tree(
-        &self,
-        root: Node,
-        source: &[u8],
-        file_path: &Path,
-    ) -> Result<Vec<Symbol>> {
-        let mut symbols = Vec::new();
-        let file_path_str = file_path.to_string_lossy();
-        let module_prefix = module_prefix_from_path(file_path);
-        let mut stack = vec![(root, 0usize)];
-        let mut depth_warned = false;
-
-        while let Some((node, depth)) = stack.pop() {
-            if depth > AST_MAX_DEPTH {
-                if !depth_warned {
-                    tracing::warn!(
-                        file = %file_path.display(),
-                        depth = AST_MAX_DEPTH,
-                        "AST depth limit exceeded during symbol extraction; skipping deep branches"
-                    );
-                    depth_warned = true;
-                }
-                continue;
-            }
-
-            match node.kind() {
-                "function_item" => {
-                    let is_trait_default_method = node.parent().is_some_and(|p| {
-                        p.kind() == "declaration_list"
-                            && p.parent().is_some_and(|gp| gp.kind() == "trait_item")
-                    });
-                    if !is_trait_default_method {
-                        let impl_ty = self.find_containing_impl_type(node, source);
-                        symbols.push(self.extract_function(
-                            node,
-                            source,
-                            &file_path_str,
-                            impl_ty.as_deref(),
-                        )?);
-                    }
-                }
-                "struct_item" => {
-                    symbols.push(self.extract_type_definition(
-                        node,
-                        source,
-                        &file_path_str,
-                        false,
-                    )?);
-                }
-                "enum_item" => {
-                    symbols.push(self.extract_type_definition(
-                        node,
-                        source,
-                        &file_path_str,
-                        true,
-                    )?);
-                }
-                "use_declaration" => {
-                    symbols.extend(extract_use_symbols(node, source, &file_path_str));
-                }
-                "mod_item" => {
-                    if let Some(m) = extract_mod_symbol(node, source, &file_path_str) {
-                        symbols.push(m);
-                    }
-                }
-                "trait_item" => {
-                    symbols.extend(extract_trait_symbols(
-                        node,
-                        source,
-                        &file_path_str,
-                        module_prefix.as_deref(),
-                    ));
-                }
-                "type_item" => {
-                    if let Some(t) = extract_type_item(node, source, &file_path_str) {
-                        symbols.push(t);
-                    }
-                }
-                "macro_definition" => {
-                    if let Some(m) = extract_macro_definition(node, source, &file_path_str) {
-                        symbols.push(m);
-                    }
-                }
-                "associated_type" => {
-                    // Trait-associated types are emitted inside `extract_trait_symbols`.
-                    let under_trait = {
-                        let mut cur = node;
-                        let mut found = false;
-                        while let Some(parent) = cur.parent() {
-                            if parent.kind() == "trait_item" {
-                                found = true;
-                                break;
-                            }
-                            if matches!(
-                                parent.kind(),
-                                "function_item" | "impl_item" | "struct_item" | "enum_item"
-                            ) {
-                                break;
-                            }
-                            cur = parent;
-                        }
-                        found
-                    };
-                    if !under_trait
-                        && let Some(at) =
-                            extract_associated_type(node, source, &file_path_str, None)
-                    {
-                        symbols.push(at);
-                    }
-                }
-                "enum_variant" => {
-                    let mut cur = node;
-                    let mut enum_name = None;
-                    let mut enum_qn = None;
-                    while let Some(parent) = cur.parent() {
-                        if parent.kind() == "enum_item" {
-                            enum_name = parent
-                                .child_by_field_name("name")
-                                .and_then(|n| n.utf8_text(source).ok())
-                                .map(str::to_string);
-                            if let Some(ref name) = enum_name {
-                                enum_qn = Some(qualify_with_module(module_prefix.as_deref(), name));
-                            }
-                            break;
-                        }
-                        cur = parent;
-                    }
-                    if let (Some(en), Some(eqn)) = (enum_name, enum_qn)
-                        && let Some(v) =
-                            extract_enum_variant_symbol(node, source, &file_path_str, &en, &eqn)
-                    {
-                        symbols.push(v);
-                    }
-                }
-                "extern_crate_declaration" => {
-                    if let Some(c) = extract_extern_crate(node, source, &file_path_str) {
-                        symbols.push(c);
-                    }
-                }
-                _ => {}
-            }
-
-            push_children(&mut stack, node, depth);
-        }
-
-        Ok(symbols)
-    }
-
-    fn relations_from_tree(
-        &self,
-        root: Node,
-        source: &[u8],
-        file_path: &Path,
-        symbols: &[Symbol],
-    ) -> Result<Vec<Relation>> {
-        let mut relations = Vec::new();
-        walk_calls(
-            root,
-            source,
-            file_path,
-            symbols,
-            RUST_CALL_KINDS,
-            "rust",
-            &mut relations,
-        );
-        walk_depth_relations(root, source, file_path, symbols, &mut relations);
-        Ok(relations)
-    }
 }
 
 impl Default for RustPlugin {
@@ -697,6 +492,9 @@ impl Default for RustPlugin {
 }
 
 impl LanguagePlugin for RustPlugin {
+    fn semantics(&self) -> Option<&'static rgctl_plugin_api::LanguageSemantics> {
+        Some(&crate::semantics::SEMANTICS)
+    }
     fn language_id(&self) -> &str {
         "rust"
     }
@@ -710,18 +508,17 @@ impl LanguagePlugin for RustPlugin {
     }
 
     fn extract_symbols(&self, file_path: &Path, source: &[u8]) -> Result<Vec<Symbol>> {
-        let tree = self.parse(file_path, source)?;
-        self.symbols_from_tree(tree.root_node(), source, file_path)
+        extract_all_single_pass(self, file_path, source).map(|output| output.symbols)
     }
 
     fn extract_relations(
         &self,
         file_path: &Path,
         source: &[u8],
-        symbols: &[Symbol],
+        _symbols: &[Symbol],
     ) -> Result<Vec<Relation>> {
-        let tree = self.parse(file_path, source)?;
-        self.relations_from_tree(tree.root_node(), source, file_path, symbols)
+        // Keep legacy entrypoints on the same ownership/binding producer.
+        extract_all_single_pass(self, file_path, source).map(|output| output.relations)
     }
 
     fn extract_all(&self, file_path: &Path, source: &[u8]) -> Result<ExtractAllResult> {
@@ -779,7 +576,6 @@ impl LanguagePlugin for RustPlugin {
         Ok(None)
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

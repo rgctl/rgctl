@@ -60,6 +60,7 @@ const HANDLED_KINDS: &[(&str, HandlerMask)] = &[
     ("method_declaration", HandlerMask::SYMBOL),
     ("method_invocation", HandlerMask::RELATION),
     ("method_reference", HandlerMask::RELATION),
+    ("method_pointer_expression", HandlerMask::RELATION),
     ("module_declaration", HandlerMask::SYMBOL),
     ("object_creation_expression", HandlerMask::RELATION),
     ("opens_module_directive", HandlerMask::RELATION),
@@ -87,6 +88,7 @@ const HANDLED_KINDS: &[(&str, HandlerMask)] = &[
     ("ternary_expression", HandlerMask::CFG_STMT),
     ("throw_statement", HandlerMask::CFG_STMT),
     ("throws", HandlerMask::RELATION),
+    ("trait_declaration", HandlerMask::SYMBOL),
     ("try_statement", HandlerMask::CFG_STMT),
     ("try_with_resources_statement", HandlerMask::CFG_STMT),
     ("type_arguments", HandlerMask::AST_SKELETON),
@@ -143,13 +145,26 @@ pub fn extract_all_single_pass(
             line: 1,
             message: e,
         })?;
-    let root = tree.root_node();
+    let original_root = tree.root_node();
+    let execution = crate::execution::Execution::prepare(original_root, source);
+    // Auxiliary parsing must not replace the captured original lossless CST.
+    let execution_tree = execution.as_ref().and_then(|execution| {
+        with_thread_local_parser("groovy-execution", groovy_grammar(), |parser| {
+            parser.parse(execution.source(), None)
+        })
+        .filter(|tree| !tree.root_node().has_error())
+    });
+    let root = execution_tree
+        .as_ref()
+        .map_or(original_root, |tree| tree.root_node());
+    let execution = execution.as_ref().filter(|_| execution_tree.is_some());
     let file = file_path.to_string_lossy();
     let package = GroovyPlugin::package_name(root, source);
     let dispatch = groovy_dispatch();
 
     let mut ctx = SinglePassCtx::new(dispatch);
-    let mut lexical_targets = rgctl_plugin_api::LexicalCallTargets::new("groovy");
+    let mut lexical_targets =
+        rgctl_plugin_api::LexicalCallTargets::with_semantics(&crate::semantics::SEMANTICS);
     let mut relations = Vec::new();
     let mut pending_calls: Vec<PendingCall<'_>> = Vec::new();
     let mut depth_warned = false;
@@ -182,7 +197,10 @@ pub fn extract_all_single_pass(
                     continue;
                 }
 
-                lexical_targets.observe(node, source);
+                lexical_targets.observe(
+                    execution.map_or(node, |execution| execution.binding(node)),
+                    source,
+                );
                 let mask = rgctl_plugin_api::dispatch_lookup_tracked(dispatch, node.kind_id());
                 if mask.is_passive() {
                     for i in (0..node.child_count()).rev() {
@@ -197,23 +215,37 @@ pub fn extract_all_single_pass(
 
                 match kind {
                     "class_declaration"
+                    | "trait_declaration"
                     | "interface_declaration"
                     | "enum_declaration"
                     | "annotation_type_declaration"
                     | "record_declaration" => {
                         if let Some(simple) = GroovyPlugin::type_name(node, source) {
                             let symbol_type = match kind {
-                                "interface_declaration" => SymbolType::Interface,
+                                "interface_declaration" | "trait_declaration" => {
+                                    SymbolType::Interface
+                                }
                                 "enum_declaration" => SymbolType::Enum,
                                 "annotation_type_declaration" => SymbolType::Annotation,
                                 _ => SymbolType::Class,
                             };
                             let scope_kind = match kind {
-                                "interface_declaration" => ScopeKind::Interface,
+                                "interface_declaration" | "trait_declaration" => {
+                                    ScopeKind::Interface
+                                }
                                 "enum_declaration" => ScopeKind::Enum,
                                 _ => ScopeKind::Class,
                             };
-                            let qn = GroovyPlugin::qualify(package.as_deref(), &simple);
+                            let qn = if kind == "trait_declaration" {
+                                ctx.scopes
+                                    .current_type()
+                                    .map(|owner| format!("{}.{simple}", owner.qualified_prefix))
+                                    .unwrap_or_else(|| {
+                                        GroovyPlugin::qualify(package.as_deref(), &simple)
+                                    })
+                            } else {
+                                GroovyPlugin::qualify(package.as_deref(), &simple)
+                            };
                             let mut metadata = serde_json::json!({ "language": "groovy" });
                             if kind == "record_declaration" {
                                 metadata["is_record"] = serde_json::Value::Bool(true);
@@ -232,6 +264,9 @@ pub fn extract_all_single_pass(
                                 metadata,
                                 ..Default::default()
                             };
+                            if kind == "trait_declaration" {
+                                symbol.dispatch_kind = Some(DispatchTypeKind::Mixin);
+                            }
                             record_symbol_spans(
                                 &mut symbol,
                                 node,
@@ -337,7 +372,7 @@ pub fn extract_all_single_pass(
                             pushed_scope = true;
                         }
                     }
-                    "lambda_expression" => {
+                    "lambda_expression" if !crate::execution::closure_body_lambda(node) => {
                         let owner_key =
                             GroovyPlugin::anon_owner_qn(node, source, package.as_deref())
                                 .unwrap_or_default();
@@ -467,7 +502,7 @@ pub fn extract_all_single_pass(
                     if let Some(frame) = ctx.scopes.current_function() {
                         if let Some(idx) = frame.symbol_idx {
                             pending_calls.push(PendingCall {
-                                node,
+                                node: execution.map_or(node, |execution| execution.call(node)),
                                 from_symbol_idx: idx,
                             });
                         }
@@ -501,25 +536,33 @@ pub fn extract_all_single_pass(
                 if pushed_scope {
                     stack.push(Visit::LeaveScope);
                 }
-                for i in (0..node.child_count()).rev() {
-                    if let Some(child) = node.child(i) {
-                        stack.push(Visit::Pre(child, depth + 1));
-                    }
+                let child_start = stack.len();
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    stack.push(Visit::Pre(child, depth + 1));
                 }
+                stack[child_start..].reverse();
             }
         }
     }
 
+    let signature_facts = crate::semantics::SignatureFacts::new(root, source, &ctx.symbols);
+    signature_facts.annotate_symbols(&mut ctx.symbols, source);
+    let call_index = CallFileIndex::new(file_path, &ctx.symbols);
+    let import_index = rgctl_plugin_api::ImportCallIndex::new(&ctx.symbols);
+    let import_visibility = lexical_targets.value_visibility();
+    let mut import_calls = Vec::new();
     for pending in pending_calls {
         let identity_relation_start = relations.len();
         let Some(from_fn) = ctx.symbols.get(pending.from_symbol_idx) else {
             continue;
         };
-        push_call_relation_from(
+        push_call_relation_from_indexed(
             pending.node,
             source,
             file_path,
             &ctx.symbols,
+            &call_index,
             from_fn,
             "groovy",
             &mut relations,
@@ -531,10 +574,38 @@ pub fn extract_all_single_pass(
             ctx.symbols.get(pending.from_symbol_idx),
             &mut relations[identity_relation_start..],
         );
+        if let Some(signature) =
+            signature_facts.call_signature(pending.node, source, &ctx.symbols, &import_visibility)
+        {
+            for relation in &mut relations[identity_relation_start..] {
+                if relation.relation_type == RelationType::Calls {
+                    relation.call_signature = Some(Box::new(signature.clone()));
+                }
+            }
+        }
+        signature_facts.annotate_dispatch(
+            pending.node,
+            source,
+            &ctx.symbols,
+            &import_visibility,
+            &mut relations[identity_relation_start..],
+        );
+        if let Some(import_call) =
+            crate::semantics::import_call(&import_index, &import_visibility, pending.node, source)
+        {
+            for (offset, relation) in relations[identity_relation_start..].iter_mut().enumerate() {
+                if relation.relation_type == RelationType::Calls {
+                    // A proven import call is not implicit self dispatch.
+                    relation.dispatch = None;
+                    import_calls.push((identity_relation_start + offset, import_call.clone()));
+                }
+            }
+        }
     }
 
     // Extends / implements / AnnotatedWith / field_access / array / class_literal / module.
     plugin.append_type_and_annotation_relations(root, source, file_path, &mut relations)?;
+    signature_facts.append_hierarchy(source, file_path, &mut relations);
 
     rgctl_plugin_helpers::callable_identity::finish(
         rgctl_plugin_helpers::callable_identity::Policy::Groovy,
@@ -542,6 +613,19 @@ pub fn extract_all_single_pass(
         &mut relations,
     );
 
-    lexical_targets.apply(file_path, &ctx.symbols, &mut relations);
+    lexical_targets.apply_with_visibility(
+        file_path,
+        &ctx.symbols,
+        &mut relations,
+        &import_visibility,
+    );
+    for (index, import_call) in import_calls {
+        if let Some(relation) = relations.get_mut(index) {
+            if !relation.indirect_call {
+                relation.import_call = Some(Box::new(import_call));
+            }
+        }
+    }
+
     Ok(ExtractAllResult::from_parts(ctx.symbols, relations))
 }

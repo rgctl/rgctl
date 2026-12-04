@@ -47,6 +47,7 @@ const PROFILES: &[LanguageAnalysisProfile] = &[
             "constructor_declaration",
             "compact_constructor_declaration",
             "static_initializer",
+            "lambda_expression",
         ],
         cfg_enabled: true,
         taint_enabled: true,
@@ -83,7 +84,7 @@ const PROFILES: &[LanguageAnalysisProfile] = &[
         id: "go",
         aliases: &["golang"],
         extensions: &["go"],
-        function_kinds: &["function_declaration", "method_declaration"],
+        function_kinds: &["function_declaration", "method_declaration", "func_literal"],
         cfg_enabled: true,
         taint_enabled: true,
     },
@@ -94,6 +95,8 @@ const PROFILES: &[LanguageAnalysisProfile] = &[
         function_kinds: &[
             "function_declaration",
             "function_expression",
+            "generator_function_declaration",
+            "generator_function",
             "method_definition",
             "arrow_function",
         ],
@@ -107,6 +110,8 @@ const PROFILES: &[LanguageAnalysisProfile] = &[
         function_kinds: &[
             "function_declaration",
             "function_expression",
+            "generator_function_declaration",
+            "generator_function",
             "method_definition",
             "arrow_function",
         ],
@@ -475,4 +480,29 @@ mod tests {
         assert!(taint_enabled_for("javascript"));
         assert!(taint_enabled_for("js"));
     }
+}
+
+/// Native literal boundaries used by byte-exact CFG and environment consumers.
+/// This does not invent an extracted graph identity for an unprepared body.
+pub(crate) fn native_callable_literal(language: &str, kind: &str) -> bool {
+    matches!(
+        (canonical_language_id(language).unwrap_or(language), kind),
+        (
+            "java" | "groovy" | "cpp" | "csharp" | "scala",
+            "lambda_expression"
+        ) | ("csharp", "anonymous_method_expression")
+            | (
+                "javascript" | "typescript",
+                "arrow_function" | "function_expression" | "generator_function"
+            )
+            | ("python" | "ruby" | "puppet", "lambda")
+            | ("puppet", "iterator_statement")
+            | ("rust", "closure_expression")
+            | ("kotlin" | "swift", "lambda_literal")
+            | ("php", "anonymous_function" | "arrow_function")
+            | ("dart", "function_expression")
+            | ("lua", "function_definition")
+            | ("elixir", "anonymous_function")
+            | ("go", "func_literal")
+    )
 }

@@ -75,19 +75,73 @@ enum Visit<'a> {
     LeaveGuard,
 }
 
+struct FunctionName {
+    name: String,
+    local: bool,
+}
+
+#[derive(Default)]
+struct FunctionOwners {
+    locals: std::collections::HashMap<String, usize>,
+    anonymous: std::collections::HashMap<String, usize>,
+}
+
 fn push_function_symbol(
     ctx: &mut SinglePassCtx,
     node: Node,
     source: &[u8],
-    name: String,
+    binding: Option<FunctionName>,
     file_path: &str,
+    owners: &mut FunctionOwners,
 ) -> bool {
     let loc = ((node.end_position().row - node.start_position().row) + 1).max(1) as u32;
-    let qn = name.clone();
+    let owner = ctx
+        .scopes
+        .current_function()
+        .map(|frame| frame.qualified_prefix.as_str());
+    let (name, qn, lexical) = if let Some(binding) = binding {
+        let base = if let Some(owner) = owner {
+            if binding.local {
+                format!("{owner}.{}", binding.name)
+            } else {
+                // A non-local declaration assigns an existing storage slot;
+                // it does not redefine a separate, same-spelled lexical local.
+                format!("{owner}.$assigned.{}", binding.name)
+            }
+        } else if binding.local {
+            format!("$local.{}", binding.name)
+        } else {
+            binding.name.clone()
+        };
+        let qn = if binding.local {
+            let ordinal = owners.locals.entry(base.clone()).or_default();
+            *ordinal += 1;
+            if *ordinal == 1 {
+                base
+            } else {
+                format!("{base}#local{ordinal}")
+            }
+        } else {
+            base
+        };
+        (binding.name, qn, binding.local || owner.is_some())
+    } else {
+        let owner = owner.unwrap_or("$chunk");
+        let ordinal = owners.anonymous.entry(owner.to_owned()).or_default();
+        *ordinal += 1;
+        let name = format!("$closure{ordinal}");
+        let qn = format!("{owner}.{name}");
+        (name, qn, true)
+    };
     let mut sym = Symbol {
         name: name.clone(),
         symbol_type: SymbolType::Function,
         qualified_name: Some(qn.clone()),
+        qualified_name_origin: if lexical {
+            QualifiedNameOrigin::Lexical
+        } else {
+            QualifiedNameOrigin::Native
+        },
         location: node_to_location(node, file_path),
         signature: None,
         return_type: None,
@@ -98,7 +152,13 @@ fn push_function_symbol(
         metadata: serde_json::json!({ "language": "lua" }),
         ..Default::default()
     };
-    record_symbol_spans_from_source(&mut sym, node, source);
+    if node.kind() == "function_definition" {
+        // The storage identifier is outside an anonymous function literal. Its
+        // source span owns the literal body, with no fabricated identifier span.
+        rgctl_plugin_helpers::spans::record_symbol_spans(&mut sym, node, None);
+    } else {
+        record_symbol_spans_from_source(&mut sym, node, source);
+    }
     ctx.symbols
         .push(rgctl_plugin_helpers::callable_identity::symbol(
             sym,
@@ -169,37 +229,46 @@ fn lua_function_decl_name(node: Node, source: &[u8]) -> Option<String> {
     }
 }
 
-fn assignment_function_name(node: Node, source: &[u8]) -> Option<String> {
-    let mut has_fn_def = false;
+fn index_assignment_functions(
+    node: Node<'_>,
+    source: &[u8],
+    names: &mut std::collections::HashMap<usize, FunctionName>,
+) {
+    let mut variables = None;
+    let mut expressions = None;
     let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if child.kind() == "expression_list" {
-            let mut ec = child.walk();
-            for expr in child.children(&mut ec) {
-                if expr.kind() == "function_definition" {
-                    has_fn_def = true;
-                    break;
-                }
-            }
+    for child in node.named_children(&mut cursor) {
+        match child.kind() {
+            "variable_list" => variables = Some(child),
+            "expression_list" => expressions = Some(child),
+            _ => {}
         }
     }
-    if !has_fn_def {
-        return None;
-    }
-    // Prefer full LHS text (e.g. `M.m`) when present.
-    let mut cursor = node.walk();
-    for child in node.children(&mut cursor) {
-        if child.kind() == "variable_list" {
-            if let Ok(text) = child.utf8_text(source) {
-                let t = text.trim();
-                if !t.is_empty() {
-                    return Some(t.to_string());
-                }
-            }
-            return extract_name_from_node(child, source).ok().flatten();
+    let (Some(variables), Some(expressions)) = (variables, expressions) else {
+        return;
+    };
+    let local = node
+        .parent()
+        .is_some_and(|parent| parent.kind() == "variable_declaration");
+    let mut lhs = variables.walk();
+    let mut rhs = expressions.walk();
+    for (name, value) in variables.children_by_field_name("name", &mut lhs).zip(
+        expressions
+            .named_children(&mut rhs)
+            .filter(|child| child.kind() != "comment"),
+    ) {
+        if value.kind() == "function_definition"
+            && let Ok(name) = name.utf8_text(source)
+        {
+            names.insert(
+                value.id(),
+                FunctionName {
+                    name: name.trim().to_owned(),
+                    local,
+                },
+            );
         }
     }
-    None
 }
 
 /// Single iterative DFS: symbols + deferred calls + complexity.
@@ -218,9 +287,13 @@ pub fn extract_all_single_pass(
     let dispatch = dispatch();
 
     let mut ctx = SinglePassCtx::new(dispatch);
-    let mut lexical_targets = rgctl_plugin_api::LexicalCallTargets::new("lua");
+    let mut lexical_targets =
+        rgctl_plugin_api::LexicalCallTargets::with_semantics(&crate::semantics::SEMANTICS);
     let mut relations = Vec::new();
     let mut pending_calls: Vec<PendingCall<'_>> = Vec::new();
+    let mut function_owners = FunctionOwners::default();
+    let mut member_calls = crate::member_calls::MemberCalls::default();
+    let mut assigned_functions = std::collections::HashMap::new();
     // Source-order ordinals distinguish separate lexical local bindings with
     // the same name. Cache by assignment/slot so nested tables reuse an owner.
     let mut local_table_owners = std::collections::HashMap::<(usize, usize), String>::new();
@@ -254,6 +327,7 @@ pub fn extract_all_single_pass(
                 }
 
                 lexical_targets.observe(node, source);
+                member_calls.observe(node);
                 let mask = rgctl_plugin_api::dispatch_lookup_tracked(dispatch, node.kind_id());
                 if mask.is_passive() {
                     for i in (0..node.child_count()).rev() {
@@ -383,18 +457,39 @@ pub fn extract_all_single_pass(
                     }
                     "function_declaration" => {
                         if let Some(name) = lua_function_decl_name(node, source) {
-                            pushed_scope =
-                                push_function_symbol(&mut ctx, node, source, name, &file_path_str);
+                            let symbol_idx = ctx.symbols.len();
+                            let binding = FunctionName {
+                                name,
+                                local: crate::semantics::is_local_function(node),
+                            };
+                            pushed_scope = push_function_symbol(
+                                &mut ctx,
+                                node,
+                                source,
+                                Some(binding),
+                                &file_path_str,
+                                &mut function_owners,
+                            );
+                            if ctx.symbols.len() > symbol_idx {
+                                member_calls.declaration(node, symbol_idx);
+                            }
                         }
                     }
                     "assignment_statement" => {
-                        if let Some(name) = assignment_function_name(node, source) {
-                            pushed_scope =
-                                push_function_symbol(&mut ctx, node, source, name, &file_path_str);
-                        }
+                        // Index storage slots once, then enter each literal's
+                        // source owner at its own visit. Other RHS expressions
+                        // must remain owned by the enclosing function.
+                        index_assignment_functions(node, source, &mut assigned_functions);
                     }
                     "function_definition" => {
-                        // Named only via `function_declaration` / assignment; skip bare anon.
+                        pushed_scope = push_function_symbol(
+                            &mut ctx,
+                            node,
+                            source,
+                            assigned_functions.remove(&node.id()),
+                            &file_path_str,
+                            &mut function_owners,
+                        );
                     }
                     _ => {}
                 }
@@ -470,16 +565,21 @@ pub fn extract_all_single_pass(
         }
     }
 
+    let visibility = lexical_targets.value_visibility();
+    let member_targets = member_calls.finish(source, &visibility);
+    let mut member_sites = Vec::new();
+    let call_index = CallFileIndex::new(file_path, &ctx.symbols);
     for pending in pending_calls {
         let identity_relation_start = relations.len();
         let Some(from_fn) = ctx.symbols.get(pending.from_symbol_idx) else {
             continue;
         };
-        push_call_relation_from(
+        push_call_relation_from_indexed(
             pending.node,
             source,
             file_path,
             &ctx.symbols,
+            &call_index,
             from_fn,
             "lua",
             &mut relations,
@@ -491,6 +591,7 @@ pub fn extract_all_single_pass(
             ctx.symbols.get(pending.from_symbol_idx),
             &mut relations[identity_relation_start..],
         );
+        member_sites.push((pending.node, identity_relation_start..relations.len()));
     }
 
     rgctl_plugin_helpers::callable_identity::finish(
@@ -499,10 +600,18 @@ pub fn extract_all_single_pass(
         &mut relations,
     );
 
-    lexical_targets.apply(file_path, &ctx.symbols, &mut relations);
+    lexical_targets.apply_with_visibility(file_path, &ctx.symbols, &mut relations, &visibility);
+    for (node, range) in member_sites {
+        member_targets.annotate(
+            node,
+            source,
+            &visibility,
+            &ctx.symbols,
+            &mut relations[range],
+        );
+    }
     Ok(ExtractAllResult::from_parts(ctx.symbols, relations))
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

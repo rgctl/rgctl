@@ -41,6 +41,10 @@ pub struct CfgAnalysisOptions {
     pub taint_rules: Option<Arc<TaintRuleSet>>,
     /// Extract AST skeletons on workers (`--with-ast-skeleton`).
     pub with_ast_skeleton: bool,
+    /// Lower and persist full procedural operand pools into `cfg_pdg.archive.bin`
+    /// (`--with-operands` / `RGCTL_WITH_OPERANDS=1`). Default off so `--with-cfg` / `--full`
+    /// stays lean; on-demand `inspect` / operand queries lower operands directly from source.
+    pub with_operands: bool,
     /// Optional target `(archive_path, graph_digest)` for direct streaming v3 archive writes.
     pub archive_output: Option<(PathBuf, String)>,
 }
@@ -240,6 +244,7 @@ pub fn preload_file_sources(
 }
 
 struct CfgWorkContext<'a> {
+    registry: Option<&'a rgctl_registry::LanguageRegistry>,
     functions: &'a [Node],
     columnar: Option<&'a ColumnarGraphMmap>,
     repo_root: &'a Path,
@@ -251,6 +256,7 @@ struct CfgWorkContext<'a> {
     dfg_loops: bool,
     taint_rules: Option<&'a Arc<TaintRuleSet>>,
     with_ast_skeleton: bool,
+    with_operands: bool,
 }
 
 fn is_bodiless_declaration_node(func: &Node) -> bool {
@@ -267,13 +273,35 @@ fn alias_uuid_for(file_path: &str, function_name: &str, code_hash: &str) -> Opti
 
 /// Analyze all repository functions in parallel with per-file streaming reads and bounded
 /// channel persistence into [`AnalysisStorage`] and [`StreamingCfgPdgArchiveWriter`].
-pub fn run_cfg_analysis_batch(
+/// Analyze using the same registry that selected each native extraction plugin.
+pub fn run_cfg_analysis_batch_with_registry(
     functions: &[Node],
     node_store: Option<&SnapshotNodeStore>,
     storage: &AnalysisStorage,
     repo_root: &Path,
     options: CfgAnalysisOptions,
     file_sources: Option<&FileSourceCache>,
+    registry: &rgctl_registry::LanguageRegistry,
+) -> CfgAnalysisBatchResult {
+    run_cfg_analysis_batch_impl(
+        functions,
+        node_store,
+        storage,
+        repo_root,
+        options,
+        file_sources,
+        Some(registry),
+    )
+}
+
+fn run_cfg_analysis_batch_impl(
+    functions: &[Node],
+    node_store: Option<&SnapshotNodeStore>,
+    storage: &AnalysisStorage,
+    repo_root: &Path,
+    options: CfgAnalysisOptions,
+    file_sources: Option<&FileSourceCache>,
+    registry: Option<&rgctl_registry::LanguageRegistry>,
 ) -> CfgAnalysisBatchResult {
     let cache = load_incremental_cache(storage, repo_root);
     let columnar = if functions.is_empty() {
@@ -426,6 +454,7 @@ pub fn run_cfg_analysis_batch(
     let timing_ref = timing_log.as_ref();
 
     let ctx = CfgWorkContext {
+        registry,
         functions,
         columnar,
         repo_root,
@@ -437,6 +466,7 @@ pub fn run_cfg_analysis_batch(
         dfg_loops: options.dfg_loops,
         taint_rules: options.taint_rules.as_ref(),
         with_ast_skeleton: options.with_ast_skeleton,
+        with_operands: options.with_operands,
     };
 
     let worker_threads = options
@@ -819,7 +849,21 @@ fn process_file_group(
             .collect();
     };
 
-    let parsed = ParsedSourceFile::parse(&group.language, source.as_bytes()).ok();
+    let semantics = ctx
+        .registry
+        .and_then(|registry| {
+            registry
+                .get_plugin_for_file_with_source(Path::new(&group.file_path), source.as_bytes())
+                .ok()
+        })
+        .and_then(|plugin| plugin.semantics());
+    let parsed = match semantics {
+        Some(semantics) => {
+            ParsedSourceFile::parse_with_semantics(&group.language, source.as_bytes(), semantics)
+        }
+        None => ParsedSourceFile::parse(&group.language, source.as_bytes()),
+    }
+    .ok();
     let file_locals: FxHashMap<(usize, String), HashMap<String, String>> = parsed
         .as_ref()
         .map(|p| {
@@ -857,6 +901,7 @@ fn process_file_group(
                 ctx.dfg_loops,
                 ctx.taint_rules,
                 ctx.with_ast_skeleton,
+                ctx.with_operands,
             )
         })
         .collect()
@@ -930,7 +975,10 @@ fn try_fast_cache_hit(
 ) -> Option<CfgFunctionWork> {
     let key = analysis_cache_key(func_node.id, code_hash);
     let entry = cache.index.get(&key)?;
-    if entry.code_hash != code_hash || entry.function_id != func_node.id {
+    if entry.code_hash != code_hash
+        || entry.function_id != func_node.id
+        || !entry.matches_source(func_node)
+    {
         return None;
     }
     Some(CfgFunctionWork {
@@ -975,6 +1023,7 @@ fn compute_function_cfg(
     dfg_loops: bool,
     taint_rules: Option<&Arc<TaintRuleSet>>,
     with_ast_skeleton: bool,
+    with_operands: bool,
 ) -> Result<CfgFunctionWork, CfgSkipReason> {
     let total_start = timings.is_some().then(Instant::now);
 
@@ -996,16 +1045,38 @@ fn compute_function_cfg(
         });
     let mut cfg_data = if let Some(p) = parsed {
         if let Some((start, end)) = exact_bytes {
-            p.build_cfg_for_byte_range(language, bytes, &func_node.name, start, end)
-                .map_err(map_cfg_build_error)?
+            if with_operands {
+                p.build_cfg_for_byte_range(language, bytes, &func_node.name, start, end)
+            } else {
+                p.build_cfg_for_byte_range_without_operands(
+                    language,
+                    bytes,
+                    &func_node.name,
+                    start,
+                    end,
+                )
+            }
+            .map_err(map_cfg_build_error)?
         } else {
             match (func_node.start_line, func_node.end_line) {
-                (Some(start), Some(end)) => p
-                    .build_cfg_for_node_span(language, bytes, &func_node.name, start, end)
-                    .map_err(map_cfg_build_error)?,
-                _ => p
-                    .build_cfg(language, bytes, &func_node.name)
-                    .map_err(map_cfg_build_error)?,
+                (Some(start), Some(end)) => if with_operands {
+                    p.build_cfg_for_node_span(language, bytes, &func_node.name, start, end)
+                } else {
+                    p.build_cfg_for_node_span_without_operands(
+                        language,
+                        bytes,
+                        &func_node.name,
+                        start,
+                        end,
+                    )
+                }
+                .map_err(map_cfg_build_error)?,
+                _ => if with_operands {
+                    p.build_cfg(language, bytes, &func_node.name)
+                } else {
+                    p.build_cfg_without_operands(language, bytes, &func_node.name)
+                }
+                .map_err(map_cfg_build_error)?,
             }
         }
     } else {
@@ -1291,6 +1362,7 @@ fn compute_from_cfg(
         stable_key: stable_key.clone(),
         function_id: func_node.id,
         code_hash: code_hash.to_string(),
+        source_location: crate::analysis::storage::AnalysisSourceLocation::from_node(func_node),
         flow_count,
         vulnerable_count,
     });
@@ -1341,7 +1413,10 @@ fn try_full_incremental_shortcut(
         eligible += 1;
         let key = analysis_cache_key(func.id, code_hash);
         let entry = cache.index.get(&key)?;
-        if *code_hash != entry.code_hash || entry.function_id != func.id {
+        if *code_hash != entry.code_hash
+            || entry.function_id != func.id
+            || !entry.matches_source(func)
+        {
             return None;
         }
         matched += 1;
@@ -1364,22 +1439,61 @@ fn try_full_incremental_shortcut(
         ..CfgAnalysisBatchResult::default()
     })
 }
-
 #[cfg(test)]
 mod overload_cache_tests {
     use super::*;
     use crate::analysis::FunctionAnalysis;
 
     #[test]
+    fn relocated_or_unknown_source_cannot_reuse_absolute_operand_spans() {
+        let mut original = Node::new(rgctl_graph::schema::NodeType::Function, "example")
+            .with_file_path("example.js")
+            .with_code_hash("same")
+            .with_byte_spans(Some(0), Some(40), None, None, None);
+        original.start_line = Some(1);
+        let key = analysis_cache_key(original.id, "same");
+        let cache = CfgIncrementalCache {
+            index: HashMap::from([(
+                key.clone(),
+                AnalysisIndexEntry {
+                    stable_key: key,
+                    function_id: original.id,
+                    code_hash: "same".into(),
+                    source_location: crate::analysis::storage::AnalysisSourceLocation::from_node(
+                        &original,
+                    ),
+                    flow_count: 0,
+                    vulnerable_count: 0,
+                },
+            )]),
+        };
+        assert!(try_fast_cache_hit(&original, "same", &cache).is_some());
+        assert!(try_full_incremental_shortcut(std::slice::from_ref(&original), &cache).is_some());
+        let mut moved = original.clone();
+        moved.start_byte = Some(20);
+        moved.end_byte = Some(60);
+        moved.start_line = Some(3);
+        assert!(try_fast_cache_hit(&moved, "same", &cache).is_none());
+        assert!(try_full_incremental_shortcut(std::slice::from_ref(&moved), &cache).is_none());
+        let mut unknown = original;
+        unknown.start_byte = None;
+        assert!(try_fast_cache_hit(&unknown, "same", &cache).is_none());
+    }
+
+    #[test]
     fn identical_name_and_body_cache_cannot_remap_another_overload() {
-        let first = Node::new(rgctl_graph::schema::NodeType::Function, "quote")
+        let mut first = Node::new(rgctl_graph::schema::NodeType::Function, "quote")
             .with_file_path("Library.java")
             .with_identity_discriminator("(int)")
-            .with_code_hash("same");
-        let second = Node::new(rgctl_graph::schema::NodeType::Function, "quote")
+            .with_code_hash("same")
+            .with_byte_spans(Some(0), Some(10), None, None, None);
+        let mut second = Node::new(rgctl_graph::schema::NodeType::Function, "quote")
             .with_file_path("Library.java")
             .with_identity_discriminator("(String)")
-            .with_code_hash("same");
+            .with_code_hash("same")
+            .with_byte_spans(Some(0), Some(10), None, None, None);
+        first.start_line = Some(1);
+        second.start_line = Some(1);
         let key = analysis_cache_key(first.id, "same");
         let cache = CfgIncrementalCache {
             index: std::collections::HashMap::from([(
@@ -1388,6 +1502,9 @@ mod overload_cache_tests {
                     stable_key: key,
                     function_id: first.id,
                     code_hash: "same".into(),
+                    source_location: crate::analysis::storage::AnalysisSourceLocation::from_node(
+                        &first,
+                    ),
                     flow_count: 0,
                     vulnerable_count: 0,
                 },
@@ -1455,9 +1572,11 @@ mod overload_cache_tests {
         decl.properties
             .insert("callable_role".to_string(), "declaration".to_string());
 
-        let impl_fn = Node::new(rgctl_graph::schema::NodeType::Function, "handle")
+        let mut impl_fn = Node::new(rgctl_graph::schema::NodeType::Function, "handle")
             .with_file_path("Handler.java")
-            .with_code_hash("impl_hash");
+            .with_code_hash("impl_hash")
+            .with_byte_spans(Some(0), Some(40), None, None, None);
+        impl_fn.start_line = Some(1);
         let key = analysis_cache_key(impl_fn.id, "impl_hash");
         let cache = CfgIncrementalCache {
             index: std::collections::HashMap::from([(
@@ -1466,6 +1585,9 @@ mod overload_cache_tests {
                     stable_key: key,
                     function_id: impl_fn.id,
                     code_hash: "impl_hash".into(),
+                    source_location: crate::analysis::storage::AnalysisSourceLocation::from_node(
+                        &impl_fn,
+                    ),
                     flow_count: 2,
                     vulnerable_count: 1,
                 },

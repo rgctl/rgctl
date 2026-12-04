@@ -1246,14 +1246,17 @@ func Literal() int { return func(Helper func() int) int { return Helper() }(func
             ("TypeSwitch", vec![true, false]),
             ("Literal", vec![true]),
         ] {
-            let calls: Vec<_> = relations
+            let owner_prefix = format!("demo.{owner}");
+            let nested_prefix = format!("demo.{owner}.");
+            let mut calls: Vec<_> = relations
                 .iter()
                 .filter(|r| {
                     r.relation_type == RelationType::Calls
-                        && r.from == format!("demo.{owner}")
+                        && (r.from == owner_prefix || r.from.starts_with(&nested_prefix))
                         && r.to.rsplit('.').next() == Some("Helper")
                 })
                 .collect();
+            calls.sort_by_key(|r| r.call_site_start_byte);
             assert_eq!(
                 calls.iter().map(|r| r.indirect_call).collect::<Vec<_>>(),
                 expected,

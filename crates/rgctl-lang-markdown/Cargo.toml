@@ -16,6 +16,7 @@ toml = "0.8"
 tree-sitter = { workspace = true }
 tree-sitter-md = { version = "0.5.3", default-features = false }
 blake3 = "1"
+unicase = "2.9"
 
 [dev-dependencies]
 pretty_assertions = "1"

@@ -71,17 +71,61 @@ impl CPlugin {
         source: &[u8],
         file_path: &str,
     ) -> Result<Option<Symbol>> {
-        let Some(name) = function_name_from_node(node, source) else {
+        let Some(declarator) = node.child_by_field_name("declarator") else {
             return Ok(None);
         };
+        self.extract_function_declarator(node, declarator, source, file_path, false)
+    }
 
-        let parameters = extract_parameters(node, source)?;
+    pub(crate) fn extract_function_declarations(
+        &self,
+        node: Node,
+        source: &[u8],
+        file_path: &str,
+        symbols: &mut Vec<Symbol>,
+    ) -> Result<()> {
+        let mut cursor = node.walk();
+        let multiple = node
+            .children_by_field_name("declarator", &mut cursor)
+            .count()
+            > 1;
+        for declarator in node.children_by_field_name("declarator", &mut cursor) {
+            if let Some(symbol) =
+                self.extract_function_declarator(node, declarator, source, file_path, multiple)?
+            {
+                symbols.push(symbol);
+            }
+        }
+        Ok(())
+    }
+
+    fn extract_function_declarator(
+        &self,
+        node: Node,
+        declarator: Node,
+        source: &[u8],
+        file_path: &str,
+        individual_span: bool,
+    ) -> Result<Option<Symbol>> {
+        let Some(declaration) = crate::semantics::declarator(declarator) else {
+            return Ok(None);
+        };
+        let Some(function) = declaration.function else {
+            return Ok(None);
+        };
+        let name = declaration.name.utf8_text(source)?.to_owned();
+        let span = if individual_span { declarator } else { node };
+        let parameters = function
+            .child_by_field_name("parameters")
+            .map(|parameters| extract_parameters(parameters, source))
+            .transpose()?
+            .unwrap_or_default();
 
         let mut symbol = Symbol {
             name: name.clone(),
             symbol_type: SymbolType::Function,
             qualified_name: Some(file_qualified_name(file_path, &name)),
-            location: source_location(node, file_path),
+            location: source_location(span, file_path),
             signature: Some(first_line(node, source)),
             return_type: None,
             parameters,
@@ -102,10 +146,14 @@ impl CPlugin {
             },
             ..Default::default()
         };
-        record_symbol_spans(&mut symbol, node, function_name_node(node));
+        record_symbol_spans(&mut symbol, span, Some(declaration.name));
         symbol = rgctl_plugin_helpers::callable_identity::symbol(
             symbol,
-            node,
+            if node.kind() == "function_definition" {
+                node
+            } else {
+                function
+            },
             source,
             rgctl_plugin_helpers::callable_identity::Policy::C,
         );
@@ -232,15 +280,42 @@ impl CPlugin {
         symbols: &[Symbol],
     ) -> Result<Vec<Relation>> {
         let mut relations = Vec::new();
-        walk_calls(
-            root,
-            source,
-            file_path,
-            symbols,
-            C_CALL_KINDS,
-            "c",
-            &mut relations,
-        );
+        let functions: Vec<_> = symbols
+            .iter()
+            .filter(|symbol| symbol.symbol_type == SymbolType::Function)
+            .collect();
+        let index = CallFileIndex::new(file_path, symbols);
+        let mut bindings = LexicalCallTargets::with_semantics(&crate::semantics::SEMANTICS);
+        let mut pending = vec![(root, 0usize)];
+        while let Some((node, depth)) = pending.pop() {
+            if depth > 2048 {
+                continue;
+            }
+            bindings.observe(node, source);
+            if C_CALL_KINDS.contains(&node.kind()) {
+                if let Some(from) = containing_function(node, &functions) {
+                    let start = relations.len();
+                    push_call_relation_from_indexed(
+                        node,
+                        source,
+                        file_path,
+                        symbols,
+                        &index,
+                        from,
+                        "c",
+                        &mut relations,
+                    );
+                    crate::semantics::classify_call(node, source, &mut relations[start..]);
+                }
+            }
+            let base = pending.len();
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                pending.push((child, depth + 1));
+            }
+            pending[base..].reverse();
+        }
+        bindings.apply(file_path, symbols, &mut relations);
         Ok(relations)
     }
 
@@ -266,10 +341,13 @@ impl CPlugin {
             }
 
             match node.kind() {
-                "function_definition" | "declaration" => {
+                "function_definition" => {
                     if let Some(sym) = self.extract_function(node, source, file_path)? {
                         symbols.push(sym);
                     }
+                }
+                "declaration" => {
+                    self.extract_function_declarations(node, source, file_path, symbols)?;
                 }
                 "struct_specifier" => {
                     if struct_name(node, source).is_some() {
@@ -358,6 +436,9 @@ impl CPlugin {
 }
 
 impl LanguagePlugin for CPlugin {
+    fn semantics(&self) -> Option<&'static rgctl_plugin_api::LanguageSemantics> {
+        Some(&crate::semantics::SEMANTICS)
+    }
     fn language_id(&self) -> &str {
         "c"
     }
@@ -407,23 +488,6 @@ impl LanguagePlugin for CPlugin {
     }
 }
 
-fn function_name_from_node(node: Node, source: &[u8]) -> Option<String> {
-    match node.kind() {
-        "function_definition" => {
-            let decl = node.child_by_field_name("declarator")?;
-            name_from_declarator(decl, source)
-        }
-        "declaration" => {
-            // Only function prototypes have a `function_declarator` parameter list;
-            // plain variable declarations (`int x = 0;`) must not become Function symbols.
-            find_parameter_list(node)?;
-            let decl = node.child_by_field_name("declarator")?;
-            name_from_declarator(decl, source)
-        }
-        _ => None,
-    }
-}
-
 /// Whether the function definition / prototype carries the `static` storage
 /// class specifier (internal linkage). No allocation — a boolean scan of
 /// specifier children.
@@ -452,25 +516,9 @@ fn has_static_storage_class(node: Node, source: &[u8]) -> bool {
     false
 }
 
-/// Walk a function/declaration node's declarator chain to its `parameter_list`.
-fn find_parameter_list(node: Node) -> Option<Node> {
-    let mut current = node.child_by_field_name("declarator")?;
-    const MAX_DEPTH: usize = 512;
-    for _ in 0..MAX_DEPTH {
-        if current.kind() == "function_declarator" {
-            return current.child_by_field_name("parameters");
-        }
-        current = current.child_by_field_name("declarator")?;
-    }
-    None
-}
-
 /// F3: typed parameters from `parameter_list` / `parameter_declaration`.
-fn extract_parameters(node: Node, source: &[u8]) -> Result<Vec<Parameter>> {
+fn extract_parameters(params_node: Node, source: &[u8]) -> Result<Vec<Parameter>> {
     let mut parameters = Vec::new();
-    let Some(params_node) = find_parameter_list(node) else {
-        return Ok(parameters);
-    };
 
     let mut cursor = params_node.walk();
     for child in params_node.children(&mut cursor) {
@@ -580,16 +628,6 @@ fn name_from_declarator(root: Node, source: &[u8]) -> Option<String> {
     name_node_from_declarator(root).and_then(|n| n.utf8_text(source).ok().map(str::to_string))
 }
 
-fn function_name_node(node: Node) -> Option<Node> {
-    match node.kind() {
-        "function_definition" | "declaration" => {
-            let decl = node.child_by_field_name("declarator")?;
-            name_node_from_declarator(decl)
-        }
-        _ => None,
-    }
-}
-
 pub(crate) fn struct_name(node: Node, source: &[u8]) -> Option<String> {
     node.child_by_field_name("name")
         .and_then(|n| n.utf8_text(source).ok().map(str::to_string))
@@ -628,7 +666,6 @@ fn first_line(node: Node, source: &[u8]) -> String {
         .trim()
         .to_string()
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

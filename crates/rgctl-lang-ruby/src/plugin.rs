@@ -2,10 +2,10 @@
 
 use crate::single_pass::{extract_all_single_pass, ruby_ast_handlers};
 use rgctl_plugin_api::{
-    AstHandlerTable, ComplexityMetrics, Error, ExtractAllResult, Field, LanguagePlugin, Parameter,
-    RUBY_CALL_KINDS, Relation, RelationType, Result, SourceLocation, Symbol, SymbolType,
-    callee_name, complexity_from_metadata, containing_function, parse_with_pool, ruby_call_callee,
-    walk_calls,
+    AstHandlerTable, CallFileIndex, ComplexityMetrics, Error, ExtractAllResult, Field,
+    LanguagePlugin, Parameter, RUBY_CALL_KINDS, Relation, RelationType, Result, SourceLocation,
+    Symbol, SymbolType, callee_name, complexity_from_metadata, containing_function,
+    parse_with_pool, ruby_call_callee,
 };
 use rgctl_plugin_helpers::{ComplexityCalculator, record_symbol_spans};
 use std::path::Path;
@@ -106,14 +106,6 @@ impl RubyPlugin {
         }
     }
 
-    fn instance_method_qn(type_qn: &str, method: &str) -> String {
-        format!("{type_qn}#{method}")
-    }
-
-    fn class_method_qn(type_qn: &str, method: &str) -> String {
-        format!("{type_qn}.{method}")
-    }
-
     fn extract_parameters(params: Node, source: &[u8]) -> Result<Vec<Parameter>> {
         let mut out = Vec::new();
         let mut c = params.walk();
@@ -171,7 +163,7 @@ impl RubyPlugin {
             .transpose()?
             .unwrap_or_default();
 
-        let (qualified_name, metadata) = if name == "initialize" {
+        let (qualified_name, metadata) = if name == "initialize" && !singleton {
             if let Some(tq) = owner_type_qn {
                 (
                     Some(format!("{tq}.<init>")),
@@ -187,11 +179,7 @@ impl RubyPlugin {
                 )
             }
         } else if let Some(tq) = owner_type_qn {
-            let qn = if singleton {
-                Self::class_method_qn(tq, &name)
-            } else {
-                Self::instance_method_qn(tq, &name)
-            };
+            let qn = crate::semantics::method_name(tq, &name, singleton);
             (
                 Some(qn),
                 serde_json::json!({
@@ -382,7 +370,14 @@ impl RubyPlugin {
                         .and_then(|n| Self::constant_text(n, source))
                         .unwrap_or_default(),
                 );
-                self.walk_type_body(node, source, file_path, scope, Some(type_qn), symbols)?;
+                self.walk_type_body(
+                    node,
+                    source,
+                    file_path,
+                    scope,
+                    (Some(type_qn), false),
+                    symbols,
+                )?;
                 scope.pop();
             }
             "module" => {
@@ -394,14 +389,21 @@ impl RubyPlugin {
                         .and_then(|n| Self::constant_text(n, source))
                         .unwrap_or_default(),
                 );
-                self.walk_type_body(node, source, file_path, scope, Some(type_qn), symbols)?;
+                self.walk_type_body(
+                    node,
+                    source,
+                    file_path,
+                    scope,
+                    (Some(type_qn), false),
+                    symbols,
+                )?;
                 scope.pop();
             }
             "singleton_class" => {
                 let outer = owner_type_qn
                     .clone()
                     .unwrap_or_else(|| Self::join_qn(scope, "Object"));
-                self.walk_type_body(node, source, file_path, scope, Some(outer), symbols)?;
+                self.walk_type_body(node, source, file_path, scope, (Some(outer), true), symbols)?;
             }
             "method" => {
                 symbols.push(self.extract_method(
@@ -449,9 +451,10 @@ impl RubyPlugin {
         source: &[u8],
         file_path: &str,
         scope: &mut Vec<String>,
-        owner_type_qn: Option<String>,
+        method_owner: (Option<String>, bool),
         symbols: &mut Vec<Symbol>,
     ) -> Result<()> {
+        let (owner_type_qn, singleton_body) = method_owner;
         let mut c = type_node.walk();
         for child in type_node.children(&mut c) {
             if child.is_named() {
@@ -460,7 +463,7 @@ impl RubyPlugin {
                     source,
                     file_path,
                     scope,
-                    owner_type_qn.clone(),
+                    (owner_type_qn.clone(), singleton_body),
                     symbols,
                 )?;
             }
@@ -474,9 +477,10 @@ impl RubyPlugin {
         source: &[u8],
         file_path: &str,
         scope: &mut Vec<String>,
-        owner_type_qn: Option<String>,
+        method_owner: (Option<String>, bool),
         symbols: &mut Vec<Symbol>,
     ) -> Result<()> {
+        let (owner_type_qn, singleton_body) = method_owner;
         match node.kind() {
             "body_statement" | "program" => {
                 let mut c = node.walk();
@@ -487,7 +491,7 @@ impl RubyPlugin {
                             source,
                             file_path,
                             scope,
-                            owner_type_qn.clone(),
+                            (owner_type_qn.clone(), singleton_body),
                             symbols,
                         )?;
                     }
@@ -511,7 +515,7 @@ impl RubyPlugin {
                     file_path,
                     scope,
                     owner_type_qn.as_deref(),
-                    node.kind() == "singleton_method",
+                    crate::semantics::singleton_method(node, singleton_body),
                 )?);
             }
             _ => {
@@ -523,7 +527,7 @@ impl RubyPlugin {
                             source,
                             file_path,
                             scope,
-                            owner_type_qn.clone(),
+                            (owner_type_qn.clone(), singleton_body),
                             symbols,
                         )?;
                     }
@@ -627,15 +631,37 @@ impl RubyPlugin {
     ) -> Result<Vec<Relation>> {
         let mut relations = Vec::new();
         let file_path_str = file_path.to_string_lossy();
-        walk_calls(
-            root,
-            source,
-            file_path,
-            symbols,
-            RUBY_CALL_KINDS,
-            "ruby",
-            &mut relations,
-        );
+        let functions: Vec<_> = symbols
+            .iter()
+            .filter(|symbol| symbol.symbol_type == SymbolType::Function)
+            .collect();
+        let index = CallFileIndex::new(file_path, symbols);
+        let receivers = crate::semantics::ReceiverBindings::new(root, source, symbols);
+        let mut pending = vec![(root, 0usize)];
+        while let Some((node, depth)) = pending.pop() {
+            if depth > 2048 {
+                continue;
+            }
+            if RUBY_CALL_KINDS.contains(&node.kind()) {
+                if let Some(from) = containing_function(node, &functions) {
+                    crate::semantics::emit_call(
+                        node,
+                        source,
+                        file_path,
+                        symbols,
+                        &index,
+                        from,
+                        &receivers,
+                        &mut relations,
+                    );
+                }
+            }
+            let mut cursor = node.walk();
+            pending.extend(
+                node.named_children(&mut cursor)
+                    .map(|child| (child, depth + 1)),
+            );
+        }
         self.extract_mixin_and_new_edges(root, source, &file_path_str, symbols, &mut relations)?;
         Ok(relations)
     }
@@ -818,6 +844,9 @@ impl RubyPlugin {
 }
 
 impl LanguagePlugin for RubyPlugin {
+    fn semantics(&self) -> Option<&'static rgctl_plugin_api::LanguageSemantics> {
+        Some(&crate::semantics::SEMANTICS)
+    }
     fn language_id(&self) -> &str {
         "ruby"
     }
@@ -884,7 +913,6 @@ impl LanguagePlugin for RubyPlugin {
         }))
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -27,3 +27,5 @@ pub use plugin::CPlugin;
 pub fn register(registry: &mut LanguageRegistry) {
     registry.register_language_plugin(Arc::new(CPlugin::new().expect("init CPlugin")));
 }
+
+mod semantics;

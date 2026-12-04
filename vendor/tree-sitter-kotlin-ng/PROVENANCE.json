@@ -1,0 +1,26 @@
+{
+  "package": "tree-sitter-kotlin-ng@1.1.0+rgctl.1",
+  "upstream": {
+    "repository": "https://github.com/tree-sitter-grammars/tree-sitter-kotlin",
+    "commit": "77dd60ea0a9003ce062c9728a513ffe1aaff8c82",
+    "version": "1.1.0",
+    "license": "MIT",
+    "license_url": "https://raw.githubusercontent.com/tree-sitter-grammars/tree-sitter-kotlin/77dd60ea0a9003ce062c9728a513ffe1aaff8c82/LICENSE"
+  },
+  "correction": {
+    "upstream_pr": "https://github.com/tree-sitter-grammars/tree-sitter-kotlin/pull/11",
+    "pr_head": "dbefdc7727b0fa8981749d519e725f7033f2d4c9",
+    "description": "Return an existing class-member terminator token before } in the no-newline branch. No sibling-member or runtime changes."
+  },
+  "abi": 14,
+  "regeneration": "None; existing generated parser, grammar.json and node-types copied exactly.",
+  "unchanged_source_sha256": {
+    "src/parser.c": "9ff65161845b9e9c9d62c12e9a4e4b8d8628bdc31c681ec7e6b4bd3bd6444cb3",
+    "src/node-types.json": "0f21509031ad37902dc05d5828f178fed3545c466ffcf38ef30d969cb64e8e9d",
+    "src/grammar.json": "c795af096c42fef46ca242a7d1eee1830e2d95fe462ccacefe04cda91885822a",
+    "grammar.js": "1f6260635f96071fe1a164a3acbdaaf9d670dc2b35766e438c91f58ed2d50a7f"
+  },
+  "scanner_before_sha256": "164c2bb928d23765ed38c3a322deaef9b52d6e147cec7cdf45add90d4fa6101c",
+  "scanner_after_sha256": "b47f8be9b153714d27d4174031e92c3cc10f89d0815cb23b79e5bbe413c8bc6c",
+  "tests": "Production-only vendor: no upstream corpus, unit tests or doctests."
+}
