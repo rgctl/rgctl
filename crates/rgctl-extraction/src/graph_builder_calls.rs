@@ -71,14 +71,17 @@ impl GraphBuilder {
         local: bool,
         free_only: bool,
     ) -> Option<Uuid> {
-        let eligible = |id: &Uuid| {
-            self.call_candidate_eligible(id, relation)
-                && (!free_only || !self.member_method_ids.contains(id))
-        };
         // Language and binding eligibility precede locality and uniqueness.
         let rel_file = self.lookup_file_id(&relation.location.file);
         let same_file =
             |id: &Uuid| rel_file.is_some_and(|rf| self.symbol_files.get(id) == Some(&rf));
+        let eligible = |id: &Uuid| {
+            self.call_candidate_eligible(id, relation)
+                && (!free_only || !self.member_method_ids.contains(id))
+                // Exact lexical evidence identifies a declaration in the
+                // proving file, even when another file repeats its native QName.
+                && (!relation.lexical_callable_target || same_file(id))
+        };
         let local = local && ids.iter().any(|id| eligible(id) && same_file(id));
         let eligible = |id: &Uuid| eligible(id) && (!local || same_file(id));
         if let Some(selected) = self.select_signature_candidate(ids, relation, eligible) {

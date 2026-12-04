@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
 pub(crate) static SEMANTICS: LanguageSemantics = LanguageSemantics {
-    version: 6,
+    version: 8,
     dispatch_policy: rgctl_plugin_api::DispatchPolicy::RightmostMixins,
     ..LanguageSemantics::new("scala", CallNamespace::Values, true, observe_bindings)
 };
@@ -298,6 +298,13 @@ impl SourceNamespaces {
             let type_node = node.child_by_field_name("type").or_else(|| {
                 node.child_by_field_name("value")
                     .filter(|value| value.kind() == "instance_expression")
+                    // An inferred anonymous subclass has its own member
+                    // contracts; its parent spelling alone is not the target.
+                    .filter(|value| {
+                        !value
+                            .named_children(&mut value.walk())
+                            .any(|child| child.kind() == "template_body")
+                    })
                     .and_then(|inst| {
                         inst.child_by_field_name("type")
                             .or_else(|| inst.named_child(0))

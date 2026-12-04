@@ -11,7 +11,7 @@ use std::{
 use tree_sitter::Node;
 
 pub(crate) static SEMANTICS: LanguageSemantics = LanguageSemantics {
-    version: 4,
+    version: 6,
     dispatch_policy: rgctl_plugin_api::DispatchPolicy::RubyModules,
     ..LanguageSemantics::new(
         "ruby",
@@ -133,9 +133,14 @@ impl ReceiverBindings {
                 if depth > 2048 {
                     continue;
                 }
-                if matches!(cur.kind(), "assignment" | "operator_assignment")
-                    && let Some(left) = cur.child_by_field_name("left")
-                {
+                let binding = match cur.kind() {
+                    "assignment" | "operator_assignment" => cur.child_by_field_name("left"),
+                    // Ruby for-loop patterns rebind locals in the enclosing
+                    // scope even without an assignment node in the body.
+                    "for" => cur.child_by_field_name("pattern"),
+                    _ => None,
+                };
+                if let Some(left) = binding {
                     let mut lefts = vec![(left, 0usize)];
                     while let Some((lhs, ldepth)) = lefts.pop() {
                         if ldepth > 2048 {
