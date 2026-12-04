@@ -1,0 +1,43 @@
+{
+  "activation": [
+    ["candidate_execution_path", "Spawn", "AsyncTarget"],
+    ["candidate_execution_path", "Later", "DeferredTarget"]
+  ],
+  "callable_storage": [
+    ["candidate_execution_path", "Dispatch", "Make.func1"],
+    ["candidate_execution_path", "Make.func1", "Worker.Run"]
+  ],
+  "callback": [
+    ["candidate_execution_path", "Invoke", "Target"]
+  ],
+  "embedded_interface": [
+    ["contract_candidate_path", "Service.Run", "A.Run"],
+    ["contract_candidate_path", "Service.Run", "B.Run"],
+    ["candidate_execution_path", "Invoke", "A.Run"],
+    ["candidate_execution_path", "Invoke", "B.Run"]
+  ],
+  "external_callback": [
+    ["candidate_execution_path", "Invoke", "ReturnedTarget"]
+  ],
+  "included_dependency": [
+    ["candidate_execution_path", "Invoke", "ReturnedTarget"],
+    ["candidate_execution_path", "DependencyInvoke", "Target"]
+  ],
+  "named_type": [
+    ["implements", "Token", "Store"],
+    ["contract_candidate_path", "Store.Save", "Token.Save"],
+    ["candidate_execution_path", "Invoke", "Token.Save"]
+  ],
+  "reflection": [
+    ["candidate_execution_path", "Invoke", "SQLStore.Save"]
+  ],
+  "reflection_dynamic": [
+    ["candidate_execution_path", "ByName", "SQLStore.Load"],
+    ["candidate_execution_path", "ByName", "SQLStore.Save"]
+  ],
+  "split_interface": [
+    ["implements", "SQLStore", "Store"],
+    ["contract_candidate_path", "Store.Save", "SQLStore.Save"],
+    ["candidate_execution_path", "Invoke", "SQLStore.Save"]
+  ]
+}
