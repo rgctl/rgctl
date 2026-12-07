@@ -1,4 +1,4 @@
-//! C extraction-depth GQL gates on `rgctl-tests/ecommerce-c`.
+//! C extraction-depth contracts on `rgctl-tests/ecommerce-c`.
 //!
 //! ```bash
 //! cargo build --release -p rgctl
@@ -40,33 +40,32 @@ fn ensure_discovered() {
     });
 }
 
-fn gql(repo: &Path, query: &str) -> Value {
+fn query_json(repo: &Path, args: &[&str]) -> Value {
     let out = Command::new(bin())
-        .args(["-f", "json", "gql", query])
+        .args(["-f", "json"])
+        .args(args)
         .current_dir(repo)
         .output()
-        .expect("gql");
+        .expect("structured query");
     assert!(
         out.status.success(),
-        "gql failed: {}\n{}",
-        query,
+        "query failed: {args:?}\n{}",
         String::from_utf8_lossy(&out.stderr)
     );
     serde_json::from_slice(&out.stdout).expect("json")
 }
 
 fn edge_count(repo: &Path, rel: &str) -> usize {
-    let q = format!("MATCH (a)-[:{rel}]->(b) RETURN a,b LIMIT 10000");
-    gql(repo, &q)
-        .get("count")
+    query_json(repo, &["relations", "--edge", rel])
+        .get("total")
         .and_then(|c| c.as_u64())
-        .unwrap_or(0) as usize
+        .expect("edge total") as usize
 }
 
 #[test]
 fn c_ecommerce_calls_at_least_40() {
     ensure_discovered();
-    let n = edge_count(&repo(), "CALLS");
+    let n = edge_count(&repo(), "calls");
     assert!(
         n >= 40,
         "expected >= 40 CALLS on ecommerce-c (baseline ~25), got {n}"
@@ -76,30 +75,39 @@ fn c_ecommerce_calls_at_least_40() {
 #[test]
 fn c_ecommerce_import_graph_normalized() {
     ensure_discovered();
-    let data = gql(
-        &repo(),
-        "MATCH (n:Import) WHERE n.file_path LIKE '*.c' RETURN n LIMIT 10",
-    );
-    let count = data.get("count").and_then(|c| c.as_u64()).unwrap_or(0);
-    assert!(
-        count > 0,
-        "expected Import nodes from .c files, got {count}"
-    );
-    let rows = data
-        .get("rows")
-        .and_then(|r| r.as_array())
-        .cloned()
-        .unwrap_or_default();
-    for row in rows {
-        let name = row
-            .get("name")
-            .or_else(|| row.get("properties"))
-            .and_then(|p| p.get("name"))
-            .and_then(|n| n.as_str())
-            .unwrap_or("");
-        assert!(
-            !name.contains('#') && !name.contains('<') && !name.contains('>'),
-            "include path should be normalized, got {name:?}"
-        );
-    }
+    use rgctl_graph::{
+        SnapshotNodeStore,
+        schema::{EdgeType, NodeType},
+    };
+
+    let store = SnapshotNodeStore::open(&repo().join(".rgctl/graph.snapshot.bin")).unwrap();
+    let mut source_includes = 0;
+    store
+        .for_each_edge(|from, to, kind| {
+            if kind != EdgeType::Uses {
+                return Ok(());
+            }
+            let source = store.get_node(from)?.expect("Uses source");
+            let target = store.get_node(to)?.expect("Uses target");
+            if source.node_type != NodeType::File
+                || !source
+                    .file_path
+                    .as_deref()
+                    .is_some_and(|file| file.ends_with(".c"))
+                || target.node_type != NodeType::Import
+            {
+                return Ok(());
+            }
+            source_includes += 1;
+            // A pooled reference has many source files; ownership is on Uses edges.
+            assert!(target.file_path.is_none());
+            let name = target.name.as_str();
+            assert!(
+                !name.is_empty() && !name.contains(['#', '<', '>']),
+                "include path should be normalized, got {name:?}"
+            );
+            Ok(())
+        })
+        .unwrap();
+    assert!(source_includes > 0, "expected .c File→Uses→Import edges");
 }

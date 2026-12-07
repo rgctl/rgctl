@@ -443,17 +443,21 @@ fn pr_check_calendar_grace_warns_by_default() {
     let tmp = setup_pr_repo(6, 6);
     let repo = tmp.path();
     let policy = repo.join("policy.json");
+    // Keep this CLI case inside grace on any date. Exact date boundaries are
+    // covered by calendar_policy's tests with an explicitly supplied clock.
+    let grace_days = rgctl_analysis::calendar_policy::system_today_days() + 90;
     fs::write(
         &policy,
-        r#"{
+        serde_json::to_vec_pretty(&serde_json::json!({
           "max_impact_nodes": 5,
           "scope": { "new_violations_only": false },
           "temporal": {
-            "effective_from": "2026-09-01",
-            "grace_period_days": 90,
+            "effective_from": "1970-01-01",
+            "grace_period_days": grace_days,
             "severity_during_grace": "warn"
           }
-        }"#,
+        }))
+        .unwrap(),
     )
     .unwrap();
 

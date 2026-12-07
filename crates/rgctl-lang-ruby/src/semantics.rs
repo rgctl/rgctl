@@ -11,7 +11,7 @@ use std::{
 use tree_sitter::Node;
 
 pub(crate) static SEMANTICS: LanguageSemantics = LanguageSemantics {
-    version: 6,
+    version: 7,
     dispatch_policy: rgctl_plugin_api::DispatchPolicy::RubyModules,
     ..LanguageSemantics::new(
         "ruby",

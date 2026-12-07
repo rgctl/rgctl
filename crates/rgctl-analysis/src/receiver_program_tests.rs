@@ -6,7 +6,10 @@ use rgctl_graph::{
     backend::{GraphBackend, MemoryBackend},
     schema::{Edge, EdgeType, Node, NodeType},
 };
-fn name(cfg: &crate::cfg::ControlFlowGraph, mut id: ExpressionId) -> Option<&str> {
+fn receiver_program_operand_label(
+    cfg: &crate::cfg::ControlFlowGraph,
+    mut id: ExpressionId,
+) -> Option<&str> {
     for _ in 0..32 {
         match cfg.operands.expressions.get(id.0 as usize)?.kind {
             ExpressionKind::Name(n) | ExpressionKind::Member(n) => {
@@ -18,7 +21,7 @@ fn name(cfg: &crate::cfg::ControlFlowGraph, mut id: ExpressionId) -> Option<&str
     }
     None
 }
-fn analyze(
+fn analyze_receiver_program_fixture(
     language: &str,
     source: &str,
     names: &[&str],
@@ -48,13 +51,17 @@ fn analyze(
                         function,
                         expression: c.result,
                     },
-                    type_id: Uuid::from_u128(if name(cfg, c.callee) == Some("X") {
-                        100
-                    } else {
-                        101
-                    }),
+                    type_id: Uuid::from_u128(
+                        if receiver_program_operand_label(cfg, c.callee) == Some("X") {
+                            100
+                        } else {
+                            101
+                        },
+                    ),
                 });
-            } else if let Some(&callee) = name(cfg, c.callee).and_then(|n| ids.get(n)) {
+            } else if let Some(&callee) =
+                receiver_program_operand_label(cfg, c.callee).and_then(|n| ids.get(n))
+            {
                 targets.push(InvocationTarget {
                     call: CallRef {
                         caller: function,
@@ -75,11 +82,13 @@ fn analyze(
                         function,
                         expression: ExpressionId(i as u32),
                     },
-                    type_id: Uuid::from_u128(if name(cfg, head) == Some("X") {
-                        100
-                    } else {
-                        101
-                    }),
+                    type_id: Uuid::from_u128(
+                        if receiver_program_operand_label(cfg, head) == Some("X") {
+                            100
+                        } else {
+                            101
+                        },
+                    ),
                 });
             }
         }
@@ -111,7 +120,7 @@ fn types(
         .receivers
         .iter()
         .filter(|r| {
-            name(
+            receiver_program_operand_label(
                 &icfg.function_cfgs[&r.call.caller],
                 icfg.function_cfgs[&r.call.caller].operands.calls[r.call.site.0 as usize].callee,
             ) == Some(method)
@@ -138,7 +147,7 @@ fn arguments_returns_and_generic_forwarding_are_complete_for_three_languages() {
             vec!["consume", "forward", "make", "exercise"],
         ),
     ] {
-        let (cfg, result) = analyze(
+        let (cfg, result) = analyze_receiver_program_fixture(
             language,
             source,
             &names,
@@ -179,7 +188,13 @@ fn conditional_return_alternatives_are_all_retained() {
             "package sample\nfunc make(flag bool)Y{if flag{return W{}};return X{}}\nfunc exercise()int{return make(true).Execute()}",
         ),
     ] {
-        let (cfg, r) = analyze(language, source, &["make", "exercise"], &["make"], 100_000);
+        let (cfg, r) = analyze_receiver_program_fixture(
+            language,
+            source,
+            &["make", "exercise"],
+            &["make"],
+            100_000,
+        );
         assert_eq!(
             types(
                 &cfg,
@@ -194,7 +209,13 @@ fn conditional_return_alternatives_are_all_retained() {
             "{language}: {r:?}"
         );
         let source = source.replace("new X()", "new W()").replace("X{}", "W{}");
-        let (cfg, r) = analyze(language, &source, &["make", "exercise"], &["make"], 100_000);
+        let (cfg, r) = analyze_receiver_program_fixture(
+            language,
+            &source,
+            &["make", "exercise"],
+            &["make"],
+            100_000,
+        );
         assert_eq!(
             types(
                 &cfg,
@@ -213,7 +234,7 @@ fn conditional_return_alternatives_are_all_retained() {
 #[test]
 fn shared_formals_merge_both_callers_and_open_formals_never_qualify() {
     let source = "class App{static int consume(Y value){return value.execute();}static int exercise(){return consume(new W());}static int other(){return consume(new X());}}";
-    let (cfg, r) = analyze(
+    let (cfg, r) = analyze_receiver_program_fixture(
         "java",
         source,
         &["consume", "exercise", "other"],
@@ -224,7 +245,7 @@ fn shared_formals_merge_both_callers_and_open_formals_never_qualify() {
         types(&cfg, &r, "execute"),
         vec![vec![Uuid::from_u128(100), Uuid::from_u128(101)]]
     );
-    let (cfg, r) = analyze(
+    let (cfg, r) = analyze_receiver_program_fixture(
         "java",
         source,
         &["consume", "exercise", "other"],
@@ -239,10 +260,16 @@ fn unknown_returns_recursion_and_limits_keep_broad_dispatch() {
         "class App{static Y make(Y unknown,boolean flag){return flag?new W():unknown;}static int exercise(Y unknown){return make(unknown,true).execute();}}",
         "class App{static Y make(){return make();}static int exercise(){return make().execute();}}",
     ] {
-        let (cfg, r) = analyze("java", source, &["make", "exercise"], &["make"], 100_000);
+        let (cfg, r) = analyze_receiver_program_fixture(
+            "java",
+            source,
+            &["make", "exercise"],
+            &["make"],
+            100_000,
+        );
         assert!(types(&cfg, &r, "execute").is_empty(), "{r:?}");
     }
-    let (_, r) = analyze(
+    let (_, r) = analyze_receiver_program_fixture(
         "java",
         "class App{static Y make(){return new W();}static int exercise(){return make().execute();}}",
         &["make", "exercise"],

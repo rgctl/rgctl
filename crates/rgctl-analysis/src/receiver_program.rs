@@ -47,6 +47,30 @@ pub struct ReceiverProgramResult {
     /// Global budget exhausted. No exclusions are returned in that case.
     pub limited: bool,
 }
+/// Producer visits may consume the last step successfully. Only an attempted
+/// visit beyond the budget invalidates all results from the query.
+pub(crate) struct ReceiverStepBudget {
+    remaining: usize,
+    pub(crate) exhausted: bool,
+}
+impl ReceiverStepBudget {
+    pub(crate) fn new(remaining: usize) -> Self {
+        Self {
+            remaining,
+            exhausted: false,
+        }
+    }
+
+    pub(crate) fn charge(&mut self) -> Option<()> {
+        let Some(remaining) = self.remaining.checked_sub(1) else {
+            self.exhausted = true;
+            return None;
+        };
+        self.remaining = remaining;
+        Some(())
+    }
+}
+
 struct State {
     incoming: HashMap<ValueRef, Vec<ValueRef>>,
     exact: HashMap<ValueRef, Vec<Uuid>>,
@@ -60,7 +84,7 @@ impl State {
         &self,
         icfg: &C,
         receiver: ValueRef,
-        remaining: &mut usize,
+        budget: &mut ReceiverStepBudget,
     ) -> Option<(Vec<Uuid>, Vec<ValueRef>)> {
         let mut pending = vec![(receiver, false)];
         let mut active = HashSet::new();
@@ -68,7 +92,7 @@ impl State {
         let mut types = HashSet::new();
         let mut allocations = HashSet::new();
         while let Some((value, exit)) = pending.pop() {
-            *remaining = remaining.checked_sub(1)?;
+            budget.charge()?;
             if exit {
                 active.remove(&value);
                 done.insert(value);
@@ -308,7 +332,7 @@ pub fn closed_program_receivers<C: InterproceduralCfgAccess + ?Sized>(
         out.limited = true;
         return out;
     }
-    let mut remaining = limits.max_steps;
+    let mut budget = ReceiverStepBudget::new(limits.max_steps);
     for &caller in &functions {
         let Some(cfg) = icfg.get_cfg(caller) else {
             continue;
@@ -321,7 +345,7 @@ pub fn closed_program_receivers<C: InterproceduralCfgAccess + ?Sized>(
                         function: caller,
                         expression: receiver,
                     },
-                    &mut remaining,
+                    &mut budget,
                 )
             {
                 out.receivers.push(ProgramClosedReceiver {
@@ -333,7 +357,7 @@ pub fn closed_program_receivers<C: InterproceduralCfgAccess + ?Sized>(
                     allocations,
                 });
             }
-            if remaining == 0 {
+            if budget.exhausted {
                 out.receivers.clear();
                 out.limited = true;
                 return out;

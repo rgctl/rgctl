@@ -3,8 +3,8 @@
 use crate::single_pass::{extract_all_single_pass, ruby_ast_handlers};
 use rgctl_plugin_api::{
     AstHandlerTable, CallFileIndex, ComplexityMetrics, Error, ExtractAllResult, Field,
-    LanguagePlugin, Parameter, RUBY_CALL_KINDS, Relation, RelationType, Result, SourceLocation,
-    Symbol, SymbolType, callee_name, complexity_from_metadata, containing_function,
+    HeritageKind, LanguagePlugin, Parameter, RUBY_CALL_KINDS, Relation, RelationType, Result,
+    SourceLocation, Symbol, SymbolType, callee_name, complexity_from_metadata, containing_function,
     parse_with_pool, ruby_call_callee,
 };
 use rgctl_plugin_helpers::{ComplexityCalculator, record_symbol_spans};
@@ -733,10 +733,8 @@ impl RubyPlugin {
                                         to: mod_name.clone(),
                                         relation_type: RelationType::Extends,
                                         location: Self::loc(node, file_path),
-                                        metadata: serde_json::json!({
-                                            "language": "ruby",
-                                            "mixin": callee,
-                                        }),
+                                        language: Some("ruby".into()),
+                                        heritage_kind: Some(HeritageKind::Mixin),
                                         to_qualified_hint: Some(mod_name),
                                         to_type_hint: None,
                                         ..Default::default()

@@ -10,7 +10,7 @@ use crate::{
     operands::*,
     pdg::ProgramDependenceGraph,
     receiver_closure::ResolvedConstruction,
-    receiver_program::ProgramClosedReceiver,
+    receiver_program::{ProgramClosedReceiver, ReceiverStepBudget},
     value_origins::OriginLimits,
 };
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -36,6 +36,9 @@ pub struct ContextReceiverProgram {
 }
 impl ContextReceiverProgram {
     /// `roots` must be exactly resolved allocations, not possible-origin seeds.
+    /// Native result syntax and function membership are checked here; canonical
+    /// class identity remains the resolver's premise, including Python class
+    /// calls, whose syntax alone cannot distinguish construction from a factory.
     /// `targets` must enumerate every possible target of each admitted direct
     /// invocation. Unresolved and indirect calls must not be represented as a
     /// complete singleton merely because one possible target was found.
@@ -129,6 +132,41 @@ impl ContextReceiverProgram {
             }
         }
         for root in roots {
+            if sorted_functions
+                .binary_search(&root.value.function)
+                .is_err()
+            {
+                continue;
+            }
+            let Some(cfg) = icfg.get_cfg(root.value.function) else {
+                continue;
+            };
+            let Some(expression) = cfg
+                .operands
+                .expressions
+                .get(root.value.expression.0 as usize)
+            else {
+                continue;
+            };
+            // Require an exact native allocation result (or a resolver-qualified
+            // Python class call), never an arbitrary read carrying a type seed.
+            let nominal = match expression.kind {
+                ExpressionKind::CallResult(site) => {
+                    cfg.operands.calls.get(site.0 as usize).is_some_and(|call| {
+                        let construction = call.kind == InvocationKind::Construction
+                            || (cfg.operands.language == OperandLanguage::Python
+                                && call.kind == InvocationKind::Call);
+                        construction
+                            && call.receiver.is_none()
+                            && call.result == root.value.expression
+                    })
+                }
+                ExpressionKind::Construction(_) => cfg.operands.language == OperandLanguage::Go,
+                _ => false,
+            };
+            if !nominal {
+                continue;
+            }
             out.roots
                 .entry(root.value)
                 .or_default()
@@ -216,7 +254,7 @@ impl ContextReceiverProgram {
         let Some(cfg) = icfg.get_cfg(function) else {
             return vec![];
         };
-        let mut remaining = max_steps;
+        let mut budget = ReceiverStepBudget::new(max_steps);
         let mut out = Vec::new();
         let mut memo: ProducerMemo = HashMap::new();
         for (site, call) in cfg.operands.calls.iter().enumerate() {
@@ -230,7 +268,7 @@ impl ContextReceiverProgram {
                     expression: receiver,
                 },
                 context,
-                &mut remaining,
+                &mut budget,
                 &mut memo,
             ) {
                 if !types.is_empty() {
@@ -248,7 +286,7 @@ impl ContextReceiverProgram {
                     });
                 }
             }
-            if remaining == 0 {
+            if budget.exhausted {
                 return vec![];
             }
         }
@@ -259,7 +297,7 @@ impl ContextReceiverProgram {
         icfg: &C,
         start_value: ValueRef,
         start_context: &[InvocationTarget],
-        remaining: &mut usize,
+        budget: &mut ReceiverStepBudget,
         memo: &mut ProducerMemo,
     ) -> Option<ProducerResult> {
         struct Frame {
@@ -280,7 +318,7 @@ impl ContextReceiverProgram {
                 if let Some(cached) = memo.get(&key) {
                     completed = Some(cached.clone());
                 } else {
-                    *remaining = remaining.checked_sub(1)?;
+                    budget.charge()?;
                     if key.1.len() > 32
                         || active.len() > 256
                         || self.bad_functions.contains(&key.0.function)

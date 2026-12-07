@@ -59,6 +59,48 @@ fn run_rgctl(repo: &Path, args: &[&str]) -> std::process::Output {
     cmd.output().expect("spawn rgctl")
 }
 
+fn called_order_service_process_id(repo: &Path) -> String {
+    let output = run_rgctl(
+        repo,
+        &[
+            "-f",
+            "json",
+            "find",
+            "process",
+            "--exact",
+            "--type",
+            "function",
+            "--file",
+            "OrderService.java",
+        ],
+    );
+    assert!(output.status.success(), "overload lookup failed");
+    let data: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let declarations = data["entities"].as_array().expect("overload declarations");
+    assert_eq!(
+        declarations.len(),
+        2,
+        "both overloads must survive extraction"
+    );
+    assert!(declarations.iter().any(|entity| {
+        entity["signature"]
+            .as_str()
+            .is_some_and(|signature| signature.contains("process()"))
+    }));
+    let called = declarations
+        .iter()
+        .find(|entity| {
+            entity["signature"]
+                .as_str()
+                .is_some_and(|signature| signature.contains("process(String orderId)"))
+        })
+        .expect("String overload called by OrderController");
+    called["id"]
+        .as_str()
+        .expect("exact overload UUID")
+        .to_owned()
+}
+
 #[test]
 fn discover_json_emits_telemetry_on_stdout() {
     let dir = materialize_fixture();
@@ -155,6 +197,7 @@ fn blast_radius_json_exit_zero_after_discover() {
 
     let discover = run_rgctl(repo, &["discover", ".", "--languages", "java,rust"]);
     assert!(discover.status.success(), "discover setup failed");
+    let process_id = called_order_service_process_id(repo);
 
     let output = run_rgctl(
         repo,
@@ -162,7 +205,7 @@ fn blast_radius_json_exit_zero_after_discover() {
             "-f",
             "json",
             "blast-radius",
-            "process",
+            &process_id,
             "--class",
             "OrderService",
         ],
@@ -206,6 +249,7 @@ fn blast_radius_policy_violation_fails_closed_with_exit_one() {
 
     let discover = run_rgctl(repo, &["discover", ".", "--languages", "java,rust"]);
     assert!(discover.status.success(), "discover setup failed");
+    let process_id = called_order_service_process_id(repo);
 
     let policy_path = repo.join("strict_policy.json");
     fs::write(&policy_path, r#"{"max_impact_nodes": 0}"#).expect("write policy file");
@@ -216,7 +260,7 @@ fn blast_radius_policy_violation_fails_closed_with_exit_one() {
             "-f",
             "json",
             "blast-radius",
-            "process",
+            &process_id,
             "--class",
             "OrderService",
             "--policy-file",

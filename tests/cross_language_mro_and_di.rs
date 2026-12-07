@@ -306,6 +306,58 @@ end
 }
 
 #[test]
+fn ruby_mixin_order_follows_declarations_and_keeps_class_methods_first() {
+    for keyword in ["include", "prepend"] {
+        let tmp = TempDir::new().unwrap();
+        let repo = tmp.path();
+        write(
+            repo,
+            "mixins.rb",
+            &format!(
+                r#"
+module First
+  def ping
+  end
+end
+module Second
+  def ping
+  end
+end
+class Svc
+  {keyword} Second
+  {keyword} First
+  def go
+    ping()
+  end
+end
+class Own
+  include First
+  include Second
+  def ping
+  end
+  def go
+    ping()
+  end
+end
+"#
+            ),
+        );
+        discover(repo, "ruby");
+        let view = load_view(repo);
+        assert_eq!(
+            calls_targets(&view, "Svc#go"),
+            BTreeSet::from(["First#ping".to_string()]),
+            "{keyword}: last module must win without an edge to the other module"
+        );
+        assert_eq!(
+            calls_targets(&view, "Own#go"),
+            BTreeSet::from(["Own#ping".to_string()]),
+            "included modules must not displace a class's own method"
+        );
+    }
+}
+
+#[test]
 fn rust_inherent_over_trait_and_turbofish_helper() {
     let tmp = TempDir::new().unwrap();
     let repo = tmp.path();
