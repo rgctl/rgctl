@@ -362,18 +362,6 @@ impl GraphBuilder {
             return;
         }
         if let Some(binding) = binding_id {
-            if relation.language_str() == Some("go")
-                && relation.import_call.as_ref().is_some_and(|call| {
-                    call.member.as_deref() == Some("MakeFunc")
-                        && self
-                            .lookup_file_id(&relation.location.file)
-                            .and_then(|file| self.source_imports.get(&file))
-                            .and_then(|entries| entries.get(&call.binding_start))
-                            .is_some_and(|entry| entry.fact.target.as_ref() == "reflect")
-                })
-            {
-                self.register_go_reflect_adapter(&relation.location.file);
-            }
             self.add_edge(from, binding, EdgeType::Uses);
         }
         if let Some(to) = to_id {

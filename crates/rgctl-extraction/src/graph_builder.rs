@@ -188,10 +188,9 @@ type GoBodiesAtOffset = SmallVec<[(Box<str>, Uuid); 1]>;
 /// Builds graph nodes and edges from extracted data.
 #[derive(Default)]
 pub struct GraphBuilder {
-    go_adapter_files: FxHashSet<u32>,
+    has_go_types: bool,
     go_aliases: Vec<(Uuid, u32, Box<str>)>,
     go_body_offsets: FxHashMap<(u32, u32), GoBodiesAtOffset>,
-    go_value_sets: FxHashMap<go_values::Arity, Uuid>,
     symbol_index: FxHashMap<(u32, Box<str>, NodeType), Uuid>,
     /// First callable `(signature_hash, line_span)` keyed by first node `Uuid`
     /// for non-discriminated `symbol_index` keys (zero duplicate key `String` clones).
@@ -683,9 +682,6 @@ impl GraphBuilder {
     }
 
     fn record_tracker_mapping(&mut self, node: &Node) {
-        if node.node_type == NodeType::CallableSet {
-            return; // Shared across files and incremental revisions.
-        }
         if self.active_tracker_key.is_some() {
             self.active_tracker_ids.push(node.id);
             return;
@@ -1159,8 +1155,8 @@ impl GraphBuilder {
                 .or_default()
                 .push((symbol.name.as_str().into(), id));
         }
-        if node_type == NodeType::Function && symbol.language_str() == Some("go") {
-            self.index_go_value(symbol, id);
+        if symbol.language_str() == Some("go") && node_type == NodeType::Interface {
+            self.has_go_types = true;
         }
         if node_type == NodeType::Function
             && let Some(receiver) = symbol.extension_receiver_type.as_deref()
@@ -2598,13 +2594,6 @@ impl GraphBuilder {
         signature_call: bool,
         mut runtime_stub_qns: Option<&mut FxHashSet<String>>,
     ) -> Result<()> {
-        if let Some(signature) = relation.call_signature.as_deref()
-            && let Some(value_call) = signature.go_value_call.as_deref()
-            && let Some(caller) = from_id
-            && (relation.dispatch.is_none() || to_id.is_none())
-        {
-            self.add_go_value_call(caller, relation, value_call);
-        }
         if relation.relation_type == RelationType::Extends
             && relation.language_str() == Some("go")
             && relation.to.contains('.')
@@ -2925,7 +2914,7 @@ impl GraphBuilder {
     pub fn emit_mro_overrides(&mut self) {
         self.resolve_go_aliases();
         self.prepare_dispatch();
-        if !self.go_value_sets.is_empty() {
+        if self.has_go_types {
             let packages = self.go_package_ids();
             let sets = self.override_resolver.go_method_sets(|owner| {
                 self.symbol_files
