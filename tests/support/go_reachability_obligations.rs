@@ -569,6 +569,44 @@ mod witnesses {
     }
 
     #[test]
+    fn build_union_preserves_alternative_method_bodies() {
+        let fixture = copy_fixture("witnesses/union");
+        fs::write(
+            fixture.path().join("alpha.go"),
+            "//go:build alpha\n\npackage main\ntype W struct{}\nfunc (W) M() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            fixture.path().join("method.go"),
+            "//go:build !alpha\n\npackage main\nfunc (W) M() {}\n",
+        )
+        .unwrap();
+        let view = discover(fixture.path());
+        let contract = view.endpoint("Contract", false).unwrap();
+        let member = view.endpoint("Contract.M", true).unwrap();
+        let owners: Vec<_> = view
+            .nodes
+            .values()
+            .filter(|n| n.name.as_str() == "W")
+            .collect();
+        let bodies: Vec<_> = view
+            .nodes
+            .values()
+            .filter(|n| n.name.as_str() == "M" && n.id != member)
+            .collect();
+        assert_eq!((owners.len(), bodies.len()), (2, 2));
+        for owner in owners {
+            assert!(
+                view.edges
+                    .contains(&(owner.id, contract, EdgeType::Implements))
+            );
+        }
+        for body in bodies {
+            assert!(view.edges.contains(&(body.id, member, EdgeType::Overrides)));
+        }
+    }
+
+    #[test]
     fn build_union_keeps_each_implementation() {
         for omit in [Some("alpha.go"), Some("other.go"), None] {
             let fixture = copy_fixture("witnesses/union");
