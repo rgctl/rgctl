@@ -1,5 +1,5 @@
 {
-  "grammar": "tree-sitter-puppet@1.3.0",
+  "grammar": "tree-sitter-puppet@1.3.0+rgctl.1",
   "handlers": {
     "array": "Literal",
     "array_type": "SkipTypeToken",

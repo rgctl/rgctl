@@ -22,3 +22,5 @@ pub fn register(registry: &mut LanguageRegistry) {
         JavaScriptPlugin::new().expect("init JavaScriptPlugin"),
     ));
 }
+
+mod semantics;

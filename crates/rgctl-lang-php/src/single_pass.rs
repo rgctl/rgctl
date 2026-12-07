@@ -147,7 +147,8 @@ pub fn extract_all_single_pass(
     let dispatch = php_dispatch();
 
     let mut ctx = SinglePassCtx::new(dispatch);
-    let mut lexical_targets = rgctl_plugin_api::LexicalCallTargets::new("php");
+    let mut lexical_targets =
+        rgctl_plugin_api::LexicalCallTargets::with_semantics(&crate::semantics::SEMANTICS);
     let mut relations = Vec::new();
     let mut pending_calls: Vec<PendingCall<'_>> = Vec::new();
     let mut namespace: Option<String> = None;
@@ -239,14 +240,16 @@ pub fn extract_all_single_pass(
                         )?;
                     }
                     "method_declaration" => {
-                        // Prior extract only pulled methods from `class_declaration` bodies
-                        // (not interface/trait/enum) plus orphan methods with no enclosing class.
-                        // Methods inside `anonymous_class` are already extracted by
+                        // Include named type members, including bodiless interface
+                        // declarations. Methods inside anonymous classes are extracted by
                         // `extract_embedded_symbols` -> `walk_anonymous_classes` under `$Anonymous*`.
                         let in_anon_class = {
                             let mut cur = node.parent();
                             let mut anon = false;
-                            while let Some(p) = cur {
+                            for _ in 0..AST_MAX_DEPTH {
+                                let Some(p) = cur else {
+                                    break;
+                                };
                                 match p.kind() {
                                     "anonymous_class" => {
                                         anon = true;
@@ -263,7 +266,15 @@ pub fn extract_all_single_pass(
                         };
                         let type_frame = ctx.scopes.current_type();
                         let in_class = !in_anon_class
-                            && type_frame.is_some_and(|t| t.kind == ScopeKind::Class);
+                            && type_frame.is_some_and(|t| {
+                                matches!(
+                                    t.kind,
+                                    ScopeKind::Class
+                                        | ScopeKind::Interface
+                                        | ScopeKind::Trait
+                                        | ScopeKind::Enum
+                                )
+                            });
                         let owner = if in_class {
                             type_frame.map(|t| t.qualified_prefix.clone())
                         } else {
@@ -514,8 +525,10 @@ pub fn extract_all_single_pass(
         }
     }
 
+    crate::semantics::scope_imports(root, source, &mut ctx.symbols);
     let import_map = import_map_from_symbols(&ctx.symbols);
     let file_index = CallFileIndex::new(file_path, &ctx.symbols);
+    let mut import_call_sites = Vec::with_capacity(pending_calls.len());
     for pending in pending_calls {
         let Some(from_fn) = ctx.symbols.get(pending.from_symbol_idx) else {
             continue;
@@ -536,9 +549,8 @@ pub fn extract_all_single_pass(
             ctx.symbols.get(pending.from_symbol_idx),
             &mut relations[identity_relation_start..],
         );
+        import_call_sites.push((pending.node, identity_relation_start..relations.len()));
     }
-
-    plugin.extract_inheritance(root, source, file_path, None, &mut relations)?;
 
     let _ = PHP_FUNCTION_KINDS;
 
@@ -556,6 +568,16 @@ pub fn extract_all_single_pass(
         &mut relations,
     );
 
-    lexical_targets.apply(file_path, &ctx.symbols, &mut relations);
+    let visibility = lexical_targets.value_visibility();
+    let mut dispatch_facts = crate::dispatch::Facts::new(root, source, file_path, &ctx.symbols);
+    lexical_targets.apply_with_visibility(file_path, &ctx.symbols, &mut relations, &visibility);
+    let import_calls = crate::semantics::ImportCalls::new(&ctx.symbols);
+    let namespace_calls = crate::semantics::NamespaceCalls::new(&ctx.symbols);
+    for (node, range) in import_call_sites {
+        namespace_calls.annotate(node, source, &mut relations[range.clone()]);
+        import_calls.annotate(node, source, &mut relations[range.clone()]);
+        dispatch_facts.annotate(node, source, &visibility, &mut relations[range]);
+    }
+    dispatch_facts.append_hierarchy(&mut relations);
     Ok(ExtractAllResult::from_parts(ctx.symbols, relations))
 }

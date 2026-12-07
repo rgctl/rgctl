@@ -169,6 +169,8 @@ fn is_container(nt: NodeType) -> bool {
     matches!(
         nt,
         NodeType::File
+            | NodeType::Table
+            | NodeType::Function
             | NodeType::Module
             | NodeType::Class
             | NodeType::Struct
@@ -269,6 +271,17 @@ fn check_inv5_index_bijection(col: &ColumnarGraphMmap) -> Result<()> {
         let name = col.node_name_str(idx)?;
         let node_type = col.node_type_at(idx)?;
         expected_name.entry(name.to_string()).or_default().push(id);
+        // Import and module bindings are searchable by local and original name.
+        // Verify both spellings against the stored node instead of accepting
+        // arbitrary extra index entries.
+        if matches!(node_type, NodeType::Import | NodeType::Module)
+            && let Some(qualified) = col.node_qualified_name_str(idx)?.filter(|q| *q != name)
+        {
+            expected_name
+                .entry(qualified.to_owned())
+                .or_default()
+                .push(id);
+        }
         expected_type.entry(node_type).or_default().push(id);
     }
     for ids in expected_name.values_mut() {
@@ -475,6 +488,7 @@ fn is_equality_container(nt: NodeType) -> bool {
             | NodeType::Struct
             | NodeType::Enum
             | NodeType::Module
+            | NodeType::Table
     )
 }
 
@@ -486,6 +500,7 @@ fn is_type_or_module_container(nt: NodeType) -> bool {
             | NodeType::Struct
             | NodeType::Enum
             | NodeType::Module
+            | NodeType::Table
     )
 }
 
@@ -799,7 +814,6 @@ fn check_inv9_sibling_spans(
     }
     Ok(())
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

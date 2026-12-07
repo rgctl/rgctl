@@ -14,3 +14,5 @@ pub use plugin::SwiftPlugin;
 pub fn register(registry: &mut LanguageRegistry) {
     registry.register_language_plugin(Arc::new(SwiftPlugin::new().expect("init SwiftPlugin")));
 }
+
+mod semantics;

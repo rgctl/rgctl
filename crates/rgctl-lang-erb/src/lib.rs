@@ -15,7 +15,7 @@
 //!
 //! ## Honesty limits (Layer A extraction)
 //!
-//! - Ruby inside `<% %>` blocks is parsed with regex, not `tree-sitter-ruby`.
+//! - Ruby references use one byte-preserving syntax projection per template.
 //!   Method calls like `@facts.dig(...)` / `@facts.get('os')` are not captured.
 //!   Non-`@` local variables and `require` statements produce no graph edges.
 //! - `<%graphql %>` directives emit a Property-tagged symbol with GraphQL body
@@ -30,6 +30,7 @@ use std::sync::Arc;
 
 #[cfg(test)]
 mod ast_coverage;
+mod dependencies;
 mod plugin;
 mod single_pass;
 pub use plugin::ErbPlugin;
@@ -39,3 +40,5 @@ pub use plugin::ErbPlugin;
 pub fn register(registry: &mut LanguageRegistry) {
     registry.register_language_plugin(Arc::new(ErbPlugin::new().expect("init ErbPlugin")));
 }
+
+mod semantics;

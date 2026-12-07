@@ -236,6 +236,12 @@ pub enum Commands {
         #[arg(long = "with-ast-skeleton", help_heading = "Pipeline features")]
         with_ast_skeleton: bool,
 
+        /// Persist procedural operand pools into `.rgctl/analysis/cfg_pdg.archive.bin`
+        /// (implies CFG; also `RGCTL_WITH_OPERANDS=1`). Off by default so `--with-cfg` / `--full`
+        /// stays lean; on-demand `inspect` and operand queries lower operands from source.
+        #[arg(long = "with-operands", help_heading = "Pipeline features")]
+        with_operands: bool,
+
         /// Persist lossless source frames + Green-CST (`.rgctl/content_store.bin` RGCS v2,
         /// `.rgctl/cst.archive.bin`). Also `RGCTL_LOSSLESS=1`. Off by default.
         #[arg(long = "lossless", help_heading = "Pipeline features")]
@@ -1857,6 +1863,7 @@ impl Cli {
                 git_since,
                 with_dfg_loops,
                 with_ast_skeleton,
+                with_operands,
                 lossless,
                 write_json_graph,
                 with_universe,
@@ -1906,6 +1913,7 @@ impl Cli {
                         git_since,
                         with_dfg_loops,
                         with_ast_skeleton,
+                        with_operands,
                         lossless,
                         write_json_graph,
                         with_universe,

@@ -6,8 +6,40 @@ use rgctl::analysis::{
 };
 use rgctl_lang_javascript::JavaScriptPlugin;
 use rgctl_lang_typescript::TypeScriptPlugin;
-use rgctl_plugin_api::{LanguagePlugin, RelationType, SymbolType};
+use rgctl_plugin_api::{LanguagePlugin, Relation, RelationType, Symbol, SymbolType};
 use std::path::Path;
+
+fn assert_plugin_direct_call_targets(symbols: &[Symbol], relations: &[Relation]) {
+    let declaration = |name: &str| {
+        symbols
+            .iter()
+            .find(|symbol| symbol.symbol_type == SymbolType::Function && symbol.name == name)
+            .unwrap_or_else(|| panic!("missing {name} declaration"))
+            .qualified_name
+            .as_deref()
+            .expect("module-qualified declaration")
+    };
+    let calls: Vec<_> = relations
+        .iter()
+        .filter(|relation| relation.relation_type == RelationType::Calls)
+        .collect();
+    assert_eq!(
+        calls.len(),
+        2,
+        "expected exactly the two source calls: {calls:?}"
+    );
+    for target in ["validate", "persist"] {
+        assert!(
+            calls.iter().any(|relation| {
+                relation.from == declaration("register")
+                    && relation.to == declaration(target)
+                    && !relation.indirect_call
+            }),
+            "missing exact direct call to {}: {calls:?}",
+            declaration(target)
+        );
+    }
+}
 
 #[test]
 fn javascript_cfg_language_profile_maps_extension() {
@@ -84,19 +116,7 @@ function persist() {}
     let path = Path::new("svc.js");
     let symbols = plugin.extract_symbols(path, source).unwrap();
     let relations = plugin.extract_relations(path, source, &symbols).unwrap();
-    let calls: Vec<_> = relations
-        .iter()
-        .filter(|r| matches!(r.relation_type, RelationType::Calls))
-        .collect();
-    assert!(calls.len() >= 2, "expected at least 2 calls, got {calls:?}");
-    assert!(
-        calls.iter().any(|r| r.to == "validate"),
-        "missing validate call"
-    );
-    assert!(
-        calls.iter().any(|r| r.to == "persist"),
-        "missing persist call"
-    );
+    assert_plugin_direct_call_targets(&symbols, &relations);
     assert!(
         symbols
             .iter()
@@ -121,15 +141,7 @@ function persist(): void {}
     let path = Path::new("svc.ts");
     let symbols = plugin.extract_symbols(path, source).unwrap();
     let relations = plugin.extract_relations(path, source, &symbols).unwrap();
-    let calls: Vec<_> = relations
-        .iter()
-        .filter(|r| matches!(r.relation_type, RelationType::Calls))
-        .collect();
-    assert!(calls.len() >= 2, "expected at least 2 calls, got {calls:?}");
-    assert!(
-        calls.iter().any(|r| r.to == "validate"),
-        "missing validate call"
-    );
+    assert_plugin_direct_call_targets(&symbols, &relations);
 }
 
 #[test]

@@ -5,6 +5,8 @@ use std::sync::Arc;
 
 #[cfg(test)]
 mod ast_coverage;
+mod constructors;
+mod dispatch;
 mod extract_depth;
 mod plugin;
 mod single_pass;
@@ -15,3 +17,5 @@ pub use plugin::RustPlugin;
 pub fn register(registry: &mut LanguageRegistry) {
     registry.register_language_plugin(Arc::new(RustPlugin::new().expect("init RustPlugin")));
 }
+
+mod semantics;

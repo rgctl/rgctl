@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 #[cfg(test)]
 mod ast_coverage;
+mod dispatch;
 mod plugin;
 mod single_pass;
 pub use plugin::Plugin;
@@ -14,3 +15,5 @@ pub use plugin::Plugin;
 pub fn register(registry: &mut LanguageRegistry) {
     registry.register_language_plugin(Arc::new(Plugin::new().expect("init Plugin")));
 }
+
+mod semantics;

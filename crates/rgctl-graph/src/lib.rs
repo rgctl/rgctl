@@ -31,8 +31,12 @@ pub mod lazy_collections;
 pub mod lossless_content;
 /// Snapshot version migration helpers.
 pub mod migration;
+/// Shared declaration-identity override and hierarchy resolution.
+pub mod override_resolution;
 /// On-disk `.rgctl/` artifact paths and `RGCTL_*` env helpers.
 pub mod paths;
+/// Stable identities for shared references with edge-based lifetimes.
+pub mod pooled_references;
 /// Mini query language over [`backend::MemoryBackend`].
 pub mod query;
 /// Node, edge, and graph schema types.

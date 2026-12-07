@@ -212,7 +212,8 @@ pub fn extract_all_single_pass_in_repo(
     let dispatch = python_dispatch();
 
     let mut ctx = SinglePassCtx::new(dispatch);
-    let mut lexical_targets = rgctl_plugin_api::LexicalCallTargets::new("python");
+    let mut lexical_targets =
+        rgctl_plugin_api::LexicalCallTargets::with_semantics(&crate::semantics::SEMANTICS);
     let mut relations = Vec::new();
     let mut pending_calls: Vec<PendingCall<'_>> = Vec::new();
     let mut pending_subscripts: Vec<PendingSubscript<'_>> = Vec::new();
@@ -450,11 +451,12 @@ pub fn extract_all_single_pass_in_repo(
                 if pushed_scope {
                     stack.push(Visit::LeaveScope);
                 }
-                for i in (0..node.child_count()).rev() {
-                    if let Some(child) = node.child(i) {
-                        stack.push(Visit::Pre(child, depth + 1));
-                    }
+                let child_start = stack.len();
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    stack.push(Visit::Pre(child, depth + 1));
                 }
+                stack[child_start..].reverse();
             }
         }
     }
@@ -468,12 +470,13 @@ pub fn extract_all_single_pass_in_repo(
         .collect();
 
     let call_file_index = CallFileIndex::new(file_path, &ctx.symbols);
+    let mut import_call_sites = Vec::with_capacity(pending_calls.len());
     for pending in pending_calls {
         let identity_relation_start = relations.len();
         let Some(from_fn) = ctx.symbols.get(pending.from_symbol_idx) else {
             continue;
         };
-        push_call_relation_from_indexed(
+        push_call_relation_from_indexed_with_binding(
             pending.node,
             source,
             file_path,
@@ -481,6 +484,7 @@ pub fn extract_all_single_pass_in_repo(
             &call_file_index,
             from_fn,
             "python",
+            crate::semantics::call_binding(pending.node),
             &mut relations,
         );
         if let Some(target) = instantiation_target(pending.node, source, &class_names) {
@@ -506,6 +510,11 @@ pub fn extract_all_single_pass_in_repo(
             ctx.symbols.get(pending.from_symbol_idx),
             &mut relations[identity_relation_start..],
         );
+        import_call_sites.push((
+            pending.node,
+            pending.from_symbol_idx,
+            identity_relation_start..relations.len(),
+        ));
     }
 
     for pending in pending_subscripts {
@@ -560,6 +569,34 @@ pub fn extract_all_single_pass_in_repo(
         &mut result.symbols,
         &mut result.relations,
     );
-    lexical_targets.apply(file_path, &result.symbols, &mut result.relations);
+    let values = lexical_targets.value_visibility();
+    lexical_targets.apply_with_visibility(
+        file_path,
+        &result.symbols,
+        &mut result.relations,
+        &values,
+    );
+    if !import_call_sites.is_empty() {
+        let import_index = rgctl_plugin_api::ImportCallIndex::new(&result.symbols);
+        let receiver_index =
+            crate::semantics::ReceiverBindings::new(root, source, &result.symbols, &values);
+        for (node, owner, range) in import_call_sites {
+            crate::semantics::annotate_import_call(
+                node,
+                source,
+                &import_index,
+                &values,
+                &result.symbols[owner],
+                &mut result.relations[range.clone()],
+            );
+            receiver_index.annotate(
+                node,
+                source,
+                &values,
+                &result.symbols[owner],
+                &mut result.relations[range],
+            );
+        }
+    }
     Ok(result)
 }

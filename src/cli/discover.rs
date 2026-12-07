@@ -34,6 +34,8 @@ pub struct DiscoverArgs {
     pub with_dfg_loops: bool,
     /// Write coarse AST skeleton archive (implies CFG). Default off.
     pub with_ast_skeleton: bool,
+    /// Persist procedural operand pools into `cfg_pdg.archive.bin` (implies CFG). Default off.
+    pub with_operands: bool,
     /// Also write legacy JSON graph files (`graph.db` / `graph.json`).
     pub write_json_graph: bool,
     /// Export the universe bundle into `.rgctl/dashboard/`.
@@ -162,7 +164,8 @@ pub fn run(ctx: &CliContext, args: DiscoverArgs) -> Result<()> {
             || args.with_cfg
             || args.with_taint
             || args.with_dfg_loops
-            || args.with_ast_skeleton;
+            || args.with_ast_skeleton
+            || args.with_operands;
         let field_mode_ready = !wants_fields
             || super::pipeline_status::read_digest_marker(
                 Path::new(&path),
@@ -215,6 +218,7 @@ pub fn run(ctx: &CliContext, args: DiscoverArgs) -> Result<()> {
             git_since: args.git_since.clone(),
             with_dfg_loops: args.with_dfg_loops,
             with_ast_skeleton: args.with_ast_skeleton,
+            with_operands: args.with_operands,
             write_json_graph: args.write_json_graph,
             with_dashboard: args.with_universe,
             export_migration_hints: args.export_migration_hints,

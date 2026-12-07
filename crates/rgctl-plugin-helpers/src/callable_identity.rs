@@ -268,6 +268,7 @@ fn has_body(node: Node<'_>) -> bool {
                     | "compound_statement"
                     | "statement_block"
                     | "function_body"
+                    | "statements"
                     | "do_block"
                     | "keywords"
             )
@@ -642,6 +643,21 @@ pub fn symbol(mut symbol: Symbol, node: Node<'_>, source: &[u8], policy: Policy)
         }
         symbol.override_identity = Some(tuple.into_boxed_str());
     } else if policy == Policy::Typescript {
+        let mut cursor = node.walk();
+        let mut is_static = false;
+        let mut excluded = symbol.name.starts_with('#') || symbol.name == "constructor";
+        for child in node.children(&mut cursor) {
+            is_static |= child.kind() == "static";
+            excluded |= matches!(child.kind(), "get" | "set")
+                || (child.kind() == "accessibility_modifier" && text(child, source) == "private");
+        }
+        let named_member = matches!(
+            node.kind(),
+            "method_definition" | "method_signature" | "abstract_method_signature"
+        ) && node.child_by_field_name("name").is_some_and(|name| {
+            matches!(name.kind(), "property_identifier" | "identifier")
+                && text(name, source) != "constructor"
+        });
         let identity = if declaration {
             format!(
                 "declaration:{tuple}->{}",
@@ -656,15 +672,23 @@ pub fn symbol(mut symbol: Symbol, node: Node<'_>, source: &[u8], policy: Policy)
         } else {
             "implementation".into()
         };
-        symbol.identity_discriminator = Some(identity.into_boxed_str());
-        symbol.override_identity = Some(Box::from(""));
+        // Instance IDs are already public identities. Only the static facet is
+        // new; TS permits both modes with exactly the same member spelling.
+        symbol.identity_discriminator = Some(if is_static {
+            format!("static:{identity}").into_boxed_str()
+        } else {
+            identity.into_boxed_str()
+        });
+        symbol.override_identity = Some(Box::from(if named_member && !excluded {
+            if is_static { "static" } else { "instance" }
+        } else {
+            ""
+        }));
     }
     symbol
 }
 
-/// Finalize redefinition groups and annotate relation sources from exact spans.
-/// This runs on extraction workers and never reparses or traverses the CST.
-pub fn finish(policy: Policy, symbols: &mut [Symbol], relations: &mut [Relation]) {
+fn callable_groups(symbols: &[Symbol]) -> HashMap<String, Vec<usize>> {
     let mut groups: HashMap<String, Vec<usize>> = HashMap::with_capacity(symbols.len());
     for (index, symbol) in symbols
         .iter()
@@ -678,6 +702,13 @@ pub fn finish(policy: Policy, symbols: &mut [Symbol], relations: &mut [Relation]
             groups.insert(key.to_owned(), vec![index]);
         }
     }
+    groups
+}
+
+/// Finalize redefinition groups and annotate relation sources from exact spans.
+/// This runs on extraction workers and never reparses or traverses the CST.
+pub fn finish(policy: Policy, symbols: &mut [Symbol], relations: &mut [Relation]) {
+    let mut groups = callable_groups(symbols);
     for indices in groups.values_mut() {
         if indices.len() > 1 {
             indices.sort_by_key(|i| symbols[*i].start_byte.unwrap_or(0));
@@ -694,6 +725,23 @@ pub fn finish(policy: Policy, symbols: &mut [Symbol], relations: &mut [Relation]
             }
         }
     }
+    finish_relations_indexed(policy, symbols, relations, &groups);
+}
+
+/// Finalize relation endpoints from already-finalized, borrowed symbols.
+/// Split extraction can retain canonical callable identities without cloning
+/// every symbol simply to satisfy the mutable producer-finalization interface.
+pub fn finish_relations(policy: Policy, symbols: &[Symbol], relations: &mut [Relation]) {
+    let groups = callable_groups(symbols);
+    finish_relations_indexed(policy, symbols, relations, &groups);
+}
+
+fn finish_relations_indexed(
+    policy: Policy,
+    symbols: &[Symbol],
+    relations: &mut [Relation],
+    groups: &HashMap<String, Vec<usize>>,
+) {
     let symbols_ref: &[Symbol] = symbols;
     for relation in relations {
         let from_indices = groups.get(relation.from.as_str()).map(Vec::as_slice);
@@ -736,7 +784,13 @@ pub fn finish(policy: Policy, symbols: &mut [Symbol], relations: &mut [Relation]
         }
         if relation.relation_type == RelationType::Calls {
             relation.exact_callable_resolution = true;
-            if relation.indirect_call {
+            if relation.indirect_call
+                || relation.call_binding == rgctl_plugin_api::CallBinding::Unresolved
+                || (relation.call_binding == rgctl_plugin_api::CallBinding::Receiver
+                    && !relation.lexical_callable_target)
+            {
+                // Receiver families are selected from source owner proof in
+                // the graph, never promoted from a matching selector here.
                 continue;
             }
             if relation.to_qualified_hint.is_none() && !relation.to.contains(['.', ':', '#']) {
@@ -758,6 +812,15 @@ pub fn finish(policy: Policy, symbols: &mut [Symbol], relations: &mut [Relation]
                         relation.inferred_callable_owner = true;
                     }
                 }
+            }
+            // TS may have selected an exposed overload declaration from a
+            // proven receiver. Generic finalization must not replace that
+            // source contract with its paired runtime implementation.
+            if policy == Policy::Typescript
+                && relation.lexical_callable_target
+                && relation.to_identity_discriminator.is_some()
+            {
+                continue;
             }
             let target = relation
                 .to_qualified_hint
@@ -814,6 +877,37 @@ pub fn call(
     relations: &mut [Relation],
 ) {
     call_with_local_types(node, source, policy, from, relations, |_| None);
+}
+
+/// Scoped counterpart of [`call_with_local_types`]. A callback result of
+/// `Some(None)` proves a shadowing value with unknown type and prevents fallback
+/// to an enclosing callable's same-spelled parameter.
+pub fn call_with_scoped_local_types(
+    node: Node<'_>,
+    source: &[u8],
+    policy: Policy,
+    from: Option<&Symbol>,
+    relations: &mut [Relation],
+    mut local_type: impl FnMut(&str) -> Option<Option<String>>,
+) {
+    if policy != Policy::Java {
+        call_with_local_types(node, source, policy, from, relations, |name| {
+            local_type(name).flatten()
+        });
+        return;
+    }
+    let Some(from) = from else { return };
+    if let Some(identity) = from.identity_discriminator_str() {
+        for relation in relations
+            .iter_mut()
+            .filter(|relation| relation.relation_type == RelationType::Calls)
+        {
+            relation.from_identity_discriminator = Some(identity.into());
+        }
+    }
+    if let Some(identity) = java::argument_identity_scoped(node, source, from, local_type) {
+        attach_argument_identity(relations, &identity);
+    }
 }
 
 /// Like [`call`], with language-plugin scope evidence for local identifiers.
@@ -994,7 +1088,6 @@ fn attach_argument_identity(relations: &mut [Relation], identity: &str) {
         relation.argument_identity_discriminator = Some(Box::from(identity));
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

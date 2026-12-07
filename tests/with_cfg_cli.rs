@@ -197,6 +197,11 @@ fn cfg_cache_distinguishes_owners_and_rebuilds_identity_changes() {
             assert_eq!(analysis.code_hash.as_deref(), node.code_hash.as_deref());
             assert_eq!(Some(record.code_hash.as_str()), node.code_hash.as_deref());
             assert!(index.values().any(|entry| entry.function_id == node.id));
+            assert!(
+                index
+                    .values()
+                    .any(|entry| { entry.function_id == node.id && entry.matches_source(&node) })
+            );
         }
     };
     write("First", 0);
@@ -218,8 +223,10 @@ fn cfg_cache_distinguishes_owners_and_rebuilds_identity_changes() {
     write("Renamed", 1);
     discover(&["--with-fields"]);
     let renamed = discover(&["--with-cfg"]);
+    // The longer owner spelling moves the other two methods' absolute spans.
+    // Their unchanged bodies do not make their stored source positions reusable.
     assert!(
-        renamed.contains("CFG cache: 2 reused (2 unchanged), 1 recomputed"),
+        renamed.contains("CFG cache: 0 reused (0 unchanged), 3 recomputed"),
         "{renamed}"
     );
     check_coverage();

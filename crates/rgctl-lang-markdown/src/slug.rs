@@ -29,13 +29,7 @@ pub fn slugify(text: &str) -> String {
 
 /// Assign a unique slug within one file, appending `-2`, `-3`, … on collision.
 pub fn unique_slug(base: &str, used: &mut std::collections::HashMap<String, usize>) -> String {
-    let count = used.entry(base.to_string()).or_insert(0);
-    *count += 1;
-    if *count == 1 {
-        base.to_string()
-    } else {
-        format!("{base}-{count}")
-    }
+    crate::semantics::unique_slug(base, used)
 }
 
 #[cfg(test)]

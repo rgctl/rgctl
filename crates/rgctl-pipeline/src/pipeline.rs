@@ -185,7 +185,7 @@ impl ProcessingPipeline {
         };
         let mut extractor = Extractor::new(Arc::clone(&self.registry))
             .with_lossless(self.config.lossless)
-            .with_repo_root(store.to_path_buf());
+            .with_repo_root(source_root.to_path_buf());
         if let Some(ref facts) = facts {
             extractor = extractor.with_facts_cache(Arc::clone(facts));
         }

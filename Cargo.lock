@@ -3002,6 +3002,7 @@ dependencies = [
  "tracing",
  "tree-sitter",
  "tree-sitter-embedded-template",
+ "tree-sitter-ruby",
 ]
 
 [[package]]
@@ -3163,6 +3164,7 @@ dependencies = [
  "rgctl-plugin-helpers",
  "rgctl-registry",
  "serde_json",
+ "tracing",
  "tree-sitter",
  "tree-sitter-java",
 ]
@@ -3271,6 +3273,7 @@ dependencies = [
  "toml",
  "tree-sitter",
  "tree-sitter-md",
+ "unicase",
 ]
 
 [[package]]
@@ -4902,9 +4905,7 @@ dependencies = [
 
 [[package]]
 name = "tree-sitter-groovy"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a20016017f0865ba902ca50354f92429de5de8df994e64ab7fae087a13c40ed"
+version = "0.1.2+rgctl.1"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -4982,9 +4983,7 @@ dependencies = [
 
 [[package]]
 name = "tree-sitter-kotlin-ng"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e800ebbda938acfbf224f4d2c34947a31994b1295ee6e819b65226c7b51b4450"
+version = "1.1.0+rgctl.1"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -5128,9 +5127,7 @@ dependencies = [
 
 [[package]]
 name = "tree-sitter-puppet"
-version = "1.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f258d076394303cf7b3ddba2204ab9b0c06ff091bb5b58b1d5b68b64eeb5f126"
+version = "1.3.0+rgctl.1"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -5208,9 +5205,7 @@ dependencies = [
 
 [[package]]
 name = "tree-sitter-sequel"
-version = "0.3.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d198ad3c319c02e43c21efa1ec796b837afcb96ffaef1a40c1978fbdcec7d17"
+version = "0.3.11+rgctl.1"
 dependencies = [
  "cc",
  "tree-sitter-language",

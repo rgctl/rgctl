@@ -243,7 +243,7 @@ fn all_tier1_callables_survive_body_edits_line_shifts_parameter_renames_and_snap
         ("csharp", 3),
         ("go", 2),
         ("groovy", 3),
-        ("java", 3),
+        ("java", 5),
         ("javascript", 2),
         ("kotlin", 3),
         ("markdown", 0),
@@ -350,17 +350,29 @@ fn inherited_overrides_never_bind_a_different_overload() {
         let file = case["file"].as_str().unwrap();
         let source = std::fs::read_to_string(root().join(file)).unwrap();
         let (nodes, edges) = graph(file, &source);
-        let child = nodes
+        let method_name = if language == "csharp" {
+            "Quote"
+        } else {
+            "quote"
+        };
+        let children: Vec<_> = nodes
             .iter()
-            .find(|n| {
+            .filter(|n| {
                 n.node_type == NodeType::Function
+                    && n.name.as_str() == method_name
                     && n.qualified_name.as_deref().is_some_and(|q| {
                         q.starts_with("Child.")
                             || q.starts_with("Child::")
                             || q.starts_with("Child#")
                     })
             })
-            .unwrap_or_else(|| panic!("{language}: child missing: {nodes:?}"));
+            .collect();
+        assert_eq!(
+            children.len(),
+            1,
+            "{language}: expected one Child.{method_name} source method: {nodes:?}"
+        );
+        let child = children[0];
         let expected = nodes
             .iter()
             .find(|n| {
@@ -368,6 +380,7 @@ fn inherited_overrides_never_bind_a_different_overload() {
                     && n.qualified_name.as_deref().is_some_and(|q| {
                         q.starts_with("Base.") || q.starts_with("Base::") || q.starts_with("Base#")
                     })
+                    && n.name == child.name
                     && n.identity_discriminator() == child.identity_discriminator()
             })
             .unwrap_or_else(|| panic!("{language}: base missing: {nodes:?}"));

@@ -202,9 +202,11 @@ pub fn extract_all_single_pass_in_repo(
     let dispatch = js_dispatch();
 
     let mut ctx = SinglePassCtx::new(dispatch);
-    let mut lexical_targets = rgctl_plugin_api::LexicalCallTargets::new("javascript");
+    let mut lexical_targets =
+        rgctl_plugin_api::LexicalCallTargets::with_semantics(&crate::semantics::SEMANTICS);
     let mut relations = Vec::new();
     let mut pending_calls: Vec<PendingCall<'_>> = Vec::new();
+    let mut constructor_sites = Vec::new();
 
     let mut stack = vec![Visit::Pre(root, 0)];
 
@@ -258,7 +260,10 @@ pub fn extract_all_single_pass_in_repo(
                 }
 
                 match kind {
-                    "class_declaration" => {
+                    "class_declaration" | "class"
+                        if kind != "class"
+                            || (node.child_by_field_name("name").is_none()
+                                && rgctl_plugin_helpers::ecmascript::default_export_class_name(node, source).is_some()) => {
                         let mut sym = plugin.extract_class(node, source, &file_path_str)?;
                         sym.visibility = exported_visibility(node);
                         let name = sym.name.clone();
@@ -291,6 +296,14 @@ pub fn extract_all_single_pass_in_repo(
                         ));
                     }
                     "export_statement" => {
+                        ctx.symbols.extend(
+                            rgctl_plugin_helpers::ecmascript::extract_reexport_symbols(
+                                node,
+                                source,
+                                &file_path_str,
+                                "javascript",
+                            ),
+                        );
                         if let Some(sym) =
                             plugin.extract_export_symbol(node, source, &file_path_str)
                         {
@@ -315,6 +328,7 @@ pub fn extract_all_single_pass_in_repo(
                                 .unwrap_or_else(|| from_fn.name.clone());
                             if let Some(ctor) = node.child_by_field_name("constructor") {
                                 if let Some(target) = type_name_from_node(ctor, source) {
+                                    let relation_start = relations.len();
                                     relations.push(Relation {
                                         from,
                                         to: simple_type_name(&target),
@@ -325,6 +339,7 @@ pub fn extract_all_single_pass_in_repo(
                                         to_type_hint: None,
                                         ..Default::default()
                                     });
+                                    constructor_sites.push((node, relation_start..relations.len()));
                                 }
                             }
                         }
@@ -384,17 +399,19 @@ pub fn extract_all_single_pass_in_repo(
                 if pushed_scope {
                     stack.push(Visit::LeaveScope);
                 }
-                for i in (0..node.child_count()).rev() {
-                    if let Some(child) = node.child(i) {
-                        stack.push(Visit::Pre(child, depth + 1));
-                    }
+                let child_start = stack.len();
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    stack.push(Visit::Pre(child, depth + 1));
                 }
+                stack[child_start..].reverse();
             }
         }
     }
 
     // Flush calls (forward-ref safe). Prefer shared helper; enrich JS unresolved.
-    let call_file_index = CallFileIndex::new(file_path, &ctx.symbols);
+    let call_targets = crate::semantics::CallTargets::new(file_path, &ctx.symbols);
+    let mut import_call_sites = Vec::with_capacity(pending_calls.len());
     for pending in pending_calls {
         let identity_relation_start = relations.len();
         let Some(from_fn) = ctx.symbols.get(pending.from_symbol_idx) else {
@@ -405,7 +422,7 @@ pub fn extract_all_single_pass_in_repo(
             pending.node,
             source,
             file_path,
-            &ctx.symbols,
+            &call_targets,
             from_fn,
             &mut relations,
         );
@@ -416,7 +433,7 @@ pub fn extract_all_single_pass_in_repo(
                 source,
                 file_path,
                 &ctx.symbols,
-                &call_file_index,
+                &call_targets.file_index,
                 from_fn,
                 "javascript",
                 &mut relations,
@@ -429,6 +446,7 @@ pub fn extract_all_single_pass_in_repo(
             ctx.symbols.get(pending.from_symbol_idx),
             &mut relations[identity_relation_start..],
         );
+        import_call_sites.push((pending.node, identity_relation_start..relations.len()));
     }
 
     ctx.symbols.extend(extract_cjs_require_symbols(
@@ -458,6 +476,33 @@ pub fn extract_all_single_pass_in_repo(
         &mut result.symbols,
         &mut result.relations,
     );
-    lexical_targets.apply(file_path, &result.symbols, &mut result.relations);
+    let values = lexical_targets.value_visibility();
+    lexical_targets.apply_with_visibility(
+        file_path,
+        &result.symbols,
+        &mut result.relations,
+        &values,
+    );
+    let receivers = crate::semantics::ReceiverTargets::new(root, source, &result.symbols, &values);
+    let import_index = rgctl_plugin_api::ImportCallIndex::new(&result.symbols);
+    for (node, range) in constructor_sites {
+        crate::semantics::annotate_import_call(
+            node,
+            source,
+            &import_index,
+            &values,
+            &mut result.relations[range],
+        );
+    }
+    for (node, range) in import_call_sites {
+        receivers.annotate(node, source, &values, &mut result.relations[range.clone()]);
+        crate::semantics::annotate_import_call(
+            node,
+            source,
+            &import_index,
+            &values,
+            &mut result.relations[range],
+        );
+    }
     Ok(result)
 }

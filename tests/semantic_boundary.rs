@@ -183,12 +183,20 @@ fn kafka_example_exceeds_10k_source_lines() {
         return;
     }
 
-    let kafka_test = kafka_root
-        .join("clients/src/test/java/org/apache/kafka/clients/admin/KafkaAdminClientTest.java");
-    let source = std::fs::read_to_string(&kafka_test).expect("read kafka test source");
+    // Kafka split the admin test into smaller classes. Accept the corresponding
+    // real large-file workload in either the older or current corpus layout.
+    let candidates = [
+        "clients/src/test/java/org/apache/kafka/clients/admin/KafkaAdminClientTest.java",
+        "group-coordinator/src/test/java/org/apache/kafka/coordinator/group/GroupMetadataManagerTest.java",
+    ];
+    let large_source = candidates.iter().find_map(|relative| {
+        let path = kafka_root.join(relative);
+        let source = std::fs::read_to_string(&path).ok()?;
+        (source.lines().count() >= 10_000).then_some((path, source))
+    });
     assert!(
-        source.lines().count() >= 10_000,
-        "kafka fixture must provide >=10k source lines for scale testing"
+        large_source.is_some(),
+        "Kafka must provide a real >=10k-line Java fixture at one of {candidates:?}"
     );
 
     // Real monorepo indexing smoke test (graph volume, not synthetic generation).

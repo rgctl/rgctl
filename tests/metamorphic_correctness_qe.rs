@@ -246,12 +246,13 @@ fn discover_sorted(root: &Path) -> Vec<PathBuf> {
 }
 
 fn extract(
+    root: &Path,
     files: &[PathBuf],
     threads: Option<usize>,
     materialize_fields: bool,
 ) -> (Vec<Node>, Vec<Edge>) {
     let registry = shared_registry();
-    let extractor = Extractor::new(Arc::clone(&registry));
+    let extractor = Extractor::new(Arc::clone(&registry)).with_repo_root(root.to_path_buf());
     let mut builder = GraphBuilder::new();
     builder.set_materialize_fields(materialize_fields);
     let (_stats, tails, _lossless) = stream_into_graph(
@@ -427,7 +428,7 @@ fn law1_mode_monotonicity(
     default_nodes: &[Node],
     default_edges: &[Edge],
 ) {
-    let (field_nodes, field_edges) = extract(files, Some(1), true);
+    let (field_nodes, field_edges) = extract(root, files, Some(1), true);
     let cfg_tmp = TempDir::new().unwrap();
     let cfg_snap = cfg_tmp.path().join("cfg.bin");
     let cfg_art = cfg_tmp.path().join("art");
@@ -719,7 +720,12 @@ fn law5_overload(
     );
 }
 
-fn law6_digest(forward_files: &[PathBuf], forward_nodes: &[Node], forward_edges: &[Edge]) {
+fn law6_digest(
+    root: &Path,
+    forward_files: &[PathBuf],
+    forward_nodes: &[Node],
+    forward_edges: &[Edge],
+) {
     let tmp = TempDir::new().unwrap();
     let fwd = tmp.path().join("forward.bin");
     let rev = tmp.path().join("reverse.bin");
@@ -728,7 +734,7 @@ fn law6_digest(forward_files: &[PathBuf], forward_nodes: &[Node], forward_edges:
             .unwrap();
     let mut reversed = forward_files.to_vec();
     reversed.reverse();
-    let (nodes, edges) = extract(&reversed, Some(4), false);
+    let (nodes, edges) = extract(root, &reversed, Some(4), false);
     let digest_rev = write_columnar_from_nodes_edges(nodes, edges, &rev).unwrap();
     assert_eq!(
         digest_fwd, digest_rev,
@@ -918,8 +924,8 @@ fn tier1_six_law_metamorphic_gate() {
     write_fixtures(&root);
     let files = discover_sorted(&root);
 
-    let (v1_nodes, v1_edges) = extract(&files, Some(1), false);
-    law6_digest(&files, &v1_nodes, &v1_edges);
+    let (v1_nodes, v1_edges) = extract(&root, &files, Some(1), false);
+    law6_digest(&root, &files, &v1_nodes, &v1_edges);
     law1_mode_monotonicity(&root, &files, &v1_nodes, &v1_edges);
 
     let v1_snap = tmp.path().join("v1.bin");
@@ -931,7 +937,7 @@ fn tier1_six_law_metamorphic_gate() {
         fs::write(path, text).unwrap();
     }
     let edited_files = discover_sorted(&root);
-    let (v2_nodes, v2_edges) = extract(&edited_files, Some(1), false);
+    let (v2_nodes, v2_edges) = extract(&root, &edited_files, Some(1), false);
     let v2_snap = tmp.path().join("v2.bin");
     write_snap(v2_nodes.clone(), v2_edges, &v2_snap);
     law2_and_law5_body(&v1_nodes, &v2_nodes, &v1_snap, &v2_snap);
@@ -940,7 +946,7 @@ fn tier1_six_law_metamorphic_gate() {
     write_fixtures(&root);
     let expected_overloads = apply_same_name_overloads(&root);
     let overload_files = discover_sorted(&root);
-    let (v3_nodes, v3_edges) = extract(&overload_files, Some(1), false);
+    let (v3_nodes, v3_edges) = extract(&root, &overload_files, Some(1), false);
     let v3_snap = tmp.path().join("v3.bin");
     write_snap(v3_nodes.clone(), v3_edges, &v3_snap);
     law5_overload(expected_overloads, &v1_nodes, &v1_snap, &v3_nodes, &v3_snap);

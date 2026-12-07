@@ -1,5 +1,5 @@
 {
-  "grammar": "tree-sitter-groovy@0.1.2",
+  "grammar": "tree-sitter-groovy@0.1.2+rgctl.1",
   "handlers": {
     "annotated_type": "Relation",
     "annotation": "Relation",
@@ -84,6 +84,7 @@
     "marker_annotation": "Relation",
     "method_declaration": "Symbol",
     "method_invocation": "Relation",
+    "method_pointer_expression": "Relation",
     "method_reference": "Relation",
     "modifiers": "SkipWrapper",
     "module_body": "SkipWrapper",
@@ -132,6 +133,7 @@
     "this": "SkipWrapper",
     "throw_statement": "CfgStatement",
     "throws": "Relation",
+    "trait_declaration": "Symbol",
     "true": "Literal",
     "try_statement": "CfgStatement",
     "try_with_resources_statement": "CfgStatement",

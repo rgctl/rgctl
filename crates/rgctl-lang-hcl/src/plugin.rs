@@ -10,6 +10,9 @@ impl Plugin {
 }
 
 impl LanguagePlugin for Plugin {
+    fn semantics(&self) -> Option<&'static rgctl_plugin_api::LanguageSemantics> {
+        Some(&crate::semantics::SEMANTICS)
+    }
     fn language_id(&self) -> &str {
         "hcl"
     }
@@ -26,12 +29,12 @@ impl LanguagePlugin for Plugin {
         crate::single_pass::extract_all_single_pass(self, file_path, source)
     }
 
-    fn extract_symbols(&self, _: &Path, _: &[u8]) -> Result<Vec<Symbol>> {
-        unimplemented!("use extract_all")
+    fn extract_symbols(&self, file: &Path, source: &[u8]) -> Result<Vec<Symbol>> {
+        crate::single_pass::extract_all_single_pass(self, file, source).map(|all| all.symbols)
     }
 
-    fn extract_relations(&self, _: &Path, _: &[u8], _: &[Symbol]) -> Result<Vec<Relation>> {
-        unimplemented!("use extract_all")
+    fn extract_relations(&self, file: &Path, source: &[u8], _: &[Symbol]) -> Result<Vec<Relation>> {
+        crate::single_pass::extract_all_single_pass(self, file, source).map(|all| all.relations)
     }
 
     fn calculate_complexity(&self, symbol: &Symbol, _: &[u8]) -> Result<Option<ComplexityMetrics>> {
