@@ -12,9 +12,7 @@ use std::{
     sync::Arc,
 };
 fn root() -> PathBuf {
-    rgctl_test_suite::repo_root()
-        .as_path()
-        .join("tests/fixtures/tier1_callable_identity")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tier1_callable_identity")
 }
 fn cases() -> Vec<serde_json::Value> {
     serde_json::from_slice(&std::fs::read(root().join("inventory.json")).unwrap()).unwrap()
@@ -675,7 +673,7 @@ fn discover_rebuilds_stale_semantics_instead_of_reusing_collapsed_snapshots() {
     )
     .unwrap();
     let discover = |extra: &[&str]| {
-        let output = std::process::Command::new(rgctl_test_suite::rgctl_bin())
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_rgctl"))
             .current_dir(repo)
             .args(["discover", "."])
             .args(extra)
@@ -828,9 +826,7 @@ fn inheritance_never_resolves_trait_names_to_methods_inside_their_identity_suffi
 
 #[test]
 fn every_tier1_language_has_a_checked_field_span_contract() {
-    let root = rgctl_test_suite::repo_root()
-        .as_path()
-        .join("tests/fixtures/tier1_field_spans");
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tier1_field_spans");
     let inventory: Vec<serde_json::Value> =
         serde_json::from_slice(&std::fs::read(root.join("inventory.json")).unwrap()).unwrap();
     let actual: BTreeSet<_> = inventory
@@ -969,7 +965,7 @@ fn fields_only_discovery_upgrades_warm_snapshots_and_survives_incremental_update
     .unwrap();
     std::fs::write(repo.join("Other.java"), "class Other { int count; }\n").unwrap();
     let run = |args: &[&str]| {
-        let output = std::process::Command::new(rgctl_test_suite::rgctl_bin())
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_rgctl"))
             .current_dir(repo)
             .args(["-f", "json"])
             .args(args)
@@ -1070,7 +1066,7 @@ fn incremental_bound_method_calls_never_target_fields() {
         vec!["discover", ".", "--with-fields"],
         vec!["discover", ".", "--files", "box.js"],
     ] {
-        let output = std::process::Command::new(rgctl_test_suite::rgctl_bin())
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_rgctl"))
             .current_dir(dir.path())
             .args(args)
             .output()
@@ -1256,7 +1252,7 @@ fn incremental_cross_file_inheritance_keeps_calls_and_never_resurrects_mismatche
     .iter()
     .enumerate()
     {
-        let output = std::process::Command::new(rgctl_test_suite::rgctl_bin())
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_rgctl"))
             .current_dir(dir.path())
             .args(args)
             .output()
@@ -1356,7 +1352,7 @@ fn incremental_module_imports_keep_unique_suffix_call_targets() {
         vec!["discover", "."],
         vec!["discover", ".", "--files", "b.cpp"],
     ] {
-        let output = std::process::Command::new(rgctl_test_suite::rgctl_bin())
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_rgctl"))
             .current_dir(dir.path())
             .args(&args)
             .output()

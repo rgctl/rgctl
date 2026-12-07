@@ -32,7 +32,6 @@ mod ruby_taint;
 mod rules_plugins_integration;
 mod rust_taint;
 mod tier1_call_source_spans;
-mod tier1_callable_identity;
 mod tier1_field_review_regressions;
 mod tier1_identity_storage;
 mod tier1_language_acceptance;

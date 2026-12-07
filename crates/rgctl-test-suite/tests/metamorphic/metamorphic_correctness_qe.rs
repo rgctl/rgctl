@@ -917,6 +917,9 @@ fn law3_incremental_matches_cold(root: &Path) {
 
 #[test]
 fn tier1_six_law_metamorphic_gate() {
+    let _cpu_guard = crate::CPU_ISOLATION
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
     let started = Instant::now();
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("repo");

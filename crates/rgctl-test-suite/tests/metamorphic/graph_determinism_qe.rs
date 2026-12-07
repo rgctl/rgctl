@@ -130,6 +130,9 @@ fn assert_same(a: &SnapSummary, b: &SnapSummary, label: &str, require_digest: bo
 }
 
 fn run_permutation_suite(fixture: &Path, require_digest: bool) {
+    let _cpu_guard = crate::CPU_ISOLATION
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().join("repo");
     copy_dir_all(fixture, &root);

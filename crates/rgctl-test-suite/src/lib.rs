@@ -158,37 +158,3 @@ pub fn render_canonical_graph_filtered(
     }
     out
 }
-
-/// Locate an up-to-date `rgctl` CLI binary for conformance tests that verify CLI persistence.
-///
-/// Respects `CARGO_BIN_EXE_rgctl` when set by Cargo/CI; otherwise invokes `cargo build --bin rgctl`
-/// once per test process so local source edits never silently run against a stale binary.
-pub fn rgctl_bin() -> PathBuf {
-    static BIN: OnceLock<PathBuf> = OnceLock::new();
-    BIN.get_or_init(|| {
-        if let Some(p) = std::env::var_os("CARGO_BIN_EXE_rgctl") {
-            let pb = PathBuf::from(p);
-            if pb.is_file() {
-                return pb;
-            }
-        }
-        let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| repo_root().join("target"));
-        let exe = if cfg!(windows) { "rgctl.exe" } else { "rgctl" };
-        let debug_bin = target_dir.join("debug").join(exe);
-        let status = std::process::Command::new("cargo")
-            .args(["build", "--bin", "rgctl"])
-            .current_dir(repo_root())
-            .status()
-            .expect("spawn cargo build --bin rgctl");
-        assert!(status.success(), "cargo build --bin rgctl failed");
-        assert!(
-            debug_bin.is_file(),
-            "expected built rgctl binary at {}",
-            debug_bin.display()
-        );
-        debug_bin
-    })
-    .clone()
-}

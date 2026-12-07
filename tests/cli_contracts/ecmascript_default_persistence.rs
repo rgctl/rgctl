@@ -1,6 +1,21 @@
 //! Default-import target proof must survive production persistence and updates.
-use super::*;
+use rgctl_extraction::{Extractor, GraphBuilder};
+use rgctl_graph::schema::{Edge, EdgeType, Node, NodeType};
 use std::collections::BTreeSet;
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
+
+struct AcceptanceGraph {
+    nodes: Vec<Node>,
+    edges: Vec<Edge>,
+    #[allow(dead_code)]
+    extractions: Vec<rgctl_extraction::FileExtraction>,
+}
+
+fn acceptance_registry() -> &'static Arc<rgctl_registry::LanguageRegistry> {
+    static REGISTRY: OnceLock<Arc<rgctl_registry::LanguageRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(|| Arc::new(rgctl_languages::default_registry()))
+}
 
 const WORKER: &str =
     "function left() { return 1; }\nfunction right() { return 2; }\nexport default left;\n";
@@ -236,7 +251,7 @@ fn default_imports_survive_disk_facts_hits_parallel_stream_and_spill() {
 }
 
 fn discover(root: &Path, extra: &[&str]) {
-    let output = std::process::Command::new(rgctl_test_suite::rgctl_bin())
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_rgctl"))
         .current_dir(root)
         .args(["discover", "."])
         .args(extra)
