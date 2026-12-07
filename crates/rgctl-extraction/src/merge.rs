@@ -531,6 +531,7 @@ pub fn merge_repositories(repos: &[PathBuf], out: &Path) -> Result<MergeReport> 
     let mut merged_edges = Vec::new();
     let mut node_repo = HashMap::new();
     let mut route_canonical = HashMap::new();
+    let mut callable_sets = HashSet::new();
     let mut seen_edges = HashSet::new();
     let mut parked_with_repo = Vec::new();
 
@@ -541,6 +542,14 @@ pub fn merge_repositories(repos: &[PathBuf], out: &Path) -> Result<MergeReport> 
         // their final merged IDs once, including canonical routes shared by inputs.
         let mut id_remap = FxHashMap::default();
         for node in input.nodes {
+            // Candidate sets have a boundary-wide identity. Union each input's
+            // memberships while retaining a single shared set node.
+            if node.node_type == NodeType::CallableSet && node.file_path.is_none() {
+                if callable_sets.insert(node.id) {
+                    merged_nodes.push(node);
+                }
+                continue;
+            }
             let (old_id, node) = namespace_node(node, &repo_name);
             if is_route_node(&node) {
                 let route_key = node.qualified_name.as_deref().unwrap_or(node.name.as_str());

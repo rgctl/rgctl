@@ -134,13 +134,13 @@ boundary and candidate projection are explicit in the report. A failed oracle or
 fixture process is an error, not a skipped or successful case.
 
 ```sh
-# Ordinary tests, including strict Go regressions (currently red). Requires Rust only.
+# Ordinary tests, including the Go regressions. Requires Rust only.
 cargo test --test runtime_reachability_conformance
 
 # Independent baseline: fails on new obligations beyond its frozen exemptions.
 cargo test --test runtime_reachability_conformance go_candidate_audit -- --ignored --nocapture
 
-# Strict fixture-inclusion gate: expected to fail until recorded gaps are fixed.
+# Strict fixture-inclusion gate: all required relationships must be present.
 cargo test --test runtime_reachability_conformance go_strict_candidate_inclusion -- --ignored --nocapture
 ```
 
@@ -155,7 +155,17 @@ boundary restriction before closure, unresolved in-scope coverage, missing endpo
 counterexamples. They validate the helper's exclusion discipline, not extraction
 coverage. Additional languages can reuse this helper and supply their own oracles.
 
-## Go fixture results
+## Current fixture results
+
+The frozen suite passes all 140 source identity checks and all 96 required relationships across 29 configurations. Those relationships comprise 57 caller paths, 19 interface-method paths and 20 structural Implements facts. Both compiler-backed audits run when the ignored tests are enabled.
+
+The builder matches structural method sets after the admitted files have contributed their declarations. An implementation can lead to another contract through an embedded interface. A source method can represent multiple instantiations of its generic receiver. For function values with uncertain provenance, the builder shares candidate nodes by argument count. Reflection can supply arguments from a runtime slice. Function iterators can invoke a yield callback supplied by the loop.
+
+The strict audit measures inclusion for these fixtures. Language-wide exclusion still requires the premises in the limits section. In particular, method-set inference for composite generic substitutions, type constraints, package aliases, implicit runtime activations and arbitrary interprocedural value flow needs independent evidence.
+
+The language-scale performance check uses a cold release discover filtered to Go on the Kubernetes `pkg/` and `cmd/` trees. This change records no timing baseline.
+
+## Historical fixture results
 
 Recorded against base revision `f12898cfb21849ac54af2d2999d161a3ae82a198`, using
 Rust 1.99.0 and Go 1.27.4. These results concern the stated candidate projection

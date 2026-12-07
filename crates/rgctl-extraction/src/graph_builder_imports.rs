@@ -152,14 +152,18 @@ impl GraphBuilder {
         }
         if matches!(
             symbol.language_str(),
-            Some("javascript" | "typescript" | "python" | "dart")
+            Some("javascript" | "typescript" | "python" | "dart" | "go")
         ) && let Some(namespace) = &symbol.resolution_namespace
         {
             self.import_file_modules
                 .entry(file)
                 .or_insert_with(|| namespace.clone());
         }
-        if let (Some(namespace), Some(qn)) = (&symbol.resolution_namespace, node.qualified_name) {
+        // Go QNames are already indexed by the package naming pass. Its namespace here
+        // identifies the declaring package of unexported interface methods.
+        if symbol.language_str() != Some("go")
+            && let (Some(namespace), Some(qn)) = (&symbol.resolution_namespace, node.qualified_name)
+        {
             let prefix = format!("{namespace}.");
             let qualified = if qn.starts_with(&prefix) {
                 qn.to_string()
@@ -204,8 +208,13 @@ impl GraphBuilder {
                 .or_default()
                 .push(node.id);
         }
+        // Go type declarations can omit the per-symbol language tag. Import
+        // aliases still need those types in the declaring file's name index.
+        let language = symbol
+            .language_str()
+            .or_else(|| symbol.location.file.ends_with(".go").then_some("go"));
         if !matches!(
-            symbol.language_str(),
+            language,
             Some("javascript" | "typescript" | "python" | "dart" | "go" | "rust" | "cpp")
         ) {
             return;
@@ -353,6 +362,18 @@ impl GraphBuilder {
             return;
         }
         if let Some(binding) = binding_id {
+            if relation.language_str() == Some("go")
+                && relation.import_call.as_ref().is_some_and(|call| {
+                    call.member.as_deref() == Some("MakeFunc")
+                        && self
+                            .lookup_file_id(&relation.location.file)
+                            .and_then(|file| self.source_imports.get(&file))
+                            .and_then(|entries| entries.get(&call.binding_start))
+                            .is_some_and(|entry| entry.fact.target.as_ref() == "reflect")
+                })
+            {
+                self.register_go_reflect_adapter(&relation.location.file);
+            }
             self.add_edge(from, binding, EdgeType::Uses);
         }
         if let Some(to) = to_id {
@@ -1088,6 +1109,43 @@ impl GraphBuilder {
             };
         }
         None
+    }
+
+    pub(super) fn go_alias_target(&self, file: u32, raw: &str) -> Option<Uuid> {
+        let anchor = self.file_str(file)?;
+        let ty = raw.trim_start_matches('*').split('[').next()?.trim();
+        let (files, name) = if let Some((alias, name)) = ty.split_once('.') {
+            let binding =
+                self.source_imports.get(&file)?.values().find(|b| {
+                    b.language.as_deref() == Some("go") && b.fact.local.as_ref() == alias
+                })?;
+            (self.import_target_files(anchor, binding), name)
+        } else {
+            let directory = Path::new(anchor).parent()?;
+            let files = self
+                .import_paths
+                .get(&format!("{}/", directory.display()))?;
+            (files.iter().copied().collect(), ty)
+        };
+        let mut found = None;
+        for file in files {
+            if let Some(ids) = self
+                .import_callable_names
+                .get(&file)
+                .and_then(|m| m.get(name))
+            {
+                for &id in ids
+                    .iter()
+                    .filter(|id| self.dispatch_type_kinds.contains_key(id))
+                {
+                    if found.is_some_and(|other| other != id) {
+                        return None;
+                    }
+                    found = Some(id);
+                }
+            }
+        }
+        found
     }
 
     fn import_target_files(&self, anchor: &str, binding: &RegisteredImport) -> SmallVec<[u32; 2]> {

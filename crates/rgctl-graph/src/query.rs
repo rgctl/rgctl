@@ -293,6 +293,7 @@ fn parse_node_type(value: &str) -> Result<NodeType> {
         "puppetvariable" => Ok(NodeType::PuppetVariable),
         "puppetfact" => Ok(NodeType::PuppetFact),
         "puppetnode" => Ok(NodeType::PuppetNode),
+        "callableset" => Ok(NodeType::CallableSet),
         other => Err(Error::InvalidQuery(format!("unknown node type: {other}"))),
     }
 }

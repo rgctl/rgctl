@@ -1043,8 +1043,85 @@ impl ImportContextFiles {
     }
 }
 
-/// Traverse CSR `Uses` edges from `Import` rows starting only at `seeds`
-/// without scanning every edge in the base snapshot (`PRACTICES.md` P5, P8).
+/// Go method sets are implicit across packages. Index declaration spellings
+/// from the base graph and use changed-source identifiers only to select files
+/// for re-extraction. The Go adapter makes the actual conformance decision.
+#[derive(Default)]
+struct GoContext {
+    packages: FxHashMap<PathBuf, usize>,
+    selectors: FxHashMap<String, (bool, FxHashSet<usize>)>,
+}
+impl GoContext {
+    fn package(&mut self, context: &mut ImportContextFiles, file: usize) {
+        let Some(dir) = Path::new(&context.files[file]).parent() else {
+            return;
+        };
+        let root = *self.packages.entry(dir.to_path_buf()).or_insert(file);
+        context.link(Some(file), Some(root));
+        context.link(Some(root), Some(file));
+    }
+
+    fn method(&mut self, file: usize, name: &str, signature: Option<&str>) {
+        let Some(s) = signature.map(str::trim_start) else {
+            return;
+        };
+        let contract = s
+            .strip_prefix(name)
+            .is_some_and(|rest| rest.trim_start().starts_with('('));
+        let receiver = s
+            .strip_prefix("func")
+            .is_some_and(|rest| rest.trim_start().starts_with('('));
+        if contract || (receiver && !name.starts_with("$lambda$")) {
+            let family = self.selectors.entry(name.to_owned()).or_default();
+            family.0 |= contract;
+            family.1.insert(file);
+        }
+    }
+
+    fn finish(mut self, context: &mut ImportContextFiles, seeds: &[String]) -> Result<()> {
+        for seed in seeds.iter().filter(|s| s.ends_with(".go")) {
+            let Some(file) = context.intern(seed) else {
+                continue;
+            };
+            self.package(context, file);
+            let path = context.root.join(&context.files[file]);
+            if !path.is_file() {
+                continue;
+            }
+            let physical = path.canonicalize()?;
+            if !physical.starts_with(&context.root) {
+                continue;
+            }
+            let source = std::fs::read(physical)?;
+            let text = String::from_utf8_lossy(&source);
+            let tokens = || text.split(|c: char| c != '_' && !c.is_alphanumeric());
+            let may_declare_contract = tokens().any(|name| name == "interface");
+            for name in tokens() {
+                if let Some((contract, files)) = self.selectors.get_mut(name)
+                    && (*contract || may_declare_contract)
+                {
+                    *contract = true;
+                    files.insert(file);
+                }
+            }
+        }
+        for (contract, files) in self.selectors.into_values() {
+            if !contract {
+                continue;
+            }
+            let Some(&first) = files.iter().next() else {
+                continue;
+            };
+            for file in files {
+                context.link(Some(file), Some(first));
+                context.link(Some(first), Some(file));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Index hot ownership rows once and traverse CSR endpoints without UUID hashes.
 fn source_import_context_paths(
     repo_root: &Path,
     base: &ColumnarGraphMmap,
@@ -1054,7 +1131,13 @@ fn source_import_context_paths(
         return Ok(Vec::new());
     }
     let mut context = ImportContextFiles::new(repo_root);
-    if let Some(csr) = base.csr() {
+    let mut go = seeds
+        .iter()
+        .any(|s| s.ends_with(".go"))
+        .then(GoContext::default);
+    if go.is_none()
+        && let Some(csr) = base.csr()
+    {
         let mut imports_by_file: FxHashMap<usize, Vec<u32>> = FxHashMap::default();
         for row in 0..base.node_count() {
             if base.node_type_at(row)? != NodeType::Import {
@@ -1113,15 +1196,43 @@ fn source_import_context_paths(
     for row in 0..base.node_count() {
         if let Some(raw) = base.node_file_path_str(row)? {
             owners[row] = context.intern(raw);
-            imports[row] = base.node_type_at(row)? == NodeType::Import;
+            let kind = base.node_type_at(row)?;
+            imports[row] = kind == NodeType::Import;
+            if let Some(index) = go.as_mut()
+                && raw.ends_with(".go")
+                && let Some(file) = owners[row]
+            {
+                match kind {
+                    NodeType::File => index.package(&mut context, file),
+                    NodeType::Function => index.method(
+                        file,
+                        base.node_name_str(row)?,
+                        base.node_signature_str(row)?,
+                    ),
+                    _ => {}
+                }
+            }
         }
     }
-    base.for_each_edge_indexed(|from, to, kind| {
-        if kind == EdgeType::Uses && imports[from as usize] {
-            context.link(owners[from as usize], owners[to as usize]);
+    if let Some(csr) = base.csr() {
+        for (row, is_import) in imports.into_iter().enumerate() {
+            if is_import {
+                for &target in csr.out_neighbors_of_type(row as u32, EdgeType::Uses) {
+                    context.link(owners[row], owners[target as usize]);
+                }
+            }
         }
-        Ok(())
-    })?;
+    } else {
+        base.for_each_edge_indexed(|from, to, kind| {
+            if kind == EdgeType::Uses && imports[from as usize] {
+                context.link(owners[from as usize], owners[to as usize]);
+            }
+            Ok(())
+        })?;
+    }
+    if let Some(index) = go {
+        index.finish(&mut context, seeds)?;
+    }
     Ok(context.reachable_paths(seeds))
 }
 
@@ -1132,9 +1243,26 @@ fn source_import_context_paths_in_memory(
     changes: &ChangeSet,
 ) -> Result<(Vec<String>, Vec<Edge>)> {
     let mut context = ImportContextFiles::new(repo_root);
+    let seeds = changes.extract_paths();
+    let mut go = seeds
+        .iter()
+        .any(|s| s.ends_with(".go"))
+        .then(GoContext::default);
     let mut owners = FxHashMap::default();
     graph.backend().for_each_node(|node| {
         if let Some(raw) = node.file_path.as_deref() {
+            if let Some(index) = go.as_mut()
+                && raw.ends_with(".go")
+                && let Some(file) = context.intern(raw)
+            {
+                match node.node_type {
+                    NodeType::File => index.package(&mut context, file),
+                    NodeType::Function => {
+                        index.method(file, node.name.as_str(), node.signature.as_deref())
+                    }
+                    _ => {}
+                }
+            }
             owners.insert(
                 node.id,
                 (context.intern(raw), node.node_type == NodeType::Import),
@@ -1148,7 +1276,10 @@ fn source_import_context_paths_in_memory(
             context.link(source, owners.get(&edge.to).and_then(|&(file, _)| file));
         }
     })?;
-    let paths = context.reachable_paths(&changes.extract_paths());
+    if let Some(index) = go {
+        index.finish(&mut context, &seeds)?;
+    }
+    let paths = context.reachable_paths(&seeds);
     let selected: FxHashSet<_> = paths
         .iter()
         .filter_map(|path| context.by_path.get(path).copied())

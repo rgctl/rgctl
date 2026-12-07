@@ -207,6 +207,9 @@ pub struct Symbol {
     /// Source type role when the storage node kind is less specific (e.g. mixin).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch_kind: Option<DispatchTypeKind>,
+    /// This Go variable owns an executable package initializer.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub go_package_initializer: bool,
 
     /// Exact declaring type when the callable QName encodes a trait/interface role.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -407,6 +410,7 @@ impl Default for Symbol {
             callable_signature: None,
             override_capability: None,
             dispatch_kind: None,
+            go_package_initializer: false,
             dispatch_owner: None,
             extension_receiver_type: None,
             extension_scope: None,

@@ -300,7 +300,7 @@ impl Extractor {
             );
             let file_namespace: Option<Box<str>> = matches!(
                 plugin.language_id(),
-                "javascript" | "typescript" | "python" | "dart"
+                "javascript" | "typescript" | "python" | "dart" | "go"
             )
             .then(|| extracted.file_namespace.as_deref().map(Box::<str>::from))
             .flatten();

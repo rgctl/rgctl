@@ -1119,6 +1119,18 @@ impl ColumnarGraphMmap {
         )
     }
 
+    /// Borrow the declaration signature from the string pool without decoding a node.
+    pub fn node_signature_str(&self, idx: usize) -> Result<Option<&str>> {
+        let row = self.node_row_at(idx)?;
+        optional_string_at(
+            self.mmap.as_ref(),
+            self.offset_strings as usize,
+            self.offset_strings_len as usize,
+            row.signature_off,
+            row.signature_len,
+        )
+    }
+
     /// Hot-column [`NodeType`] at index (no cold_ext).
     pub fn node_type_at(&self, idx: usize) -> Result<NodeType> {
         node_type_from_u16(self.node_row_at(idx)?.node_type & NODE_TYPE_MASK)
@@ -2026,6 +2038,7 @@ pub(crate) fn node_type_to_u16(t: NodeType) -> u16 {
         NodeType::Annotation => 35,
         // 36/37 were KantraRuleset/KantraRule (retired); do not reuse.
         NodeType::PuppetNode => 38,
+        NodeType::CallableSet => 39,
     }
 }
 
@@ -2074,6 +2087,7 @@ pub(crate) fn node_type_from_u16(v: u16) -> Result<NodeType> {
             )));
         }
         38 => NodeType::PuppetNode,
+        39 => NodeType::CallableSet,
         _ => return Err(Error::SerdeError(format!("unknown node type code {v}"))),
     })
 }

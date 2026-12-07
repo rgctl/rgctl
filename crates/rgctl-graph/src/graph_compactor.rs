@@ -216,6 +216,7 @@ impl<'a> GraphCompactor<'a> {
 
         let mut stats = CompactStats::default();
         let mut entries = Vec::new();
+        let mut callable_sets = rustc_hash::FxHashSet::default();
 
         for idx in 0..self.base.node_count() {
             if self
@@ -226,6 +227,11 @@ impl<'a> GraphCompactor<'a> {
                 continue;
             }
             let row_id = self.base.node_id_at(idx)?;
+            if self.base.node_type_at(idx)? == crate::schema::NodeType::CallableSet
+                && self.base.node_file_path_str(idx)?.is_none()
+            {
+                callable_sets.insert(row_id);
+            }
             entries.push(CompactNodeEntry {
                 id: row_id,
                 source: CompactNodeSource::Base(idx),
@@ -293,16 +299,19 @@ impl<'a> GraphCompactor<'a> {
             }
         }
 
-        // Keep base edges only when both endpoints are alive and the source (`from`)
-        // is still a kept base node (its file was not invalidated). Invalidated-source
-        // edges are replaced by `delta.new_edges` so omitted CALLs stay omitted (#124).
+        // Source-site edges are replaced when their caller is re-extracted.
+        // A shared callable set's outgoing Calls encode membership, contributed
+        // by the target declaration. Refresh only that member on a partial edit.
         let mut edge_meta: Vec<(Uuid, Uuid, u8, [u8; 7])> = Vec::new();
         self.base
             .for_each_edge_with_pad(|from, to, edge_type, pad| {
-                if node_alive(&entries, from)
-                    && node_alive(&entries, to)
-                    && source_is_base(&entries, from)
-                {
+                let (owner, other) =
+                    if edge_type == EdgeType::Calls && callable_sets.contains(&from) {
+                        (to, from)
+                    } else {
+                        (from, to)
+                    };
+                if source_is_base(&entries, owner) && node_alive(&entries, other) {
                     edge_meta.push((from, to, edge_type_to_u8(edge_type), pad));
                     stats.edges_kept += 1;
                 } else {

@@ -95,7 +95,13 @@ impl GoPlugin {
                     }),
                 )
             } else if let Some(rt) = receiver_type.as_ref() {
-                let bare = rt.trim_start_matches('*').to_string();
+                let bare = rt
+                    .trim_start_matches('*')
+                    .split('[')
+                    .next()
+                    .unwrap_or(rt)
+                    .trim()
+                    .to_string();
                 let mut meta = serde_json::json!({
                     "language": "go",
                     "receiver_type": bare,
@@ -150,7 +156,15 @@ impl GoPlugin {
             node, source, &symbol,
         )));
         if let Some(receiver) = receiver_type.as_deref() {
-            symbol.dispatch_owner = Some(receiver.trim_start_matches('*').into());
+            symbol.dispatch_owner = Some(
+                receiver
+                    .trim_start_matches('*')
+                    .split('[')
+                    .next()
+                    .unwrap_or(receiver)
+                    .trim()
+                    .into(),
+            );
             symbol.override_identity = Some(crate::dispatch::contract(node, source).into());
         }
 
@@ -639,6 +653,9 @@ impl GoPlugin {
         let mut symbol = Symbol {
             name: name.clone(),
             symbol_type: SymbolType::TypeAlias,
+            // A type definition has its own method set. Only an alias inherits
+            // the identity and methods of its right-hand side.
+            dispatch_kind: (type_spec.kind() == "type_spec").then_some(DispatchTypeKind::Class),
             qualified_name: Some(name),
             location: SourceLocation {
                 file: file_path.to_string(),
@@ -870,6 +887,10 @@ impl GoPlugin {
                     let mut symbol = Symbol {
                         name: name.clone(),
                         symbol_type: SymbolType::Variable,
+                        go_package_initializer: var_decl
+                            .parent()
+                            .is_some_and(|p| p.kind() == "source_file")
+                            && node.child_by_field_name("value").is_some(),
                         qualified_name: Some(name),
                         location: SourceLocation {
                             file: file_path.to_string(),

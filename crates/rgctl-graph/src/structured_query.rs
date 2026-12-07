@@ -61,6 +61,7 @@ pub const ALL_NODE_TYPES: &[NodeType] = &[
     NodeType::PuppetVariable,
     NodeType::PuppetFact,
     NodeType::PuppetNode,
+    NodeType::CallableSet,
 ];
 
 /// All [`EdgeType`] variants except [`EdgeType::Unknown`] for inventory zeros.

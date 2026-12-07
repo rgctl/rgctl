@@ -48,7 +48,8 @@ impl GraphBuilder {
                 | NodeType::Module
                 | NodeType::Annotation
         );
-        if is_type {
+        if is_type || (node.node_type == NodeType::TypeAlias && symbol.language_str() == Some("go"))
+        {
             let kind = symbol.dispatch_kind.unwrap_or(
                 if matches!(node.node_type, NodeType::Interface | NodeType::Annotation) {
                     DispatchTypeKind::Interface

@@ -26,6 +26,8 @@ use imports::RegisteredImport;
 mod calls;
 #[path = "graph_builder_dispatch.rs"]
 mod dispatch;
+#[path = "graph_builder_go_values.rs"]
+mod go_values;
 #[path = "graph_builder_import_identity.rs"]
 mod import_identity;
 #[path = "graph_builder_includes.rs"]
@@ -180,9 +182,16 @@ pub(crate) enum NonInheritancePlan {
     },
 }
 
+// A multi-name Go variable declaration shares a single start byte.
+type GoBodiesAtOffset = SmallVec<[(Box<str>, Uuid); 1]>;
+
 /// Builds graph nodes and edges from extracted data.
 #[derive(Default)]
 pub struct GraphBuilder {
+    go_adapter_files: FxHashSet<u32>,
+    go_aliases: Vec<(Uuid, u32, Box<str>)>,
+    go_body_offsets: FxHashMap<(u32, u32), GoBodiesAtOffset>,
+    go_value_sets: FxHashMap<go_values::Arity, Uuid>,
     symbol_index: FxHashMap<(u32, Box<str>, NodeType), Uuid>,
     /// First callable `(signature_hash, line_span)` keyed by first node `Uuid`
     /// for non-discriminated `symbol_index` keys (zero duplicate key `String` clones).
@@ -674,6 +683,9 @@ impl GraphBuilder {
     }
 
     fn record_tracker_mapping(&mut self, node: &Node) {
+        if node.node_type == NodeType::CallableSet {
+            return; // Shared across files and incremental revisions.
+        }
         if self.active_tracker_key.is_some() {
             self.active_tracker_ids.push(node.id);
             return;
@@ -1129,6 +1141,27 @@ impl GraphBuilder {
         file_intern: u32,
         owned_signature: Option<Box<rgctl_plugin_api::CallableSignature>>,
     ) {
+        if node_type == NodeType::TypeAlias
+            && symbol.language_str() == Some("go")
+            && symbol.dispatch_kind.is_none()
+            && let Some(rhs) = symbol.return_type.as_deref()
+        {
+            self.go_aliases.push((id, file_intern, rhs.into()));
+        }
+        if symbol.language_str() == Some("go")
+            && (symbol.name == "init"
+                || symbol.name.starts_with("$lambda$")
+                || symbol.go_package_initializer)
+            && let Some(offset) = symbol.start_byte
+        {
+            self.go_body_offsets
+                .entry((file_intern, offset))
+                .or_default()
+                .push((symbol.name.as_str().into(), id));
+        }
+        if node_type == NodeType::Function && symbol.language_str() == Some("go") {
+            self.index_go_value(symbol, id);
+        }
         if node_type == NodeType::Function
             && let Some(receiver) = symbol.extension_receiver_type.as_deref()
         {
@@ -1861,10 +1894,18 @@ impl GraphBuilder {
 
     /// Pre-warm MRO chains after inheritance relations finish so parallel Pass-2 reads `&self` lock-free.
     pub(crate) fn warm_mro_cache(&mut self) {
+        self.resolve_go_aliases();
         self.prepare_dispatch();
     }
 
     fn resolve_from_endpoint_readonly(&self, relation: &Relation, is_calls: bool) -> Option<Uuid> {
+        if let Some(offset) = relation
+            .call_signature
+            .as_deref()
+            .and_then(|sig| sig.go_source_start)
+        {
+            return self.go_body_at_offset(relation, offset, &relation.from);
+        }
         if is_puppet_class_relation(relation)
             && let Some(class) = self
                 .resolve_symbol_readonly_typed(
@@ -2557,6 +2598,21 @@ impl GraphBuilder {
         signature_call: bool,
         mut runtime_stub_qns: Option<&mut FxHashSet<String>>,
     ) -> Result<()> {
+        if let Some(signature) = relation.call_signature.as_deref()
+            && let Some(value_call) = signature.go_value_call.as_deref()
+            && let Some(caller) = from_id
+            && (relation.dispatch.is_none() || to_id.is_none())
+        {
+            self.add_go_value_call(caller, relation, value_call);
+        }
+        if relation.relation_type == RelationType::Extends
+            && relation.language_str() == Some("go")
+            && relation.to.contains('.')
+            && let Some(file) = self.lookup_file_id(&relation.location.file)
+            && let Some(target) = self.go_alias_target(file, &relation.to)
+        {
+            *to_id = Some(target);
+        }
         if relation.language_str() == Some("csharp")
             && is_inheritance_relation(relation.relation_type)
             && let Some(owner) = from_id.filter(|id| self.dispatch_type_kinds.contains_key(id))
@@ -2867,7 +2923,33 @@ impl GraphBuilder {
     ///
     /// Call after inheritance relations are committed (end of pass 2).
     pub fn emit_mro_overrides(&mut self) {
+        self.resolve_go_aliases();
         self.prepare_dispatch();
+        if !self.go_value_sets.is_empty() {
+            let packages = self.go_package_ids();
+            let sets = self.override_resolver.go_method_sets(|owner| {
+                self.symbol_files
+                    .get(&owner)
+                    .and_then(|file| packages.get(file))
+                    .copied()
+            });
+            for &interface in sets.interfaces() {
+                for &owner in sets.candidates(interface) {
+                    let matches = sets.witnesses(&self.override_resolver, owner, interface, |id| {
+                        self.callable_signatures
+                            .get(&id)
+                            .map(|sig| sig.owner_type_parameters.as_slice())
+                            .unwrap_or_default()
+                    });
+                    if let Some(methods) = matches {
+                        self.add_edge(owner, interface, EdgeType::Implements);
+                        for (implementation, contract) in methods {
+                            self.add_edge(implementation, contract, EdgeType::Overrides);
+                        }
+                    }
+                }
+            }
+        }
         for (child, parent) in self.override_resolver.override_pairs() {
             self.commit_edge(Edge::new(child, parent, EdgeType::Overrides));
         }
@@ -4005,6 +4087,9 @@ pub(crate) fn build_node_from_symbol(
             name_span_overflow,
         );
     node.visibility = derive_symbol_visibility(symbol);
+    if symbol.go_package_initializer {
+        node.labels.push("go_package_initializer".into());
+    }
 
     if let Some(qn) = canonical_symbol_qualified_name(symbol, qn_override) {
         node = node.with_qualified_name(qn);

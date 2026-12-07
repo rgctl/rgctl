@@ -7,6 +7,10 @@ use rgctl_plugin_api::{DispatchPolicy, DispatchTypeKind, HeritageKind, OverrideC
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use uuid::Uuid;
 
+#[path = "go_structural.rs"]
+mod go_structural;
+pub use go_structural::GoMethodSets;
+
 const MAX_HIERARCHY_DEPTH: usize = 2048;
 
 /// Restriction supplied by the source declaration, such as a Rust trait impl.

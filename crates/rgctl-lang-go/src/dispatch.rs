@@ -532,6 +532,25 @@ impl<'a> Dispatch<'a> {
         };
         let available = self.method_set(receiver.ty, name, receiver.addressable);
         let qualified = self.qualified(receiver.ty.name);
+        if available.is_empty()
+            && self
+                .types
+                .get(receiver.ty.name)
+                .is_some_and(|facts| facts.fields.contains_key(name))
+        {
+            signature.go_value_call = Some(Box::new(rgctl_plugin_api::GoValueCall {
+                arity: (!signature.arguments.iter().any(|a| a.spread)
+                    && signature.arguments.len() != 1)
+                    .then_some(signature.arguments.len()),
+                ..Default::default()
+            }));
+            for relation in relations {
+                relation.indirect_call = true;
+                relation.dispatch = None;
+                relation.call_signature = Some(Box::new(signature.clone()));
+            }
+            return;
+        }
         if receiver.expression && !signature.arguments.is_empty() {
             signature.arguments.remove(0);
         }

@@ -63,6 +63,9 @@ pub struct CallableSignature {
     pub owner_type_parameters: Vec<SignatureTypeParameter>,
     pub parameters: Vec<SignatureParameter>,
     pub return_type: Option<TypeEvidence>,
+    /// Unshadowed package function named by the sole return of a Go factory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_returned_function: Option<Box<str>>,
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignatureArgument {
@@ -77,6 +80,23 @@ pub struct CallSignature {
     /// None means no explicit type argument list was written.
     pub type_arguments: Option<Vec<TypeEvidence>>,
     pub result_type: Option<TypeEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_value_call: Option<Box<GoValueCall>>,
+    /// Source declaration offset for same-named init bodies, literals and variable initializers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_source_start: Option<u32>,
+}
+/// Invocation of an opaque Go callable. A single multi-result argument or a
+/// spread can supply a different number of values than the number of AST arguments.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GoValueCall {
+    pub arity: Option<usize>,
+    /// Package-qualified producer of an immediately invoked function result.
+    pub factory: Option<Box<str>>,
+    /// An immediately invoked literal identifies its exact body in the same file.
+    pub literal_start: Option<u32>,
+    /// A function range supplies the loop body as its implicit yield callback.
+    pub iterator: bool,
 }
 /// Language-selected rules; no name lookup or receiver inference occurs here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
