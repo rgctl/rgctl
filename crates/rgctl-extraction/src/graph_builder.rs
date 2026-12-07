@@ -2065,6 +2065,8 @@ impl GraphBuilder {
                         | NodeType::Module
                         | NodeType::Annotation
                         | NodeType::TypeAlias
+                        // Puppet `include` / `inherits` target classes.
+                        | NodeType::PuppetClass
                 )
             )
         {
@@ -6955,6 +6957,72 @@ class Library {
                 .iter()
                 .any(|e| e.edge_type == EdgeType::Calls && e.to == bark),
             "Dog#bark via include must resolve to Walkable#bark, edges={edges:?}"
+        );
+    }
+
+    /// Regression for #270: Puppet `include` / `inherits` target a `PuppetClass`
+    /// node, which the inheritance target filter used to drop.
+    #[test]
+    fn puppet_include_and_inherits_keep_puppet_class_targets() {
+        let mut builder = GraphBuilder::new();
+        let file = builder.ensure_file_node(Path::new("site.pp"));
+        let base = builder.add_symbol(
+            &type_symbol("site.pp", "profile::base", SymbolType::PuppetClass),
+            file,
+        );
+        let web = builder.add_symbol(
+            &type_symbol("site.pp", "profile::web", SymbolType::PuppetClass),
+            file,
+        );
+        builder.add_symbol(
+            &type_symbol("site.pp", "role::web", SymbolType::PuppetClass),
+            file,
+        );
+        builder.build_resolution_indexes();
+
+        let puppet_relation = |from: &str, to: &str, relation_type: RelationType| Relation {
+            from: from.to_string(),
+            to: to.to_string(),
+            relation_type,
+            location: SourceLocation {
+                file: "site.pp".to_string(),
+                start_line: 1,
+                end_line: 1,
+                start_column: 0,
+                end_column: 1,
+            },
+            metadata: serde_json::json!({ "language": "puppet" }),
+            to_qualified_hint: Some(to.to_string()),
+            to_type_hint: Some("puppetclass".to_string()),
+            ..Default::default()
+        };
+        builder
+            .add_relation(&puppet_relation(
+                "role::web",
+                "profile::web",
+                RelationType::IncludesClass,
+            ))
+            .unwrap();
+        builder
+            .add_relation(&puppet_relation(
+                "profile::web",
+                "profile::base",
+                RelationType::InheritsClass,
+            ))
+            .unwrap();
+
+        let (_, edges) = builder.into_graph();
+        assert!(
+            edges
+                .iter()
+                .any(|e| e.edge_type == EdgeType::IncludesClass && e.to == web),
+            "role::web include must target the profile::web PuppetClass, edges={edges:?}"
+        );
+        assert!(
+            edges
+                .iter()
+                .any(|e| e.edge_type == EdgeType::InheritsClass && e.to == base),
+            "profile::web inherits must target the profile::base PuppetClass, edges={edges:?}"
         );
     }
 
