@@ -1,6 +1,7 @@
 # Conservative runtime reachability
 
-> For graph A and bodies X and Y in its declared boundary B, if A has no
+> Let A be the combined source graph, CFG and PDG for a declared boundary B.
+> For bodies X and Y in B, if A has no
 > candidate path from X to Y, then Y is unreachable from X within B.
 
 This is the claim to establish for each language implementation. The generic
@@ -47,7 +48,7 @@ also brings its own invocation steps into scope.
 Let α map each body identity to its node in A. Let R be the candidate step
 relation published with the graph interpretation. A path is any finite sequence
 of those steps, including the empty path. The [Go audit](languages/go.md) follows
-Calls forward and Overrides backward in the persisted graph. For example, a
+Calls forward and Overrides backward and adds invocation steps from the procedural analysis. The base graph records source relationships. Absence of a base path alone gives no exclusion. For example, a
 single interface invocation can have a two-step representation.
 
 ```text
@@ -55,8 +56,7 @@ caller --Calls--> interface method --reverse Overrides--> implementation body
 ```
 
 A type-level Implements relation identifies a conforming type. Additional
-evidence links a method invocation to its possible bodies. The interpretation
-must specify which typed edges participate and in which direction.
+evidence links a method invocation to its possible bodies. For a call <code>Invoke(Save)</code> whose body executes <code>f()</code>, the base Calls edge enters Invoke. The supplied callable value reaches the formal f. Invoking that value contributes a candidate step from Invoke to Save in A. Passing Save alone contributes no such step. Ordinary PDG dependencies do not constitute invocation steps. Missing or stale procedural evidence, including after a merge, leaves the affected absence unknown. The interpretation must specify which typed edges participate and in which direction.
 
 ## 3. Language and graph obligations
 
@@ -132,7 +132,7 @@ the finite graph tests. Run them with
 | Obligation | What the tests check on the graph | Limit of the evidence |
 | --- | --- | --- |
 | S1 | The [Go oracle](../../tests/fixtures/runtime_reachability/go/oracle/main.go) inventories named declarations, function literals and fixture package initializers. Across 29 Go configurations, 140 identity checks match their source locations. Snapshot tests exercise ambiguous names and absent endpoints. | The Go fixtures include package-level literals and duplicate init names. Compiler-generated and runtime activation identities remain open. |
-| S2, S3, L1 | Real direct calls across packages and interface calls through reversed Overrides reach their expected bodies, including an unused conformer. Every decodable edge kind has a projection and direction test. The Go audit also exercises callbacks, reflection and embedded-interface delegation. | The [Go audit](languages/go.md) records 38 missing caller paths, five missing contract-to-body paths, and four missing type facts. |
+| S2, S3, L1 | Real direct calls across packages and interface calls through reversed Overrides reach their expected bodies, including an unused conformer. Every decodable edge kind has a projection and direction test. The Go audit also exercises callbacks, reflection and embedded-interface delegation. | The [Go audit](languages/go.md) lists the exercised cases and remaining language-wide assumptions. |
 | S4 | Rebuild the same application with and without its dependency, check body membership, and exercise every subset of its three application roots against every dependency target. A second fixture distinguishes an external callback from a local call to an externally returned function. | Choosing the starting set and admitting builds are caller inputs. |
 | L2, T1 | Enumerate all 512 directed relations on three labeled bodies, including self-calls. Reopen each snapshot and compare all eight starting sets and all three targets with an independent matrix closure. For each candidate graph, check the implication for every concrete step relation satisfying L1. A separate fixture maps two activation occurrences to the same body. | Exhaustive for this finite model. The induction in section 4 supplies the arbitrary-length argument. |
 | S5, L3 | Compare graph edges and identities across spill and in-memory extraction, serial and parallel runs, cache reuse and source edits. Exercise the incremental updater against clean extraction, delta compaction against full snapshots, and repository merge after identity remapping. | The merge regressions cover colliding input IDs, parked callers, shared routes and nested source paths. Update tests check the graph against a clean extract after a caller or callee edit. These cases exercise the implementation of L3. |

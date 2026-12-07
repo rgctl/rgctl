@@ -20,8 +20,7 @@ The snapshot uses an explicit source inventory. In the boundary fixture,
 `ReturnedTarget` as a function value. The application invokes that value, so
 the audit requires a path from `Invoke` to `ReturnedTarget`.
 
-The audit projects **Calls forward and Overrides backward** from each persisted
-snapshot. It checks three relationships independently. A caller must reach every
+The audit combines **Calls forward and Overrides backward** from the base snapshot with callable invocations from its matching CFG/PDG revision. It checks three relationships independently. A caller must reach every
 required body for its invocation. Each interface method must also reach its possible
 implementations when used as a starting node. Each concrete conformer must have a
 typed Implements edge to its interface. An extra execution candidate is allowed.
@@ -104,8 +103,7 @@ that declaration. [Go type checker selections](https://pkg.go.dev/go/types#Selec
 
 GO-F/R may conservatively include every compatible known callable instead of
 solving exact value flow. Unknown names/types widen candidates or leave coverage
-unresolved. PDG, CFG, allocation filtering, path feasibility, and caller-sensitive
-refinement are not prerequisites for the structural baseline.
+unresolved. Candidate sets belong to combined analysis. Exact allocation filtering and path feasibility are optional refinements. A base-only snapshot supports structural questions about declarations and overrides.
 
 ## Validation
 

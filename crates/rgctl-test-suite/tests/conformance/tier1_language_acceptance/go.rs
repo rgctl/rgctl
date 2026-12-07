@@ -584,41 +584,8 @@ fn assert_call_site(
         return;
     }
 
-    // Only candidate sets can mediate this invocation. A path through an
-    // unrelated function could otherwise hide a missing callback candidate.
-    let sets: BTreeSet<_> = nodes
-        .iter()
-        .filter(|node| node.node_type == NodeType::CallableSet)
-        .map(|node| node.id)
-        .collect();
-    let mut pending = vec![caller.id];
-    let mut visited_sets = BTreeSet::new();
-    let mut candidates = BTreeSet::new();
-    while let Some(from) = pending.pop() {
-        for edge in edges
-            .iter()
-            .filter(|e| e.from == from && e.edge_type == EdgeType::Calls)
-        {
-            if sets.contains(&edge.to) {
-                if visited_sets.insert(edge.to) {
-                    pending.push(edge.to);
-                }
-            } else {
-                assert_ne!(
-                    from, caller.id,
-                    "unexpected direct target at {marker}: {edge:?}"
-                );
-                candidates.insert(edge.to);
-            }
-        }
-    }
-    for target in targets {
-        assert!(
-            candidates.contains(&target.id),
-            "missing callback candidate at {marker}: {:?}",
-            target.qualified_name
-        );
-    }
+    assert!(nodes.iter().all(|node| node.node_type != NodeType::CallableSet));
+    exact_calls(&edges, caller, &[]);
 }
 
 #[test]

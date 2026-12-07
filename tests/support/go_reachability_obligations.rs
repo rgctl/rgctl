@@ -156,3 +156,54 @@ fn go_incremental_interface_update_preserves_existing_and_new_candidates() {
         &revised,
     );
 }
+
+#[test]
+fn supplying_a_callback_is_distinct_from_invoking_it() {
+    let repo = tempfile::tempdir().unwrap();
+    let source = repo.path().join("main.go");
+    fs::write(&source, "package main\nfunc Save() {}\nfunc Load() {}\nfunc Clear() {}\nfunc Invoke(f func()) { f() }\nfunc one() { Invoke(Save) }\nfunc two() { Invoke(Load) }\n").unwrap();
+    let (view, _) = fixture_snapshot(repo.path(), &[source]);
+    let id = |name| view.endpoint(name, true).unwrap();
+    assert!(
+        view.nodes
+            .values()
+            .all(|n| n.node_type != rgctl_graph::schema::NodeType::CallableSet)
+    );
+    for name in ["Save", "Load", "Clear"] {
+        assert!(!view.edges.contains(&(
+            id("Invoke"),
+            id(name),
+            rgctl_graph::schema::EdgeType::Calls
+        )));
+    }
+    assert!(view.edges.contains(&(
+        id("one"),
+        id("Invoke"),
+        rgctl_graph::schema::EdgeType::Calls
+    )));
+    for name in ["Save", "Load"] {
+        assert!(
+            view.path_check(
+                "Invoke",
+                name,
+                "GO-F",
+                None,
+                "candidate_execution_path",
+                Some((id("Invoke"), id(name)))
+            )
+            .represented
+        );
+    }
+    assert!(
+        !view
+            .path_check(
+                "Invoke",
+                "Clear",
+                "GO-F",
+                None,
+                "candidate_execution_path",
+                Some((id("Invoke"), id("Clear")))
+            )
+            .represented
+    );
+}
