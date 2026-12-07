@@ -34,11 +34,12 @@ fn puppet_ecommerce_classes_modules_and_includes_nonzero() {
             Some("pp") | Some("json")
         ) && shared_registry().get_plugin_for_file(path).is_ok()
         {
-            if let Ok(bytes) = std::fs::read(path)
-                && let Ok(ext) = extractor.extract_file_with_source(path, bytes)
-            {
-                extractions.push(ext);
-            }
+            let bytes = std::fs::read(path)
+                .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
+            let ext = extractor
+                .extract_file_with_source(path, bytes)
+                .unwrap_or_else(|err| panic!("failed to extract {}: {err}", path.display()));
+            extractions.push(ext);
         }
     }
 

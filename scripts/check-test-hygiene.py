@@ -30,6 +30,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parent.parent
 ALLOWLIST_PATH = REPO_ROOT / "scripts" / "test-hygiene-allowlist.json"
 APPROVED_ROOT_TESTS = ["cli_contracts", "scale_perf", "graph_correctness"]
+APPROVED_SUITE_TESTS = ["conformance", "algorithms", "metamorphic"]
 
 GQL_SUBCMD_RE = re.compile(r'"gql"')
 SUBPROCESS_DISCOVER_RE = re.compile(
@@ -40,6 +41,12 @@ SUBPROCESS_DISCOVER_RE = re.compile(
 
 def is_external_mod_hook(lines: list[str], start: int) -> tuple[bool, int]:
     """Return (is_hook, next_index) if `#[cfg(test)]` at `start` only declares `mod <name>;`."""
+    # Check inline tail on the same line (e.g. `#[cfg(test)] mod tests;`)
+    same_line = re.sub(r"^#\[cfg\([^)]*\)\]\s*", "", lines[start].strip())
+    if same_line:
+        if re.match(r"^(?:pub(?:\([^)]*\))?\s+)?mod\s+[a-zA-Z0-9_]+\s*;\s*$", same_line):
+            return True, start + 1
+        return False, start
     j = start + 1
     while j < len(lines):
         s = lines[j].strip()
@@ -50,6 +57,22 @@ def is_external_mod_hook(lines: list[str], start: int) -> tuple[bool, int]:
             return True, j + 1
         return False, start
     return False, start
+
+
+def _skip_rust_char_literal(line: str, k: int) -> int | None:
+    """If `line[k]` starts a Rust char literal (not a lifetime like `'a`), return index after closing `'`."""
+    n = len(line)
+    if k + 2 >= n or line[k] != "'":
+        return None
+    if line[k + 1] == "\\":
+        # Escaped char literal: '\'', '\n', '\x7f', '\u{1234}'
+        end = line.find("'", k + 2)
+        if end != -1 and end - k <= 12:
+            return end + 1
+        return None
+    if line[k + 2] == "'":
+        return k + 3
+    return None
 
 
 def count_inline_cfg_test_lines(path: Path) -> int:
@@ -66,15 +89,19 @@ def count_inline_cfg_test_lines(path: Path) -> int:
             if is_hook:
                 i = next_i
                 continue
-            # Inline #[cfg(test)] item/block: scan to matching brace or trailing EOF '}'
-            j = i + 1
-            # If it's `mod <name> {` near the end, count to its closing brace
+            # Scan from line `i` (stripping the leading #[cfg(...)] attr) so single-line
+            # `#[cfg(test)] mod foo { ... }` and multi-line blocks are both handled.
+            j = i
             brace_depth = 0
             saw_brace = False
             in_raw_str = False
             raw_hashes = 0
             while j < total:
-                line = lines[j]
+                line = (
+                    re.sub(r"^\s*#\[cfg\([^)]*\)\]\s*", "", lines[j])
+                    if j == i
+                    else lines[j]
+                )
                 k = 0
                 n = len(line)
                 in_str = False
@@ -101,6 +128,11 @@ def count_inline_cfg_test_lines(path: Path) -> int:
                         continue
                     if ch == "/" and k + 1 < n and line[k + 1] == "/":
                         break
+                    if ch == "'":
+                        after_char = _skip_rust_char_literal(line, k)
+                        if after_char is not None:
+                            k = after_char
+                            continue
                     if ch == "r" and k + 1 < n and line[k + 1] in ('"', "#"):
                         m = re.match(r'r(#*)"', line[k:])
                         if m:
@@ -179,21 +211,22 @@ def scan_repo() -> dict:
     return {
         "inline_cfg_test_max_lines": dict(sorted(inline_tests.items())),
         "approved_root_tests": APPROVED_ROOT_TESTS,
+        "approved_suite_tests": APPROVED_SUITE_TESTS,
         "gql_test_allowlist": sorted(gql_tests),
         "in_process_subprocess_discover_allowlist": sorted(subprocess_discover_in_unit),
     }
 
 
-def check_root_cargo_toml(approved: list[str]) -> list[str]:
+def check_cargo_manifest_tests(manifest_rel: str, approved: list[str]) -> list[str]:
     errors: list[str] = []
-    cargo_toml = (REPO_ROOT / "Cargo.toml").read_text(encoding="utf-8")
+    cargo_toml = (REPO_ROOT / manifest_rel).read_text(encoding="utf-8")
     if "autotests = false" not in cargo_toml:
-        errors.append("Root Cargo.toml must set `autotests = false` under [package].")
+        errors.append(f"{manifest_rel} must set `autotests = false` under [package].")
     names = re.findall(r'\[\[test\]\]\s*\n\s*name\s*=\s*"([^"]+)"', cargo_toml)
     extra = sorted(set(names) - set(approved))
     if extra:
         errors.append(
-            f"Root Cargo.toml declares unapproved [[test]] binaries: {extra}. "
+            f"{manifest_rel} declares unapproved [[test]] binaries: {extra}. "
             f"Approved grouped harnesses: {approved}. Add new suites as submodules instead."
         )
     return errors
@@ -242,8 +275,18 @@ def main() -> int:
                     f"Extract tests to `src/tests/<stem>_tests.rs` instead of growing inline blocks."
                 )
 
-    # Rule 2: Root Cargo.toml [[test]] cap + autotests = false
-    errors.extend(check_root_cargo_toml(allow.get("approved_root_tests", APPROVED_ROOT_TESTS)))
+    # Rule 2: Root Cargo.toml & crates/rgctl-test-suite/Cargo.toml [[test]] cap + autotests = false
+    errors.extend(
+        check_cargo_manifest_tests(
+            "Cargo.toml", allow.get("approved_root_tests", APPROVED_ROOT_TESTS)
+        )
+    )
+    errors.extend(
+        check_cargo_manifest_tests(
+            "crates/rgctl-test-suite/Cargo.toml",
+            allow.get("approved_suite_tests", APPROVED_SUITE_TESTS),
+        )
+    )
 
     # Rule 3: No new deprecated `rgctl gql` usage in tests (PRACTICES.md P15)
     allowed_gql = set(allow.get("gql_test_allowlist", []))

@@ -94,9 +94,27 @@ pub fn render_canonical_graph_filtered(
     keep_node: impl Fn(&Node) -> bool,
     keep_edge: impl Fn(&Edge) -> bool,
 ) -> String {
+    let mut label_counts: HashMap<String, usize> = HashMap::with_capacity(nodes.len());
+    for n in nodes {
+        *label_counts.entry(canonical_node_label(n)).or_default() += 1;
+    }
     let labels: HashMap<Uuid, String> = nodes
         .iter()
-        .map(|n| (n.id, canonical_node_label(n)))
+        .map(|n| {
+            let base = canonical_node_label(n);
+            let disambiguated = if label_counts.get(&base).copied().unwrap_or(0) > 1 {
+                match (n.file_path.as_deref(), n.start_line) {
+                    (Some(path), Some(line)) => {
+                        format!("{base}[{}:{line}]", normalize_display_path(path))
+                    }
+                    (None, Some(line)) => format!("{base}[:{line}]"),
+                    _ => base,
+                }
+            } else {
+                base
+            };
+            (n.id, disambiguated)
+        })
         .collect();
 
     let mut node_lines: Vec<String> = nodes
@@ -141,7 +159,10 @@ pub fn render_canonical_graph_filtered(
     out
 }
 
-/// Locate the `rgctl` CLI binary for conformance tests that verify end-to-end CLI persistence.
+/// Locate an up-to-date `rgctl` CLI binary for conformance tests that verify CLI persistence.
+///
+/// Respects `CARGO_BIN_EXE_rgctl` when set by Cargo/CI; otherwise invokes `cargo build --bin rgctl`
+/// once per test process so local source edits never silently run against a stale binary.
 pub fn rgctl_bin() -> PathBuf {
     static BIN: OnceLock<PathBuf> = OnceLock::new();
     BIN.get_or_init(|| {
@@ -156,19 +177,17 @@ pub fn rgctl_bin() -> PathBuf {
             .unwrap_or_else(|| repo_root().join("target"));
         let exe = if cfg!(windows) { "rgctl.exe" } else { "rgctl" };
         let debug_bin = target_dir.join("debug").join(exe);
-        if debug_bin.is_file() {
-            return debug_bin;
-        }
-        let release_bin = target_dir.join("release").join(exe);
-        if release_bin.is_file() {
-            return release_bin;
-        }
         let status = std::process::Command::new("cargo")
             .args(["build", "--bin", "rgctl"])
             .current_dir(repo_root())
             .status()
             .expect("spawn cargo build --bin rgctl");
         assert!(status.success(), "cargo build --bin rgctl failed");
+        assert!(
+            debug_bin.is_file(),
+            "expected built rgctl binary at {}",
+            debug_bin.display()
+        );
         debug_bin
     })
     .clone()

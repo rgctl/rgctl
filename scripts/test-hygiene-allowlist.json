@@ -267,7 +267,7 @@
     "crates/rgctl-security/src/dep_stubs.rs": 152,
     "crates/rgctl-security/src/deps_check.rs": 88,
     "crates/rgctl-security/src/fetch.rs": 183,
-    "crates/rgctl-security/src/osv.rs": 45,
+    "crates/rgctl-security/src/osv.rs": 185,
     "crates/rgctl-security/src/package_resolve.rs": 132,
     "crates/rgctl-security/src/sarif.rs": 81,
     "crates/rgctl-security/src/sink_taint.rs": 24,
@@ -308,6 +308,11 @@
     "cli_contracts",
     "scale_perf",
     "graph_correctness"
+  ],
+  "approved_suite_tests": [
+    "conformance",
+    "algorithms",
+    "metamorphic"
   ],
   "gql_test_allowlist": [
     "tests/cli_contracts/cli_help_ia.rs",
