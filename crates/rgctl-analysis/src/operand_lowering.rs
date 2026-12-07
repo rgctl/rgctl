@@ -112,6 +112,25 @@ pub(crate) fn lower_operand_roots(
     {
         lowerer.facts.generator = true;
     }
+    if language == OperandLanguage::Go
+        && matches!(
+            function.kind(),
+            "method_declaration" | "function_declaration"
+        )
+        && function
+            .child_by_field_name("name")
+            .and_then(|n| n.utf8_text(source).ok())
+            .is_some_and(|s| s.starts_with(char::is_uppercase))
+        && let Some(file) = function.parent()
+    {
+        let mut cursor = file.walk();
+        let package = file
+            .named_children(&mut cursor)
+            .find(|n| n.kind() == "package_clause")
+            .and_then(|n| n.named_child(0))
+            .and_then(|n| n.utf8_text(source).ok());
+        lowerer.facts.go_external_entry = package != Some("main");
+    }
     if language == OperandLanguage::Go && function.kind() == "function_declaration" {
         lowerer.facts.go_package_function = true;
         lowerer.facts.go_simple_calls = simple_go_calls(function, body);

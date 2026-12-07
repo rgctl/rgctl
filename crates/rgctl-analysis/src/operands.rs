@@ -371,6 +371,8 @@ pub struct FunctionOperands {
     pub generator: bool,
     /// Go package function declaration (excludes methods and literals).
     pub go_package_function: bool,
+    /// Exported declaration in an importable Go package can receive unobserved arguments.
+    pub go_external_entry: bool,
     /// Count of simple bare nullary invocations when these exhaust the entire
     /// body of a parameterless Go package function. None means open coverage.
     pub go_simple_calls: Option<u32>,

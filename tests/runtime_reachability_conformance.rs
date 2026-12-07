@@ -527,8 +527,30 @@ fn audit() -> Vec<FixtureReport> {
         cases
             .iter()
             .map(|(case, f)| f.directory.as_ref().unwrap_or(case).clone())
+            .chain(std::iter::once("witnesses".to_owned()))
             .collect(),
         "unaudited fixture directory"
+    );
+    // The call-site witness suite executes these independent programs directly.
+    let witness_dirs: BTreeSet<_> = fs::read_dir(fixture_root().join("witnesses"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(
+        witness_dirs,
+        [
+            "formal",
+            "boundary",
+            "deferred",
+            "reflection",
+            "initial_callback",
+            "interface",
+            "union"
+        ]
+        .map(str::to_owned)
+        .into_iter()
+        .collect(),
+        "unaudited call-site witness"
     );
     let mut reports = Vec::new();
     for (case, fixture) in cases {

@@ -46,9 +46,23 @@ impl OverrideResolver {
                     if !interface && result.members.contains_key(&selector) {
                         continue;
                     }
-                    let slots = layer.entry(selector).or_default();
-                    for _ in 0..paths {
-                        slots.extend(methods);
+                    // Multiple declarations on one receiver can be separate build
+                    // alternatives. Multiple embedding paths at this depth make
+                    // the selector ambiguous, even when they reach the same body.
+                    match layer.entry(selector) {
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            entry.insert(if interface || paths == 1 {
+                                methods.clone()
+                            } else {
+                                Vec::new()
+                            });
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut entry) if interface => {
+                            entry.get_mut().extend(methods);
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut entry) => {
+                            entry.get_mut().clear()
+                        }
                     }
                 }
                 for &(base, kind) in &facts.bases {
@@ -149,27 +163,51 @@ impl GoMethodSets {
         let required = &self.sets.get(&interface)?.members;
         let actual = &self.sets.get(&owner)?.members;
         for (name, contracts) in required {
-            let [body] = actual.get(name)?.as_slice() else {
-                return None;
-            };
-            let method = resolver.methods.get(body)?;
-            for id in contracts {
-                let contract = resolver.methods.get(id)?;
-                let actual = method.identity.as_deref()?;
-                let expected = contract.identity.as_deref()?;
-                if actual != expected
-                    && !instantiated_contract(
-                        method.owner,
-                        actual,
-                        expected,
-                        parameters(*body),
-                        &mut substitutions,
-                    )
-                {
-                    return None;
+            let bodies = actual.get(name)?;
+            for &id in contracts {
+                let contract = resolver.methods.get(&id)?.identity.as_deref()?;
+                let expected = resolver
+                    .go_alias_contracts
+                    .get(&id)
+                    .map_or(contract, |s| s.as_ref());
+                let mut matched = false;
+                for &body in bodies {
+                    let Some(method) = resolver.methods.get(&body) else {
+                        continue;
+                    };
+                    let Some(original) = method.identity.as_deref() else {
+                        continue;
+                    };
+                    let signature = resolver
+                        .go_alias_contracts
+                        .get(&body)
+                        .map_or(original, |s| s.as_ref());
+                    // Alternative declarations may belong to different builds.
+                    // Share generic bindings only for an unambiguous source body.
+                    let mut alternative = HashMap::default();
+                    let bindings = if bodies.len() == 1 {
+                        &mut substitutions
+                    } else {
+                        &mut alternative
+                    };
+                    if original == contract
+                        || signature == expected
+                        || instantiated_contract(
+                            method.owner,
+                            signature,
+                            expected,
+                            parameters(body),
+                            bindings,
+                        )
+                    {
+                        matched = true;
+                        if body != id {
+                            witnesses.push((body, id));
+                        }
+                    }
                 }
-                if body != id {
-                    witnesses.push((*body, *id));
+                if !matched {
+                    return None;
                 }
             }
         }

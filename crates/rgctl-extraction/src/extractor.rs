@@ -801,9 +801,10 @@ fn symbol_body_from_source<'a>(
 ) -> Option<&'a str> {
     // Shared callable extraction opts into exact-byte hashing. Other plugins'
     // scalar writeback ranges must not change their existing line-based hashes.
-    let exact_callable =
-        symbol.callable_role_str().is_some() || symbol.identity_discriminator_str().is_some();
-    if exact_callable && let (Some(start), Some(end)) = (symbol.start_byte, symbol.end_byte) {
+    let exact_body = symbol.go_package_initializer
+        || symbol.callable_role_str().is_some()
+        || symbol.identity_discriminator_str().is_some();
+    if exact_body && let (Some(start), Some(end)) = (symbol.start_byte, symbol.end_byte) {
         return std::str::from_utf8(source.get(start as usize..end as usize)?)
             .ok()
             .filter(|body| !body.is_empty());
@@ -871,6 +872,11 @@ fn prepare_symbol_pass1(source: &[u8], symbols: &[Symbol]) -> (Vec<SymbolPass1Pr
                 semantic_tags,
             ));
             (code_hash, token_bloom)
+        } else if symbol.go_package_initializer {
+            (
+                symbol_body_from_source(source, &offsets, symbol).map(hash_code),
+                None,
+            )
         } else {
             (None, None)
         };

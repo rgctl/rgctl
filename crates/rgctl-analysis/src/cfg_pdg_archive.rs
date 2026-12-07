@@ -25,6 +25,7 @@
 //! - **v17**: source-ordered initialization/static storage.
 //! - **v18**: Go range invocation operands.
 //! - **v19**: optional operand pools with Go invocation facts.
+//! - **v20**: external Go argument supplies and package initializer procedures.
 
 use crate::cfg::ControlFlowGraph;
 use crate::hash_maps::FxHashMap;
@@ -47,8 +48,8 @@ static NEXT_ARCHIVE_TMP_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Magic bytes for CFG/PDG archive files (`RBCP`).
 pub const ARCHIVE_MAGIC: [u8; 4] = *b"RBCP";
-/// Current archive format (v19 = optional operands with Go invocation facts).
-pub const ARCHIVE_VERSION: u32 = 19;
+/// Current archive format (v20 = Go external-entry facts).
+pub const ARCHIVE_VERSION: u32 = 20;
 /// Legacy monolithic bincode payload.
 pub const ARCHIVE_VERSION_V1: u32 = 1;
 /// Legacy header-TOC format.

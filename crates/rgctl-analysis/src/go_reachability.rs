@@ -18,6 +18,7 @@ enum Origin {
     Body(Uuid),
     Formal(Uuid, u32),
     Returned(Uuid),
+    IndirectArgument(u32),
     Opaque,
 }
 
@@ -50,6 +51,8 @@ pub struct GoReachability {
     covered: Set<Uuid>,
     steps: Map<Uuid, Vec<Uuid>>,
     supplies: Map<Origin, Vec<Origin>>,
+    indirect_arguments: Map<u32, Set<Origin>>,
+    function_values: Set<Uuid>,
     sites: Map<Uuid, Vec<Site>>,
     arities: Map<u32, Vec<Uuid>>,
     flexible: Vec<Uuid>,
@@ -64,6 +67,8 @@ struct Declarations<'a> {
     package_names: Map<(&'a Path, &'a str), Vec<Uuid>>,
     offsets: Map<(&'a str, u32), Uuid>,
     imports: Map<(&'a str, &'a str), &'a str>,
+    dot_reflect: Set<&'a str>,
+    initializers: Set<Uuid>,
     references: Map<(Uuid, &'a str), Vec<Uuid>>,
     direct: Map<(Uuid, &'a str), Vec<Uuid>>,
 }
@@ -114,12 +119,20 @@ impl GoReachability {
             let name = col.node_name_str(row)?;
             if kind == NodeType::Import {
                 if let Some(target) = col.node_qualified_name_str(row)? {
+                    if name == "." && target == "reflect" {
+                        decl.dot_reflect.insert(file);
+                    }
                     decl.imports.insert((file, name), target);
                 }
                 continue;
             }
             let id = col.node_id_at(row)?;
             result.bodies.insert(id);
+            if kind == NodeType::Variable && archive.contains(id) {
+                decl.initializers.insert(id);
+                decl.names.insert(id, name);
+                decl.files.insert(id, file);
+            }
             if kind == NodeType::Function {
                 decl.files.insert(id, file);
                 decl.names.insert(id, name);
@@ -141,12 +154,17 @@ impl GoReachability {
                 match ty {
                     EdgeType::Calls => {
                         result.steps.entry(src).or_default().push(dst);
-                        if let Some(&name) = decl.names.get(&dst) {
+                        if let Some(&name) = decl.names.get(&dst)
+                            && !decl.initializers.contains(&dst)
+                        {
                             decl.direct.entry((src, name)).or_default().push(dst);
                         }
                     }
                     EdgeType::References => {
-                        if let Some(&name) = decl.names.get(&dst) {
+                        if let Some(&name) = decl.names.get(&dst)
+                            && !decl.initializers.contains(&dst)
+                        {
+                            result.function_values.insert(dst);
                             decl.references.entry((src, name)).or_default().push(dst);
                         }
                     }
@@ -174,7 +192,9 @@ impl GoReachability {
                 && record.cfg.operands.status == OperandStatus::Captured
                 && record.cfg.operands.language == OperandLanguage::Go
             {
-                result.verified.insert(id);
+                if !decl.initializers.contains(&id) {
+                    result.verified.insert(id);
+                }
                 let ops = &record.cfg.operands;
                 if ops.go_package_function {
                     free_functions.insert(id);
@@ -204,9 +224,19 @@ impl GoReachability {
                     }
                 }
                 result.add_record(id, &record, &decl);
-            } else if decl.names[&id] != "init" {
+            } else if decl.names[&id] != "init" && !decl.initializers.contains(&id) {
                 // Missing declaration arity may fit any unknown invocation.
                 result.flexible.push(id);
+            }
+        }
+        for value in result
+            .supplies
+            .values()
+            .flatten()
+            .chain(result.indirect_arguments.values().flatten())
+        {
+            if let Origin::Body(id) = value {
+                result.function_values.insert(*id);
             }
         }
         result
@@ -241,7 +271,7 @@ impl GoReachability {
 
     fn add_record(&mut self, id: Uuid, record: &CfgPdgRecord, decl: &Declarations<'_>) {
         let ops = &record.cfg.operands;
-        if decl.names[&id] != "init" {
+        if decl.names[&id] != "init" && !decl.initializers.contains(&id) {
             let n = ops
                 .formals
                 .iter()
@@ -272,6 +302,16 @@ impl GoReachability {
             decl,
             inputs,
         };
+        if ops.go_external_entry {
+            for formal in &ops.formals {
+                if let FormalKind::Positional(index) = formal.kind {
+                    self.supplies
+                        .entry(Origin::Formal(id, index))
+                        .or_default()
+                        .push(Origin::Opaque);
+                }
+            }
+        }
         for ret in &ops.returns {
             for &value in ret.values.slice(&ops.inputs).unwrap_or_default() {
                 self.supplies
@@ -286,14 +326,25 @@ impl GoReachability {
             let static_targets = name
                 .filter(|_| !proc.inputs.contains_key(&call.callee))
                 .and_then(|n| decl.direct.get(&(id, n)));
-            if let Some(targets) = static_targets {
-                for &target in targets {
-                    for (index, arg) in args.iter().enumerate() {
-                        self.supplies
-                            .entry(Origin::Formal(target, index as u32))
-                            .or_default()
-                            .extend(proc.origins(arg.value));
-                    }
+            // A local function value can supply arguments to the same formal
+            // as a direct call. Keep both incoming value flows.
+            let value_targets = if static_targets.is_none() {
+                proc.origins(call.callee)
+            } else {
+                Vec::new()
+            };
+            let targets = static_targets.into_iter().flatten().copied().chain(
+                value_targets.iter().filter_map(|origin| match origin {
+                    Origin::Body(target) => Some(*target),
+                    _ => None,
+                }),
+            );
+            for target in targets {
+                for (index, arg) in args.iter().enumerate() {
+                    self.supplies
+                        .entry(Origin::Formal(target, index as u32))
+                        .or_default()
+                        .extend(proc.origins(arg.value));
                 }
             }
             let member = matches!(
@@ -307,7 +358,10 @@ impl GoReachability {
                     proc.name(r)
                         .and_then(|alias| decl.imports.get(&(decl.files[&id], alias)).copied())
                 });
-            if package == Some("reflect")
+            let dot_reflect = call.receiver.is_none()
+                && decl.dot_reflect.contains(decl.files[&id])
+                && !proc.inputs.contains_key(&call.callee);
+            if (package == Some("reflect") || dot_reflect)
                 && name == Some("MakeFunc")
                 && let Some(arg) = args.get(1)
             {
@@ -316,6 +370,19 @@ impl GoReachability {
             let reflect = member && matches!(name, Some("Call" | "CallSlice"));
             if !reflect && (static_targets.is_some() || package.is_some()) {
                 continue;
+            }
+            // A returned or supplied callee can resolve after its caller's archive
+            // record. Share actuals by position across such indirect calls.
+            // Only procedures observed as function values consult these supplies.
+            if value_targets.is_empty()
+                || value_targets.iter().any(|o| !matches!(o, Origin::Body(_)))
+            {
+                for (index, arg) in args.iter().enumerate() {
+                    self.indirect_arguments
+                        .entry(index as u32)
+                        .or_default()
+                        .extend(proc.origins(arg.value));
+                }
             }
             let arity = (!reflect
                 && !args
@@ -332,7 +399,7 @@ impl GoReachability {
                 origins: if reflect {
                     vec![Origin::Opaque]
                 } else {
-                    proc.origins(call.callee)
+                    value_targets
                 },
                 arity,
                 range: false,
@@ -369,10 +436,22 @@ impl GoReachability {
                     found = true;
                 }
                 Origin::Opaque => opaque = true,
-                key => match self.supplies.get(&key) {
-                    Some(next) => pending.extend(next),
-                    None => opaque = true,
-                },
+                Origin::IndirectArgument(index) => {
+                    if let Some(actuals) = self.indirect_arguments.get(&index) {
+                        pending.extend(actuals);
+                    }
+                }
+                key => {
+                    if let Origin::Formal(body, position) = key
+                        && self.function_values.contains(&body)
+                    {
+                        pending.push(Origin::IndirectArgument(position));
+                    }
+                    match self.supplies.get(&key) {
+                        Some(next) => pending.extend(next),
+                        None => opaque = true,
+                    }
+                }
             }
         }
         (opaque || !found, may_receive_yield)

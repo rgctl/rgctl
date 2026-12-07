@@ -743,12 +743,21 @@ fn group_work_items_from_columnar(
         let Ok(nt) = col.node_type_at(idx) else {
             continue;
         };
-        if nt != NodeType::Function {
+        if nt != NodeType::Function && nt != NodeType::Variable {
             continue;
         }
         let Ok(Some(file_path)) = col.node_file_path_str(idx) else {
             continue;
         };
+        if nt == NodeType::Variable
+            && !(file_path.ends_with(".go")
+                && col.node_code_hash_str(idx).ok().flatten().is_some()
+                && col
+                    .materialize_node_at(idx)
+                    .is_ok_and(|n| n.has_label("go_package_initializer")))
+        {
+            continue;
+        }
         if let Some(group) = by_file.get_mut(file_path) {
             group.func_indices.push(idx);
             continue;

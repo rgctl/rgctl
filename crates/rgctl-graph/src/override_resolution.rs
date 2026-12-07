@@ -70,6 +70,9 @@ impl TypeFacts {
 pub struct OverrideResolver {
     types: HashMap<Uuid, TypeFacts>,
     methods: HashMap<Uuid, OverrideMethod>,
+    // One Go method declaration can belong to several build-alternative receiver types.
+    go_alternative_owners: Vec<(Uuid, Uuid)>,
+    go_alias_contracts: HashMap<Uuid, Box<str>>,
     invalid: HashSet<Uuid>,
     prepared: bool,
 }
@@ -115,6 +118,17 @@ impl OverrideResolver {
         self.prepared = false;
     }
 
+    /// Additional structural signature when the declaring package resolves a Go alias.
+    pub fn add_go_alias_contract(&mut self, id: Uuid, identity: Box<str>) {
+        self.go_alias_contracts.insert(id, identity);
+    }
+
+    /// Attach an existing source method to another declaration of its Go receiver.
+    pub fn add_go_alternative_owner(&mut self, owner: Uuid, method: Uuid) {
+        self.go_alternative_owners.push((owner, method));
+        self.prepared = false;
+    }
+
     /// Compute bounded iterative linearizations once after hierarchy construction.
     /// Cycles, inconsistent C3 merges and excessive depth remain unresolved.
     pub fn prepare(&mut self) {
@@ -135,6 +149,17 @@ impl OverrideResolver {
                     .entry(method.name.clone())
                     .or_default()
                     .push(method.id);
+            }
+        }
+        for &(owner, id) in &self.go_alternative_owners {
+            if let Some(facts) = self.types.get_mut(&owner)
+                && let Some(method) = self.methods.get(&id)
+            {
+                facts
+                    .methods
+                    .entry(method.name.clone())
+                    .or_default()
+                    .push(id);
             }
         }
         for facts in self.types.values_mut() {

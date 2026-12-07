@@ -244,9 +244,36 @@ impl GraphBuilder {
         }
         let pending = std::mem::take(&mut self.pending_override_methods);
         let mut unresolved = Vec::new();
+        let packages = if self.has_go_types {
+            self.go_package_ids()
+        } else {
+            FxHashMap::default()
+        };
+        let mut go_owners = FxHashMap::<(u32, &str), SmallVec<[Uuid; 1]>>::default();
+        if !packages.is_empty() {
+            for (id, name) in &self.dispatch_type_names {
+                if let Some(package) = self.symbol_files.get(id).and_then(|f| packages.get(f)) {
+                    let leaf = name.rsplit('.').next().unwrap_or(name);
+                    go_owners.entry((*package, leaf)).or_default().push(*id);
+                }
+            }
+        }
+        let aliases =
+            Self::go_signature_aliases(&self.go_aliases, &self.dispatch_type_names, &packages);
         for method in pending {
             let file = self.file_str(method.file);
-            let Some(owner) = self.resolve_exact_dispatch_type(&method.owner, file) else {
+            let package = packages.get(&method.file).copied();
+            let owners = package.and_then(|p| go_owners.get(&(p, method.owner.as_ref())));
+            let owner = if let Some(owners) = owners {
+                owners
+                    .iter()
+                    .find(|id| self.symbol_files.get(id) == Some(&method.file))
+                    .or_else(|| owners.iter().min())
+                    .copied()
+            } else {
+                self.resolve_exact_dispatch_type(&method.owner, file)
+            };
+            let Some(owner) = owner else {
                 unresolved.push(method);
                 continue;
             };
@@ -271,6 +298,29 @@ impl GraphBuilder {
                 )
             ) {
                 self.member_method_ids.insert(method.id);
+            }
+            if let Some(owners) = owners
+                && self.symbol_files.get(&owner) != Some(&method.file)
+            {
+                for &alternative in owners.iter().filter(|&&id| id != owner) {
+                    self.override_resolver
+                        .add_go_alternative_owner(alternative, method.id);
+                }
+            }
+            if let Some(aliases) = package.and_then(|p| aliases.get(&p))
+                && let Some(identity) = method.identity.as_ref()
+            {
+                let parameters = self
+                    .callable_signatures
+                    .get(&method.id)
+                    .map(|s| s.owner_type_parameters.as_slice())
+                    .unwrap_or_default();
+                if let Some(expanded) =
+                    super::go_values::expand_signature_aliases(identity, aliases, parameters)
+                {
+                    self.override_resolver
+                        .add_go_alias_contract(method.id, expanded.into_boxed_str());
+                }
             }
             self.override_resolver.add_method(OverrideMethod {
                 id: method.id,

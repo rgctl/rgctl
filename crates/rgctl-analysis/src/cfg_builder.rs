@@ -588,6 +588,10 @@ pub fn seek_function_node<'a>(
     if function_kinds.contains(&node.kind())
         || crate::language_profile::native_callable_literal(language, node.kind())
         || (language == "java" && rgctl_plugin_helpers::java::initialization_name(node).is_some())
+        || (language == "go"
+            && node.kind() == "var_spec"
+            && node.byte_range() == (start_byte..end_byte)
+            && node.child_by_field_name("value").is_some())
     {
         return Ok(Some(node));
     }
@@ -1058,6 +1062,23 @@ fn build_cfg_from_function_node_inner(
     function_name: &str,
     capture_operands: bool,
 ) -> Result<ControlFlowGraph> {
+    if language == "go"
+        && func_node.kind() == "var_spec"
+        && let Some(value) = func_node.child_by_field_name("value")
+    {
+        let mut cfg = ControlFlowGraph::new();
+        if capture_operands {
+            cfg.operands =
+                crate::operands::lower_function_operands(language, func_node, value, source)?;
+        }
+        let mut builder = CfgBuilder::new(&mut cfg, language);
+        builder.visit_statement(value, source)?;
+        if builder.flow_active {
+            builder.cfg.exits.push(builder.current_block);
+        }
+        builder.cfg.prune_unreachable_blocks();
+        return Ok(cfg);
+    }
     if language == "java"
         && let Some(name) = rgctl_plugin_helpers::java::initialization_name(func_node)
         && name == function_name
