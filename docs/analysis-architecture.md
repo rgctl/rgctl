@@ -186,7 +186,8 @@ rgctl dead-code --confidence high,medium --entry-point main -f json
 # Run all rgctl-analysis unit and integration tests (with strict clippy)
 cargo clippy -p rgctl-analysis -- -D warnings
 cargo test -p rgctl-analysis
-cargo test --test centrality_audit --test slicing --test taint_security
+cargo test -p rgctl-test-suite --test algorithms -- centrality_audit:: taint_security::
+cargo test --test cli_contracts slicing::
 
 # Run Criterion benchmarks for centrality, communities, blast radius, and analysis
 cargo bench -p rgctl-analysis --bench centrality_benchmarks

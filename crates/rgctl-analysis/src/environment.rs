@@ -1034,5 +1034,5 @@ impl ParsedSourceFile {
     }
 }
 #[cfg(test)]
-#[path = "environment_tests.rs"]
+#[path = "tests/environment_tests.rs"]
 mod tests;

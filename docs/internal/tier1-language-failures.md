@@ -29,8 +29,8 @@ This ledger separates original language failures from failures exposed by approv
 
 ## Newly exposed failures resolved
 
-- [javascript::same_file_private_methods_keep_their_class_owner_and_public_name_separate](../../tests/tier1_language_acceptance/javascript.rs#L379) — Class-dependent identity checks pass; Left.runLeft has no Calls edge to Left.#finish when private/public and same-file class competitors are present.
-- [scala::companion_object_and_class_methods_keep_distinct_identity_and_dispatch](../../tests/tier1_language_acceptance/scala.rs#L387) — Distinct class/object nodes exist, but their methods lack the expected non-file Contains owner.
+- [javascript::same_file_private_methods_keep_their_class_owner_and_public_name_separate](../../crates/rgctl-test-suite/tests/conformance/tier1_language_acceptance/javascript.rs#L379) — Class-dependent identity checks pass; Left.runLeft has no Calls edge to Left.#finish when private/public and same-file class competitors are present.
+- [scala::companion_object_and_class_methods_keep_distinct_identity_and_dispatch](../../crates/rgctl-test-suite/tests/conformance/tier1_language_acceptance/scala.rs#L387) — Distinct class/object nodes exist, but their methods lack the expected non-file Contains owner.
 
 Both cases now pass after production-only fixes: JavaScript supplies a private target from a proven class owner; Scala emits exact owner-to-callable relations. Both language semantics versions are now 3 to invalidate stale cached facts. These defects were newly exposed by test coverage. An initially over-prescriptive JS QName equality assertion was corrected against the established File-vs-Native naming policy; that formatting difference is not counted as a production defect.
 

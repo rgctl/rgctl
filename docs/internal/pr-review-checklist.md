@@ -2,11 +2,11 @@
 
 > **This file is no longer a checklist.** The normative rules live in [`PRACTICES.md`](../../PRACTICES.md); review procedure and verdicts in [`REVIEW.md`](../../REVIEW.md).
 >
-> This appendix records **why** each rule exists: the corpora, incidents, and measurements that produced it. Numbers belong here (and in `tests/cold_profile_gates.rs` / [`profile.md`](profile.md)), never in the root docs — that is what let the old copy of this checklist drift out of date.
+> This appendix records **why** each rule exists: the corpora, incidents, and measurements that produced it. Numbers belong here (and in `tests/scale_perf/cold_profile_gates.rs` / [`profile.md`](profile.md)), never in the root docs — that is what let the old copy of this checklist drift out of date.
 
 **History.** This file was a 6-section checklist with an 11-row red-flag table. `AGENTS.md` carried a 15-row version of the same practices, and `docs/contributor-checklist.md` a 6-bullet version. The rules were merged into `PRACTICES.md` with stable IDs; the evidence stayed here under matching anchors.
 
-**Corpora cited:** `example/linux`, `example/kafka`, `example/metasfresh-4.9.8b`, `example/discourse`, `example/llvm-project`. Gate baselines are owned by [`tests/cold_profile_gates.rs`](../../tests/cold_profile_gates.rs).
+**Corpora cited:** `example/linux`, `example/kafka`, `example/metasfresh-4.9.8b`, `example/discourse`, `example/llvm-project`. Gate baselines are owned by [`tests/scale_perf/cold_profile_gates.rs`](../../tests/scale_perf/cold_profile_gates.rs).
 
 ---
 
@@ -82,7 +82,7 @@ Resolution must also prefer concrete definitions over prototypes (`resolve_scope
 
 New `discover` work outside `[profile]` timers creates "dark-matter" wall-time gaps where `index_secs + post_index_secs << wall_secs`, making every later performance comparison meaningless.
 
-Every top-level phase is non-overlapping and wrapped in `DiscoverStageReport`: `file_discover`, `detect_changes`, `index_extract`, `index_graph_build`, `parked_save`, `cold_open`, `topology`, `community`, `community_labels`, `complexity`, `centrality`, `dependency`, `security`, `cfg_total`, `cfg_archive`, `field_write`, `blast_build`, `blast_snapshot`, `macro_index`, `structural_sketch`, `save_analysis`, `save_tracker`, `save_dashboard`, `migration_plan`, and `--full` `semantic_index`. Enforced by `tests/profile_stage_accounting.rs`.
+Every top-level phase is non-overlapping and wrapped in `DiscoverStageReport`: `file_discover`, `detect_changes`, `index_extract`, `index_graph_build`, `parked_save`, `cold_open`, `topology`, `community`, `community_labels`, `complexity`, `centrality`, `dependency`, `security`, `cfg_total`, `cfg_archive`, `field_write`, `blast_build`, `blast_snapshot`, `macro_index`, `structural_sketch`, `save_analysis`, `save_tracker`, `save_dashboard`, `migration_plan`, and `--full` `semantic_index`. Enforced by `tests/cli_contracts/profile_stage_accounting.rs`.
 
 ## P13 — Bodiless declarations and prototype preference
 

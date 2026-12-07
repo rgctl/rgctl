@@ -25,30 +25,52 @@ Always start with unit + a small fixture. Do not open a Tier 1 PR with only “d
 
 ---
 
-## 2. Where to put tests (map)
+## 2. Where to put tests (Yes / No placement policy)
+
+Enforced mechanically in Tier-1 CI by `scripts/check-test-hygiene.py` (see issue #294):
+
+- **YES — external consolidated crate/harnesses for black-box, cross-crate, conformance, and algorithm suites:**
+  - `crates/rgctl-test-suite/tests/conformance/main.rs` — Tier-1/Tier-2/Mainframe in-process conformance, CFG, taint, and `expect-test` (`expect!` / `expect_file!`, `UPDATE_EXPECT=1 cargo test`) fixtures using `rgctl_test_suite::render_canonical_graph`.
+  - `crates/rgctl-test-suite/tests/algorithms/main.rs` — graph & CPG algorithm audits (centrality, community, blast radius, dominance, slicing, taint, exports).
+  - `crates/rgctl-test-suite/tests/metamorphic/main.rs` — 6-law metamorphic gate, determinism, stable-key invariance, snapshot diff invariance.
+  - `tests/cli_contracts/main.rs` and `tests/scale_perf/main.rs` — root binary-dependent CLI/E2E/dashboard contracts (`CARGO_BIN_EXE_rgctl`) and Gate A/B perf suites. **Do not** add standalone `[[test]]` entries to root `Cargo.toml` (`autotests = false`).
+- **NO — do NOT move private white-box unit tests into external `tests/`:**
+  - Production `.rs` files follow a **0-LOC inline `#[cfg(test)]` policy**: keep production code clean by putting unit tests in `crates/<crate>/src/tests/<module>_tests.rs` wired via a 2-line `#[cfg(test)] #[path = "tests/<module>_tests.rs"] mod tests;`. This preserves private visibility with zero `pub` API leakage and zero extra linked binaries.
 
 ```text
 crates/rgctl-lang-{id}/
-  src/…                    # plugin + unit tests (#[cfg(test)]); single-pass extract_all
+  src/
+    plugin.rs              # production code + 2-line #[cfg(test)] #[path = "tests/plugin_tests.rs"] mod tests;
+    tests/plugin_tests.rs  # white-box unit tests (0 extra link binaries)
   {id}-ast-coverage.json   # grammar kind → extraction intent (build-gated)
 
-tests/fixtures/{id}/
-  langfeatures/…           # small sources for langfeatures / CFG probes
-  …                        # optional taint / edge-case snippets
+crates/rgctl-test-suite/
+  src/lib.rs               # shared extract_graph + render_canonical_graph + expect-test
+  tests/
+    conformance/main.rs    # single binary: all in-process language conformance/CFG/taint suites
+    algorithms/main.rs     # single binary: graph & CPG algorithm audits
+    metamorphic/main.rs    # single binary: metamorphic, determinism, stable-key suites
 
 tests/
-  {id}_langfeatures.rs     # Structured-query gates on ecommerce or fixtures
-  {id}_cfg_analysis.rs     # CFG/PDG after discover --with-cfg
-  {id}_taint.rs            # source→sink (or declarative pack) gate
-  dashboard_ecommerce_{id}.rs
+  cli_contracts/main.rs    # single binary: CLI/E2E/dashboard tests (CARGO_BIN_EXE_rgctl)
+  scale_perf/main.rs       # single binary: Gate A/B cold_profile_gates & scale gates
+  graph_correctness.rs     # 17-dimension ecommerce correctness runner
+  fixtures/{id}/           # small sources for conformance / CFG / taint probes
 
 rgctl-tests/ecommerce-{id}/
   src/…                    # multi-file sample app
   correctness/
     expected-facts.json    # graph_correctness harness (required for CI coverage)
+```
 
-Cargo.toml                 # [[test]] entries for each new integration binary
-.github/workflows/ci.yml   # only if you add a named always-on QE step
+Filter any consolidated harness by module or language name:
+
+```bash
+cargo test -p rgctl-test-suite --test conformance puppet
+cargo test -p rgctl-test-suite --test algorithms centrality_audit
+cargo test -p rgctl-test-suite --test metamorphic
+cargo test --test cli_contracts subprocess_golden_path
+cargo test --release --test scale_perf linux_cold_discover_within_baseline -- --ignored --nocapture
 ```
 
 **Copy from a neighbor language** (same family helps):
@@ -90,27 +112,27 @@ Add **all** of the following before calling the language “fully supported.” 
 | T3 | `tests/fixtures/{id}/langfeatures/` (+ optional) | Snippets for features you claim (methods, generics, embeds, …) |
 | T4 | `tests/{id}_langfeatures.rs` + `[[test]]` | After `discover -l {id}`, structured queries (`find`, `callers`, `relations`) find harness symbols and expected `Calls` |
 | T5 | `tests/{id}_cfg_analysis.rs` | `discover --with-cfg`: CFG block/edge counts or kinds for a branching + looping function |
-| T6 | `tests/{id}_taint.rs` + `rules/taint/{id}.yaml` | At least one source→sink path (or pack hit) with `--with-cfg --with-taint` |
+| T6 | `crates/rgctl-test-suite/tests/conformance/{id}_taint.rs` + `rules/taint/{id}.yaml` | At least one source→sink path (or pack hit) with `--with-cfg --with-taint` |
 | T7 | `rgctl-tests/ecommerce-{id}/` | Multi-file sample with real calls across files |
 | T8 | `…/correctness/expected-facts.json` | Registered in `tests/graph_correctness.rs` `PROJECTS`; `min_functions` / `min_calls_edges` (prefer exact harness symbols when stable) |
-| T9 | `tests/dashboard_ecommerce_{id}.rs` | Release discover with dashboard harness flags; CFG index available |
-| T10 | Field-write / Layer F golden (if CPG claimed) | `{id}_cfg_captures_field_write_and_query` pattern in `field_write.rs` — see Tier 1 Layer F |
-| T11 | Gate B cold discover (scale) | ~10k-file corpus entry in [AGENTS.md](../AGENTS.md) Gate B table + baseline in `tests/cold_profile_gates.rs` once numbers exist |
+| T9 | `tests/cli_contracts/dashboard_ecommerce_{id}.rs` | Release discover with dashboard harness flags; CFG index available |
+| T10 | Field-write / Layer F golden (if CPG claimed) | `{id}_cfg_captures_field_write_and_query` pattern in `crates/rgctl-analysis/src/tests/field_write_tests.rs` — see Tier 1 Layer F |
+| T11 | Gate B cold discover (scale) | ~10k-file corpus entry in [AGENTS.md](../AGENTS.md) Gate B table + baseline in `tests/scale_perf/cold_profile_gates.rs` once numbers exist |
 
 **Shared graph QE (no new binary required, but your fixtures must pass):**
 
 | Suite | Command | Your language is covered when… |
 |-------|---------|--------------------------------|
 | 17-Dimension Graph Correctness + `INV-1..INV-9` | `cargo test --test graph_correctness` | Registered in `tests/graph_correctness.rs` (`rgctl-tests/ecommerce-{id}` or `tests/fixtures/correctness_matrix/{id}`) with `expected-facts.json` v2 (covers all 24 Tier-1 languages; runs in isolated `TempDir` sandboxes) |
-| Fast 6-Law In-Process Metamorphic Gate | `cargo test --test metamorphic_correctness_qe` | Listed in all 24 Tier-1 snippets (verifies Law 1 Mode Monotonicity, Law 2 Sibling Edit Isolation, Law 3 Cold vs Incremental `IncrementalUpdater` Equivalence, Law 4 Lazy vs `--with-cfg` CPG Equivalence across 22 CFG languages, Law 5 `diff_snapshots` Semantic Classification, Law 6 `content_digest` Bitwise Determinism, + multi-repo `merge`) |
-| Lossless Writeback Round-Trip | `cargo test --test writeback_roundtrip_tier1` | Listed in all 24 Tier-1 plugins (verifies Red-Green `NodeRow` spans, trivia preservation, and surgical identifier rename) |
-| Stable-Key Line-Shift | `cargo test --test stable_key_invariance_qe` | Listed in all 24 Tier-1 languages in `LANGS` (prepend 15 comments/blanks → `diff_snapshots` adds/removes **0** nodes/edges; **do not** put line numbers in `qualified_name`) |
-| 20-Language Taint & Sanitizer Matrix | `cargo test --test taint_analysis` | Covered in `taint_tier1_all_20_languages_intra_inter_and_sanitizer` (intra-procedural taint, dominating sanitizer suppression, and inter-procedural `InterproceduralSlicer` flow) |
-| 16-Language OOP/Trait MRO & Dispatch | `cargo test --test cross_language_mro_and_di` | Covered in `all_16_oop_trait_languages_mro_overrides_inherited_dispatch_and_unqualified_calls` (`Extends`/`Implements`/`Overrides`, inherited call dispatch, and unqualified intra-class calls) |
-| Mainframe Triad (`cobol`, `pli`, `jcl`) | `cargo test --test mainframe_plugins_correctness` | Paragraphs/procedures/job steps, COBOL `PROCEDURE DIVISION` `<entry>` callable linking, JCL `PEND` scoping, `DD DSN=` dataset `References`, + `INV-1..INV-9` |
-| Tier-2 `tags.scm` (42) + Config Formats (5) | `cargo test --test tier2_query_plugins_correctness` | All 39 `default_registry()` + 3 standalone `QueryLanguagePlugin` crates, `.m` ObjC/MATLAB disambiguation, all 5 `ConfigFormatPlugin`s (`UsesConfig`), concrete byte spans, + `INV-1..INV-9` |
-| Extraction determinism | `cargo test --test graph_determinism_qe` | Multi-file fixture; counts and `content_digest` stable across file order / thread count |
-| Cross-feature QE | `cargo test --test cross_feature_qe` | Collision / CALLS↔blast↔CFG agreement on shared fixtures |
+| Fast 6-Law In-Process Metamorphic Gate | `cargo test -p rgctl-test-suite --test metamorphic metamorphic_correctness_qe` | Listed in all 24 Tier-1 snippets (verifies Law 1 Mode Monotonicity, Law 2 Sibling Edit Isolation, Law 3 Cold vs Incremental `IncrementalUpdater` Equivalence, Law 4 Lazy vs `--with-cfg` CPG Equivalence across 22 CFG languages, Law 5 `diff_snapshots` Semantic Classification, Law 6 `content_digest` Bitwise Determinism, + multi-repo `merge`) |
+| Lossless Writeback Round-Trip | `cargo test --test cli_contracts writeback_roundtrip_tier1` | Listed in all 24 Tier-1 plugins (verifies Red-Green `NodeRow` spans, trivia preservation, and surgical identifier rename) |
+| Stable-Key Line-Shift | `cargo test -p rgctl-test-suite --test metamorphic stable_key_invariance_qe` | Listed in all 24 Tier-1 languages in `LANGS` (prepend 15 comments/blanks → `diff_snapshots` adds/removes **0** nodes/edges; **do not** put line numbers in `qualified_name`) |
+| 20-Language Taint & Sanitizer Matrix | `cargo test -p rgctl-test-suite --test algorithms taint_analysis` | Covered in `taint_tier1_all_20_languages_intra_inter_and_sanitizer` (intra-procedural taint, dominating sanitizer suppression, and inter-procedural `InterproceduralSlicer` flow) |
+| 16-Language OOP/Trait MRO & Dispatch | `cargo test --test cli_contracts cross_language_mro_and_di` | Covered in `all_16_oop_trait_languages_mro_overrides_inherited_dispatch_and_unqualified_calls` (`Extends`/`Implements`/`Overrides`, inherited call dispatch, and unqualified intra-class calls) |
+| Mainframe Triad (`cobol`, `pli`, `jcl`) | `cargo test -p rgctl-test-suite --test conformance mainframe_plugins_correctness` | Paragraphs/procedures/job steps, COBOL `PROCEDURE DIVISION` `<entry>` callable linking, JCL `PEND` scoping, `DD DSN=` dataset `References`, + `INV-1..INV-9` |
+| Tier-2 `tags.scm` (42) + Config Formats (5) | `cargo test -p rgctl-test-suite --test conformance tier2_query_plugins_correctness` | All 39 `default_registry()` + 3 standalone `QueryLanguagePlugin` crates, `.m` ObjC/MATLAB disambiguation, all 5 `ConfigFormatPlugin`s (`UsesConfig`), concrete byte spans, + `INV-1..INV-9` |
+| Extraction determinism | `cargo test -p rgctl-test-suite --test metamorphic graph_determinism_qe` | Multi-file fixture; counts and `content_digest` stable across file order / thread count |
+| Cross-feature QE | `cargo test --test cli_contracts cross_feature_qe` | Collision / CALLS↔blast↔CFG agreement on shared fixtures |
 
 ---
 
@@ -175,29 +197,24 @@ After discover, `graph_correctness` (along with the metamorphic, mainframe, and 
 ### Cold / Gate B
 
 - Small fixtures never replace Gate B
-- When ready: fetch corpus (`./scripts/fetch-profile-repos.sh`), record `wall_secs` / nodes from `[profile] discover summary`, add ignored gate + baseline (+10%) in `tests/cold_profile_gates.rs`
+- When ready: fetch corpus (`./scripts/fetch-profile-repos.sh`), record `wall_secs` / nodes from `[profile] discover summary`, add ignored gate + baseline (+10%) in `tests/scale_perf/cold_profile_gates.rs`
 - Document corpus path and env override in [AGENTS.md](../AGENTS.md) Gate B table
 
 ---
 
-## 5. Wiring a new integration test binary
+## 5. Wiring a new conformance or CLI test module
 
-1. Add `tests/{name}.rs`.
-2. Register in root `Cargo.toml`:
+Do **not** add new top-level `[[test]]` entries to root `Cargo.toml` (`scripts/check-test-hygiene.py` rejects them):
 
-```toml
-[[test]]
-name = "{id}_langfeatures"
-path = "tests/{id}_langfeatures.rs"
-```
-
-3. Run with:
+1. For in-process language conformance / CFG / taint tests (preferred), add a submodule under `crates/rgctl-test-suite/tests/conformance/{name}.rs` and register `mod {name};` in `crates/rgctl-test-suite/tests/conformance/main.rs` (use `rgctl_test_suite::render_canonical_graph` + `expect!` for concise snapshot assertions).
+2. For CLI-binary tests (`CARGO_BIN_EXE_rgctl`), add a submodule under `tests/cli_contracts/{name}.rs` and register `mod {name};` in `tests/cli_contracts/main.rs`.
+3. Run with a module filter:
 
 ```bash
-cargo test --test {id}_langfeatures -- --nocapture
+cargo test -p rgctl-test-suite --test conformance {name} -- --nocapture
+# or for CLI binary tests:
+cargo test --test cli_contracts {name} -- --nocapture
 ```
-
-4. CI already runs `cargo test --workspace --lib --bins --tests`, so new `[[test]]` binaries are included. Add a **named** step in `.github/workflows/ci.yml` only for slow release gates (dashboard, scale) that should stay visible in the Actions UI.
 
 ---
 
@@ -206,34 +223,29 @@ cargo test --test {id}_langfeatures -- --nocapture
 Replace `{id}` with your language id (`ruby`, `kotlin`, …).
 
 ```bash
-# Format / lint (touched crates)
-cargo fmt --all -- --check
-cargo clippy -p rgctl-lang-{id} -p rgctl-languages -p rgctl-analysis -- -D warnings
+# Format / lint / test-hygiene (touched crates + policy)
+./scripts/preflight-pr.sh --quick
 
 # AST coverage drift (single-pass KindDispatchTable manifests)
-cargo check -p rgctl-languages
-# optional strict / runtime hit tracking:
-# RGCTL_AST_COVERAGE_STRICT=1 cargo check -p rgctl-languages
+RGCTL_AST_COVERAGE_STRICT=1 cargo check -p rgctl-languages
+# optional runtime hit tracking:
 # RGCTL_AST_COVERAGE_TRACK=1 cargo test -p rgctl-lang-{id} --test {id}_depth_extraction
 
 # Plugin units
 cargo test -p rgctl-lang-{id}
 
-# Language integration binaries you added
-cargo test --test {id}_langfeatures -- --nocapture
-cargo test --test {id}_cfg_analysis -- --nocapture
-cargo test --test {id}_taint -- --nocapture
+# Consolidated language conformance / CFG / taint
+cargo test -p rgctl-test-suite --test conformance {id} -- --nocapture
 
 # Graph correctness (includes your ecommerce-{id} once registered)
 cargo test --test graph_correctness -- --nocapture
 
-# Shared QE (stable keys + determinism)
-cargo test --test stable_key_invariance_qe -- --nocapture
-cargo test --test graph_determinism_qe -- --nocapture
+# Shared QE (metamorphic + stable keys + determinism)
+cargo test -p rgctl-test-suite --test metamorphic -- --nocapture
 
 # Dashboard (release)
 cargo build --release --bin rgctl
-cargo test --release --test dashboard_ecommerce_{id} -- --nocapture
+cargo test --release --test cli_contracts dashboard_ecommerce_{id}:: -- --nocapture
 
 # Full contributor workflow (when ready)
 # see contributor-checklist.md §5

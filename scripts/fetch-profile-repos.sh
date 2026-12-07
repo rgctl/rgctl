@@ -186,4 +186,4 @@ echo
 echo "All requested example repos are available under: $EXAMPLE_DIR"
 echo "Build: cargo build --release --bin rgctl"
 echo "Cold profile gates:"
-echo "  cargo test --release --test cold_profile_gates -- --ignored --nocapture --test-threads=1"
+echo "  cargo test --release --test scale_perf cold_profile_gates -- --ignored --nocapture --test-threads=1"

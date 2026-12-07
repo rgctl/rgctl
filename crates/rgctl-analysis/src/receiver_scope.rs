@@ -312,5 +312,5 @@ pub fn receiver_scope_facts(
 }
 
 #[cfg(test)]
-#[path = "receiver_scope_tests.rs"]
+#[path = "tests/receiver_scope_tests.rs"]
 mod tests;

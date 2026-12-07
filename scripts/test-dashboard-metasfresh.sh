@@ -36,7 +36,7 @@ log "discover . --with-cfg --with-security --with-taint in $REPO (this takes a l
 /usr/bin/time -p "$ROOT/target/release/rgctl" -r "$REPO" discover . --with-cfg --with-security --with-taint
 
 log "metasfresh dashboard gates"
-cargo test --release --test dashboard_metasfresh -- --ignored --nocapture
-cargo test --release --test dashboard_metasfresh metasfresh_dashboard_bundle_when_cache_present -- --nocapture
+cargo test --release --test cli_contracts dashboard_metasfresh:: -- --ignored --nocapture
+cargo test --release --test cli_contracts dashboard_metasfresh::metasfresh_dashboard_bundle_when_cache_present -- --nocapture
 
 log "preview: cd $REPO/.rgctl/dashboard && python3 -m http.server 8765"

@@ -51,14 +51,14 @@ cargo test --test rgctl_no_daemon -- --test-threads=1
 
 | File | Test | Corpus | Wall (reference M3 Pro) |
 |------|------|--------|---------------------------|
-| `tests/rgctl_no_daemon.rs` | `linux_no_daemon_discover_and_query_smoke` | `example/linux` | ~145 s discover |
-| `tests/cold_profile_gates.rs` | `linux_cold_discover_within_baseline` | `example/linux` | baseline 145 s |
-| `tests/cold_profile_gates.rs` | `metasfresh_cold_discover_within_baseline` | `example/metasfresh-4.9.8b` | baseline 74 s (`--full`) |
+| `tests/cli_contracts/rgctl_no_daemon.rs` | `linux_no_daemon_discover_and_query_smoke` | `example/linux` | ~145 s discover |
+| `tests/scale_perf/cold_profile_gates.rs` | `linux_cold_discover_within_baseline` | `example/linux` | baseline 145 s |
+| `tests/scale_perf/cold_profile_gates.rs` | `metasfresh_cold_discover_within_baseline` | `example/metasfresh-4.9.8b` | baseline 74 s (`--full`) |
 
 ```bash
 cargo build --release --bin rgctl
-cargo test --release --test rgctl_no_daemon linux_no_daemon -- --ignored --nocapture
-cargo test --release --test cold_profile_gates -- --ignored --nocapture --test-threads=1
+cargo test --release --test cli_contracts rgctl_no_daemon::linux_no_daemon -- --ignored --nocapture
+cargo test --release --test scale_perf cold_profile_gates -- --ignored --nocapture --test-threads=1
 ```
 
 **Discover cwd:** cold gates use `.current_dir(repo)` + `discover .` — not `-r repo discover .` from project root.
@@ -89,9 +89,9 @@ Reference symbols from [ecommerce-java README](../../rgctl-tests/ecommerce-java/
 
 | File | Role |
 |------|------|
-| `tests/discover_full_serve.rs` | `--full` pipeline + foreground serve |
-| `tests/cold_profile_gates.rs` | kafka, k8s-website markdown, obsidian export gates |
-| Dashboard `tests/dashboard_ecommerce_*.rs` | Per-language dashboard bundles |
+| `tests/cli_contracts/discover_full_serve.rs` | `--full` pipeline + foreground serve |
+| `tests/scale_perf/cold_profile_gates.rs` | kafka, k8s-website markdown, obsidian export gates |
+| Dashboard `tests/cli_contracts/dashboard_ecommerce_*.rs` | Per-language dashboard bundles |
 | `tests/Containerfile` + `scripts/run-container-with-limits-smoke.sh` | Podman/Docker `--with-limits` smoke with `example/linux` mounted (`SMOKE_SCOPE=scripts` default) |
 
 ---

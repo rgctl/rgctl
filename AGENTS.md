@@ -81,12 +81,12 @@ Deep stage timings and reference machine notes: [docs/internal/profile.md](docs/
 
 ```bash
 cargo build --release --bin rgctl
-cargo test --release --test cold_profile_gates linux_cold_discover_within_baseline -- --ignored --nocapture
+cargo test --release --test scale_perf linux_cold_discover_within_baseline -- --ignored --nocapture
 ```
 
 ### Gate B — language-scale (~10k source files)
 
-Language changes add (or document) a language-filtered cold discover on a ~10k-file corpus. Record `wall_secs`, `nodes`, `functions`, `index_graph_build` from `[profile] discover summary`; add a gate in `tests/cold_profile_gates.rs` once baselined (+10%).
+Language changes add (or document) a language-filtered cold discover on a ~10k-file corpus. Record `wall_secs`, `nodes`, `functions`, `index_graph_build` from `[profile] discover summary`; add a gate in `tests/scale_perf/cold_profile_gates.rs` once baselined (+10%).
 
 Fetch: `./scripts/fetch-profile-repos.sh`
 
@@ -126,11 +126,11 @@ File counts are approximate (goal **O(10⁴)** sources). Exclude `vendor/`, `nod
 
 | Kind | Command | Practice |
 |------|---------|----------|
-| Pre-flight PR gate | `./scripts/preflight-pr.sh` (or `--lint`, `--qe`, `--perf`, `--full`) | **Mandatory** before PR / task completion; default runs Tier 1 (`ci-lint.yml`: fmt, clippy `--all-targets`, `RGCTL_AST_COVERAGE_STRICT=1`) + Tier 2 (`ci.yml`: unit & core integration tests) |
-| Workspace | `cargo test` | Default before merge for touched crates |
-| Release CLI goldens | `cargo test --release --test subprocess_golden_path` (and related) | CLI surface changes |
-| Cold profile gates | `cargo test --release --test cold_profile_gates -- --ignored --nocapture --test-threads=1` | Perf / extraction / ingest; **Gate A** for scale-sensitive work |
-| Dashboard / lang | `dashboard_*`, langfeature / ecommerce fixture tests | When that path changes |
+| Pre-flight PR gate | `./scripts/preflight-pr.sh` (or `--lint`, `--qe`, `--perf`, `--full`) | **Mandatory** before PR / task completion; default runs Tier 1 (`ci-lint.yml`: fmt, clippy, `check-test-hygiene.py`, `RGCTL_AST_COVERAGE_STRICT=1`) + Tier 2 (`ci.yml`: unit & consolidated core suites) |
+| Workspace unit tests | `cargo test --workspace --lib` | Private unit tests live in `crates/<c>/src/tests/<mod>_tests.rs` via `#[path]` (0-LOC inline policy) |
+| Consolidated suites | `cargo test -p rgctl-test-suite --test conformance\|algorithms\|metamorphic` | In-process conformance (with `expect-test`), algorithms, and metamorphic gates |
+| Release CLI goldens | `cargo test --release --test cli_contracts subprocess_golden_path` | CLI surface changes (`CARGO_BIN_EXE_rgctl`) |
+| Cold profile gates | `cargo test --release --test scale_perf cold_profile_gates -- --ignored --nocapture --test-threads=1` | Perf / extraction / ingest; **Gate A** for scale-sensitive work |
 | Corpora | `./scripts/fetch-profile-repos.sh` | Before ignored gates needing `example/` |
 
 Warm or partial `.rgctl/` **invalidates** cold timings.

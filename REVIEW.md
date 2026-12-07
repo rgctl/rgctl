@@ -74,10 +74,10 @@ Performance claims need measurement; the reviewer's job is to check the claim's 
 | "Faster / no regression" | Cold `[profile]` run: `cargo build --release --bin rgctl`, `rm -rf <corpus>/.rgctl/`, run from inside the corpus, `RUST_LOG=info,profile=info` |
 | Wall-time comparison | Median of ≥3 runs, before/after, same machine |
 | Memory | Peak RSS reported alongside wall time |
-| Stage accounting | `|wall_secs - accounted_secs| < 0.5 s` (`cargo test --test profile_stage_accounting`) |
+| Stage accounting | `|wall_secs - accounted_secs| < 0.5 s` (`cargo test --test cli_contracts profile_stage_accounting`) |
 | Scale-sensitive change | The relevant Gate A/B test named and run (see [`AGENTS.md`](AGENTS.md) §Gate A) |
 
-Warm or partial `.rgctl/` invalidates any wall-time claim — check for it before believing a number. Evidence-table form: [`docs/internal/PR-check.md`](docs/internal/PR-check.md) §7. Baselines are owned by `tests/cold_profile_gates.rs`; never quote a number from prose.
+Warm or partial `.rgctl/` invalidates any wall-time claim — check for it before believing a number. Evidence-table form: [`docs/internal/PR-check.md`](docs/internal/PR-check.md) §7. Baselines are owned by `tests/scale_perf/cold_profile_gates.rs`; never quote a number from prose.
 
 ## 7. Output contract
 
