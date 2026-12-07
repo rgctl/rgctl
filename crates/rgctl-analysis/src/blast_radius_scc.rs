@@ -45,6 +45,8 @@ pub struct BlastRadiusEngine {
     node_to_scc: HashMap<Uuid, NodeIndex>,
     /// SCC index → original node UUIDs mapping
     scc_members: Vec<Vec<Uuid>>,
+    /// Original Calls edges sorted by (callee, caller), including intra-SCC edges.
+    incoming_calls: Vec<(Uuid, Uuid)>,
     /// Precomputed reachability (eager at build time; lazy after snapshot load).
     reachability: ReachabilityStore,
     /// Total number of SCCs
@@ -174,9 +176,13 @@ impl BlastRadiusEngine {
         // Step 5: Add call edges between SCCs
         let mut added_edges: HashMap<(usize, usize), ()> = HashMap::new();
 
-        let _ = view.for_each_edge(|src, dst, ty| {
+        let mut incoming_calls = Vec::new();
+        view.for_each_edge(|src, dst, ty| {
             if ty != EdgeType::Calls {
                 return;
+            }
+            if let (Some(from), Some(to)) = (view.get_uuid(src), view.get_uuid(dst)) {
+                incoming_calls.push((to, from));
             }
             let from_scc = node_to_scc_idx[src.index()];
             let to_scc = node_to_scc_idx[dst.index()];
@@ -190,7 +196,9 @@ impl BlastRadiusEngine {
                     dag.add_edge(scc_node_indices[from_scc], scc_node_indices[to_scc], ());
                 });
             }
-        });
+        })?;
+        incoming_calls.sort_unstable();
+        incoming_calls.dedup();
 
         tracing::info!(
             dag_nodes = dag.node_count(),
@@ -248,6 +256,7 @@ impl BlastRadiusEngine {
             dag,
             node_to_scc,
             scc_members,
+            incoming_calls,
             reachability,
             scc_count,
         })
@@ -312,16 +321,12 @@ impl BlastRadiusEngine {
             }
         }
 
-        // Calculate direct callers from incoming call SCC edges
-        let mut direct_caller_ids = Vec::new();
-        for incoming_scc in self
-            .dag
-            .neighbors_directed(*scc_idx, petgraph::Direction::Incoming)
-        {
-            for &uuid in &self.scc_members[incoming_scc.index()] {
-                direct_caller_ids.push(uuid);
-            }
-        }
+        let start = self.incoming_calls.partition_point(|(to, _)| *to < func_id);
+        let direct_caller_ids: Vec<_> = self.incoming_calls[start..]
+            .iter()
+            .take_while(|(to, _)| *to == func_id)
+            .map(|(_, from)| *from)
+            .collect();
 
         let impact_count = impact_zone_ids.len();
         let direct_count = direct_caller_ids.len();
@@ -447,6 +452,7 @@ impl BlastRadiusEngine {
                     (a.index(), b.index())
                 })
                 .collect(),
+            incoming_calls: self.incoming_calls.clone(),
             scc_members: self.scc_members.clone(),
             scc_names: self
                 .dag
@@ -498,6 +504,7 @@ impl BlastRadiusEngine {
             dag,
             node_to_scc,
             scc_members: snapshot.scc_members,
+            incoming_calls: snapshot.incoming_calls,
             reachability,
             scc_count: snapshot.scc_count,
         })
@@ -604,6 +611,26 @@ mod tests {
             .unwrap();
 
         backend
+    }
+
+    #[test]
+    fn direct_callers_are_the_original_edges_inside_and_between_components() {
+        let backend = build_with_cycle();
+        let engine = BlastRadiusEngine::build(&backend).unwrap();
+        let restored =
+            BlastRadiusEngine::from_engine_snapshot(engine.to_engine_snapshot("graph".into()))
+                .unwrap();
+        let nodes = backend.all_nodes().unwrap();
+        let id = |s: &str| nodes.iter().find(|n| n.name == s).unwrap().id;
+        for engine in [&engine, &restored] {
+            let mut expected = vec![id("a"), id("d")];
+            expected.sort_unstable();
+            assert_eq!(engine.analyze(id("b")).unwrap().direct_caller_ids, expected);
+            assert_eq!(
+                engine.analyze(id("c")).unwrap().direct_caller_ids,
+                [id("b")]
+            );
+        }
     }
 
     #[test]

@@ -21,8 +21,8 @@ use crate::blast_radius_scc::BlastRadiusEngine;
 pub const BLAST_SNAPSHOT_MAGIC: [u8; 4] = *b"RBSE";
 /// Legacy dense reachability format.
 pub const BLAST_SNAPSHOT_VERSION_V1: u32 = 1;
-/// Sparse + zstd-compressed reachability rows.
-pub const BLAST_SNAPSHOT_VERSION: u32 = 2;
+/// Sparse reachability plus original direct-call endpoints.
+pub const BLAST_SNAPSHOT_VERSION: u32 = 3;
 /// Default blast engine snapshot filename under `.rgctl/`.
 pub const BLAST_SNAPSHOT_FILE: &str = "blast_engine.snapshot.bin";
 
@@ -44,6 +44,8 @@ pub struct BlastEngineSnapshot {
     pub scc_count: usize,
     /// SCC DAG edges (from_idx, to_idx).
     pub dag_edges: Vec<(usize, usize)>,
+    /// Original (callee, caller) pairs in sorted order.
+    pub incoming_calls: Vec<(Uuid, Uuid)>,
     /// Member UUIDs per SCC.
     pub scc_members: Vec<Vec<Uuid>>,
     /// Display name per SCC.
@@ -387,7 +389,7 @@ fn parse_graph_digest_from_mmap(mmap: &[u8]) -> Option<String> {
         return None;
     }
     let version = u32::from_le_bytes(mmap[4..8].try_into().ok()?);
-    if version != BLAST_SNAPSHOT_VERSION && version != BLAST_SNAPSHOT_VERSION_V1 {
+    if version != BLAST_SNAPSHOT_VERSION {
         return None;
     }
     let payload_len = u64::from_le_bytes(mmap[8..16].try_into().ok()?) as usize;
@@ -414,7 +416,7 @@ fn parse_blast_payload(bytes: &[u8]) -> Result<BlastEngineSnapshot> {
         return Err(Error::SerdeError("invalid blast snapshot magic".into()));
     }
     let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-    if version != BLAST_SNAPSHOT_VERSION && version != BLAST_SNAPSHOT_VERSION_V1 {
+    if version != BLAST_SNAPSHOT_VERSION {
         return Err(Error::SerdeError(format!(
             "unsupported blast snapshot version {version}"
         )));
@@ -433,7 +435,7 @@ fn serde_err(e: bincode::Error) -> Error {
 /// Load engine from disk if digest matches.
 pub fn try_load_engine(repo_root: &Path, graph_digest: &str) -> Result<Option<BlastRadiusEngine>> {
     let path = BlastEngineSnapshot::default_path(repo_root);
-    if !path.exists() {
+    if !BlastEngineSnapshot::digest_matches(&path, graph_digest)? {
         return Ok(None);
     }
     let snap = BlastEngineSnapshot::load_from_path(&path)?;
@@ -456,6 +458,7 @@ mod tests {
             graph_digest: "abc123digest".into(),
             scc_count: 2,
             dag_edges: vec![],
+            incoming_calls: Vec::new(),
             scc_members: vec![vec![], vec![]],
             scc_names: vec!["a".into(), "b".into()],
             node_to_scc: vec![],
@@ -511,6 +514,7 @@ mod tests {
             graph_digest: "test".into(),
             scc_count,
             dag_edges: vec![],
+            incoming_calls: Vec::new(),
             scc_members: vec![vec![]; scc_count],
             scc_names: vec!["a".into(); scc_count],
             node_to_scc: vec![],
@@ -594,6 +598,7 @@ mod tests {
             graph_digest: "lazy".into(),
             scc_count,
             dag_edges: vec![],
+            incoming_calls: Vec::new(),
             scc_members: vec![vec![]; scc_count],
             scc_names: vec!["a".into(); scc_count],
             node_to_scc: vec![],
@@ -614,6 +619,7 @@ mod tests {
             graph_digest: "flat".into(),
             scc_count: 3,
             dag_edges: vec![(0, 1), (1, 2)],
+            incoming_calls: Vec::new(),
             scc_members: vec![vec![], vec![], vec![]],
             scc_names: vec!["a".into(), "b".into(), "c".into()],
             node_to_scc: vec![],
