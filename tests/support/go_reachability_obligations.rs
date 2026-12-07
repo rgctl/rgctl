@@ -482,6 +482,190 @@ mod witnesses {
         assert!(!view.edges.contains(&(from, to, EdgeType::Calls)));
     }
 
+    mod remaining {
+        use super::*;
+
+        fn reviewed(case: &str) -> tempfile::TempDir {
+            copy_fixture(&format!("witnesses/review/{case}"))
+        }
+
+        fn require_candidate(view: &View, caller: &str, target: &str, source: &str, call: &str) {
+            let caller = view.endpoint(caller, true).unwrap();
+            let target = view.endpoint(target, true).unwrap();
+            let query = view.combined.as_ref().unwrap();
+            assert!(
+                query
+                    .invocation_candidates(caller, source.find(call).unwrap() as u32)
+                    .contains(&target),
+                "missing target at {call}"
+            );
+            assert_eq!(query.assess(&[caller], target), Candidate);
+        }
+
+        macro_rules! callback {
+            ($test:ident, $case:literal, $caller:literal, $call:literal, $target:literal) => {
+                #[test]
+                fn $test() {
+                    let repo = reviewed($case);
+                    let src = fs::read_to_string(repo.path().join("main.go")).unwrap();
+                    require_candidate(&discover(repo.path()), $caller, $target, &src, $call);
+                }
+            };
+        }
+        callback!(
+            method_expression_receiver,
+            "methodexpr",
+            "W.Invoke",
+            "f()",
+            "B"
+        );
+        callback!(
+            imported_callable_variable,
+            "importvar",
+            "Invoke",
+            "shared.F()",
+            "B"
+        );
+        callback!(named_bare_return, "bareret", "Invoke", "f()}", "B");
+        callback!(
+            reflection_bound_call,
+            "refcallvalue",
+            "Invoke",
+            "dispatch(nil)",
+            "B"
+        );
+        callback!(
+            reflection_makefunc_value,
+            "makefunc",
+            "Invoke",
+            "f(1, 2, 3)",
+            "Bridge"
+        );
+        callback!(
+            same_package_omitted_supplier,
+            "partial",
+            "Invoke",
+            "f()",
+            "B"
+        );
+
+        fn contract(
+            view: &View,
+            owner: &str,
+            interface: &str,
+            implementation: &str,
+            declaration: &str,
+        ) {
+            assert!(
+                view.implementation_check(owner, interface).represented,
+                "{owner} implements {interface}"
+            );
+            let body = view.endpoint(implementation, true).unwrap();
+            let member = view.endpoint(declaration, true).unwrap();
+            assert!(
+                view.edges.contains(&(body, member, EdgeType::Overrides)),
+                "{implementation} overrides {declaration}"
+            );
+            assert_eq!(
+                view.combined.as_ref().unwrap().assess(&[member], body),
+                Candidate
+            );
+        }
+        macro_rules! signature {
+            ($test:ident, $case:literal, $owner:literal, $interface:literal, $body:literal, $member:literal) => {
+                #[test]
+                fn $test() {
+                    let repo = reviewed($case);
+                    contract(&discover(repo.path()), $owner, $interface, $body, $member);
+                }
+            };
+        }
+        signature!(builtin_aliases, "builtin", "W", "I", "W.M", "I.M");
+        signature!(
+            nested_function_parameter_names,
+            "rawsig",
+            "W",
+            "I",
+            "W.M",
+            "I.M"
+        );
+        signature!(different_import_names, "impname", "W", "I", "W.M", "I.M");
+        signature!(
+            qualified_local_type,
+            "qualified",
+            "Writer",
+            "Store",
+            "Writer.Save",
+            "Store.Save"
+        );
+
+        #[test]
+        fn tagged_aliases_keep_both_witnesses() {
+            let repo = reviewed("tagged");
+            let view = discover(repo.path());
+            for owner in ["W", "V"] {
+                contract(&view, owner, "I", &format!("{owner}.M"), "I.M");
+            }
+        }
+
+        #[test]
+        fn mutually_exclusive_promotions_keep_both_witnesses() {
+            let repo = reviewed("promoted");
+            let view = discover(repo.path());
+            for body in ["Left.M", "Right.M"] {
+                contract(&view, "W", "I", body, "I.M");
+            }
+        }
+
+        #[test]
+        fn package_rename_preserves_warm_and_cold_candidates() {
+            let warm = reviewed("rename");
+            let cold = reviewed("rename");
+            let path = warm.path().join("main.go");
+            let src = fs::read_to_string(&path).unwrap();
+            fs::write(&path, src.replace("package libs", "package main")).unwrap();
+            discover(warm.path());
+            fs::write(&path, &src).unwrap();
+            for root in [warm.path(), cold.path()] {
+                require_candidate(&discover(root), "W.Invoke", "B", &src, "f()");
+            }
+        }
+
+        #[test]
+        fn repeated_supplies_have_bounded_query_cost() {
+            use std::time::{Duration, Instant};
+            fn median(suppliers: usize) -> Duration {
+                let repo = tempfile::tempdir().unwrap();
+                let source = format!(
+                    "package main\nfunc A() {{}}\nfunc Target(int,int,int) {{}}\nfunc use(f func()) {{ {} }}\nfunc main() {{ {} }}\n",
+                    "f();".repeat(512),
+                    "use(A);".repeat(suppliers)
+                );
+                fs::write(repo.path().join("main.go"), source).unwrap();
+                let view = discover(repo.path());
+                let root = view.endpoint("use", true).unwrap();
+                let target = view.endpoint("Target", true).unwrap();
+                let query = view.combined.unwrap();
+                let mut samples = [Duration::ZERO; 5];
+                for elapsed in &mut samples {
+                    let start = Instant::now();
+                    for _ in 0..3 {
+                        std::hint::black_box(query.assess(&[root], target));
+                    }
+                    *elapsed = start.elapsed();
+                }
+                samples.sort_unstable();
+                samples[2]
+            }
+            let one = median(1);
+            let many = median(1024);
+            assert!(
+                many < one * 12 + Duration::from_millis(2),
+                "one supply {one:?}, repeated supply {many:?}"
+            );
+        }
+    }
+
     #[test]
     fn indirect_supplier() {
         call_site("formal", "Invoke", "f()", "B", false);
