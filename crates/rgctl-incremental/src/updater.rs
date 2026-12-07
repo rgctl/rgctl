@@ -861,7 +861,12 @@ impl IncrementalUpdater {
                 }
             }
         }
-        paths.extend(source_import_context_paths(repo_root, col, &paths)?);
+        paths.extend(source_import_context_paths(
+            repo_root,
+            col,
+            &paths,
+            &removed_go_paths(changes),
+        )?);
         paths.sort();
         paths.dedup();
         Ok(paths)
@@ -1013,14 +1018,17 @@ impl ImportContextFiles {
         }
     }
 
-    fn reachable_paths(&self, seeds: &[String]) -> Vec<String> {
-        let mut pending: Vec<_> = seeds
-            .iter()
-            .filter_map(|seed| {
-                self.relative_key(seed)
-                    .and_then(|key| self.by_path.get(&key).copied())
-            })
-            .collect();
+    fn reachable_paths(&self, seeds: &[String], removed_go: &[&str]) -> Vec<String> {
+        let file_id = |path: &str| {
+            self.relative_key(path)
+                .and_then(|key| self.by_path.get(&key).copied())
+        };
+        let mut pending: Vec<_> = seeds.iter().filter_map(|path| file_id(path)).collect();
+        // Losing a method can make another embedded method unambiguous. Start
+        // from the old file's neighbors, since the file itself cannot be parsed.
+        for file in removed_go.iter().filter_map(|path| file_id(path)) {
+            pending.extend(&self.dependencies[file]);
+        }
         let mut visited = vec![false; self.files.len()];
         let mut paths = Vec::new();
         while let Some(file) = pending.pop() {
@@ -1041,6 +1049,16 @@ impl ImportContextFiles {
         paths.sort();
         paths
     }
+}
+
+fn removed_go_paths(changes: &ChangeSet) -> Vec<&str> {
+    changes
+        .deleted
+        .iter()
+        .chain(changes.renamed.iter().map(|(old, _)| old))
+        .map(String::as_str)
+        .filter(|path| path.ends_with(".go"))
+        .collect()
 }
 
 /// Go method sets are implicit across packages. Index declaration spellings
@@ -1126,14 +1144,13 @@ fn source_import_context_paths(
     repo_root: &Path,
     base: &ColumnarGraphMmap,
     seeds: &[String],
+    removed_go: &[&str],
 ) -> Result<Vec<String>> {
-    if seeds.is_empty() {
+    if seeds.is_empty() && removed_go.is_empty() {
         return Ok(Vec::new());
     }
     let mut context = ImportContextFiles::new(repo_root);
-    let mut go = seeds
-        .iter()
-        .any(|s| s.ends_with(".go"))
+    let mut go = (!removed_go.is_empty() || seeds.iter().any(|s| s.ends_with(".go")))
         .then(GoContext::default);
     if go.is_none()
         && let Some(csr) = base.csr()
@@ -1233,7 +1250,7 @@ fn source_import_context_paths(
     if let Some(index) = go {
         index.finish(&mut context, seeds)?;
     }
-    Ok(context.reachable_paths(seeds))
+    Ok(context.reachable_paths(seeds, removed_go))
 }
 
 /// The legacy backend is already materialized: borrow its rows without cloning.
@@ -1244,9 +1261,8 @@ fn source_import_context_paths_in_memory(
 ) -> Result<(Vec<String>, Vec<Edge>)> {
     let mut context = ImportContextFiles::new(repo_root);
     let seeds = changes.extract_paths();
-    let mut go = seeds
-        .iter()
-        .any(|s| s.ends_with(".go"))
+    let removed_go = removed_go_paths(changes);
+    let mut go = (!removed_go.is_empty() || seeds.iter().any(|s| s.ends_with(".go")))
         .then(GoContext::default);
     let mut owners = FxHashMap::default();
     graph.backend().for_each_node(|node| {
@@ -1279,7 +1295,7 @@ fn source_import_context_paths_in_memory(
     if let Some(index) = go {
         index.finish(&mut context, &seeds)?;
     }
-    let paths = context.reachable_paths(&seeds);
+    let paths = context.reachable_paths(&seeds, &removed_go);
     let selected: FxHashSet<_> = paths
         .iter()
         .filter_map(|path| context.by_path.get(path).copied())
