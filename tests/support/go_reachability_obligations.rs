@@ -529,6 +529,40 @@ mod witnesses {
     }
 
     #[test]
+    fn alias_contract_stays_visible_across_a_dot_import() {
+        let fixture = tempfile::tempdir().unwrap();
+        fs::create_dir(fixture.path().join("api")).unwrap();
+        fs::write(
+            fixture.path().join("go.mod"),
+            "module example.test/app\n\ngo 1.25\n",
+        )
+        .unwrap();
+        fs::write(
+            fixture.path().join("api/types.go"),
+            "package api\ntype X struct{}\ntype Alias = X\ntype Contract interface { M(Alias) }\n",
+        )
+        .unwrap();
+        fs::write(fixture.path().join("main.go"), "package main\nimport . \"example.test/app/api\"\ntype Worker struct{}\nfunc (Worker) M(Alias) {}\nvar _ Contract = Worker{}\nfunc main() {}\n").unwrap();
+        check_contract(&discover(fixture.path()), "Worker", 1);
+    }
+
+    #[test]
+    fn callback_supplied_through_a_returned_function() {
+        let fixture = tempfile::tempdir().unwrap();
+        let src = "package main\nfunc A() {}\nfunc B() {}\nfunc Invoke(f func()) { f() }\nfunc Factory() func(func()) { return Invoke }\nfunc main() { Invoke(A); Factory()(B) }\n";
+        fs::write(fixture.path().join("main.go"), src).unwrap();
+        let view = discover(fixture.path());
+        let caller = view.endpoint("Invoke", true).unwrap();
+        let body = view.endpoint("B", true).unwrap();
+        assert!(
+            view.combined
+                .unwrap()
+                .invocation_candidates(caller, src.find("f()").unwrap() as u32)
+                .contains(&body)
+        );
+    }
+
+    #[test]
     fn alias_equivalent_signature() {
         let fixture = copy_fixture("witnesses/interface");
         check_contract(&discover(fixture.path()), "Worker", 1);
