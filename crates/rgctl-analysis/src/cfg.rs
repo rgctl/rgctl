@@ -5,7 +5,7 @@ use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet};
 
 #[cfg(test)]
-#[path = "procedural_revision_tests.rs"]
+#[path = "tests/procedural_revision_tests.rs"]
 mod revision_tests;
 
 /// Procedural lowering semantics. Bump when unchanged source must be reanalyzed.

@@ -1,0 +1,79 @@
+[package]
+name = "rgctl-test-suite"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+autotests = false
+description = "Consolidated black-box, cross-crate, language conformance, algorithm, and metamorphic test suites for rgctl"
+
+[dependencies]
+rgctl = { path = "../.." }
+rgctl-analysis = { workspace = true }
+rgctl-ast-coverage = { workspace = true }
+rgctl-config-formats = { workspace = true }
+rgctl-core = { workspace = true }
+rgctl-dashboard = { workspace = true }
+rgctl-error = { workspace = true }
+rgctl-export = { workspace = true }
+rgctl-extraction = { workspace = true }
+rgctl-gql = { workspace = true }
+rgctl-graph = { workspace = true }
+rgctl-incremental = { workspace = true }
+rgctl-lang-runtime = { workspace = true }
+rgctl-languages = { workspace = true }
+rgctl-pipeline = { workspace = true }
+rgctl-plugin-api = { workspace = true }
+rgctl-plugin-helpers = { workspace = true }
+rgctl-project-config = { workspace = true }
+rgctl-registry = { workspace = true }
+rgctl-rules = { workspace = true }
+rgctl-security = { workspace = true }
+rgctl-semantic = { workspace = true }
+rgctl-service = { workspace = true }
+
+# Tier-1 and standalone language crates referenced directly by conformance tests
+rgctl-lang-bash = { workspace = true }
+rgctl-lang-c = { workspace = true }
+rgctl-lang-cpp = { workspace = true }
+rgctl-lang-csharp = { workspace = true }
+rgctl-lang-dart = { workspace = true }
+rgctl-lang-elixir = { workspace = true }
+rgctl-lang-go = { workspace = true }
+rgctl-lang-hcl = { workspace = true }
+rgctl-lang-java = { workspace = true }
+rgctl-lang-javascript = { workspace = true }
+rgctl-lang-json = { workspace = true }
+rgctl-lang-lua = { workspace = true }
+rgctl-lang-puppet = { workspace = true }
+rgctl-lang-rust = { workspace = true }
+rgctl-lang-scala = { workspace = true }
+rgctl-lang-sql = { workspace = true }
+rgctl-lang-swift = { workspace = true }
+rgctl-lang-toml = { workspace = true }
+rgctl-lang-typescript = { workspace = true }
+rgctl-lang-yaml = { workspace = true }
+
+expect-test = "1.5"
+pretty_assertions = "1"
+proptest = "1"
+rayon = "1.7"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+walkdir = { workspace = true }
+
+[[test]]
+name = "conformance"
+path = "tests/conformance/main.rs"
+
+[[test]]
+name = "algorithms"
+path = "tests/algorithms/main.rs"
+
+[[test]]
+name = "metamorphic"
+path = "tests/metamorphic/main.rs"

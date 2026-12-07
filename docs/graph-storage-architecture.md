@@ -239,7 +239,7 @@ cargo bench -p rgctl-graph --bench snapshot_diff
 
 # Gate A: Linux kernel cold discover regression gate (<= 75s baseline + 10% on ref M3 Pro)
 cargo build --release --bin rgctl
-cargo test --release --test cold_profile_gates linux_cold_discover_within_baseline -- --ignored --nocapture
+cargo test --release --test scale_perf linux_cold_discover_within_baseline -- --ignored --nocapture
 ```
 
 ---

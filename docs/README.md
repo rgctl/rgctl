@@ -57,7 +57,7 @@ Internals and contribution bars — not the default agent reading path.
 | [Analysis architecture](analysis-architecture.md) | CFG / PDG / taint |
 | [Graph storage architecture](graph-storage-architecture.md) | Snapshots, blast cache |
 | [CSR topology architecture](design/csr-topology-architecture.md) | Zero-copy v5 CSR mmap, typed sub-slices, pull PageRank, Fast-Leiden, Beamer BFS |
-| [Integration test matrix](internal/integration-tests.md) | Tier A/B/C — in-repo artifacts, HTTP serve, CLI subprocess · golden CLI: `tests/cli_output/` |
+| [Integration test matrix](internal/integration-tests.md) | Tier A/B/C — in-repo artifacts, HTTP serve, CLI subprocess · golden CLI: `tests/cli_contracts/cli_output/` |
 | [HTTP server and dashboard](https://rgctl.io/docs/guides/http-server-and-dashboard/) | Serve / dashboard UI |
 | [Migration planner design](design/migration-planner-design.md) · [Migration algorithms](migration-algorithms.md) | Migration internals |
 | [Lossless write-back architecture](design/lossless-writeback-architecture.md) | Red-Green spans, RGCS/RGCT sidecars, piece-table `writeback` |

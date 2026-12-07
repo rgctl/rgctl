@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
 #[cfg(test)]
-#[path = "local_value_flow_tests.rs"]
+#[path = "tests/local_value_flow_tests.rs"]
 mod tests;
 
 /// Meaning of a local value-transfer edge.

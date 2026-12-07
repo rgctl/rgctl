@@ -92,6 +92,7 @@ members = [
     "crates/rgctl-ast-coverage",
     "crates/rgctl-languages",
     "crates/rgctl-agent-pack-codegen",
+    "crates/rgctl-test-suite",
 ]
 resolver = "2"
 
@@ -239,6 +240,7 @@ name = "rgctl"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+autotests = false
 authors = ["rgctl Contributors"]
 description = "A Code knowledge graph system"
 license = "MIT OR Apache-2.0"
@@ -376,244 +378,16 @@ name = "rgctl"
 path = "src/main.rs"
 
 [[test]]
-name = "cli_output"
-path = "tests/cli_output/main.rs"
+name = "cli_contracts"
+path = "tests/cli_contracts/main.rs"
 
 [[test]]
-name = "subprocess_golden_path"
-path = "tests/cli_output/subprocess_golden_path.rs"
-
-[[test]]
-name = "all_commands_sanity"
-path = "tests/cli_output/all_commands_sanity.rs"
-
-[[test]]
-name = "markdown_context_cli"
-path = "tests/markdown_context_cli.rs"
-
-[[test]]
-name = "install_skill"
-path = "tests/install_skill.rs"
-
-[[test]]
-name = "http_serve"
-path = "tests/http_serve.rs"
-
-[[test]]
-name = "discover_full_serve"
-path = "tests/discover_full_serve.rs"
-
-[[test]]
-name = "rgctl_no_daemon"
-path = "tests/rgctl_no_daemon.rs"
-
-[[test]]
-name = "dashboard_bundle"
-path = "tests/dashboard_bundle.rs"
-
-[[test]]
-name = "dashboard_gbuilder"
-path = "tests/dashboard_gbuilder.rs"
-
-[[test]]
-name = "tier1_language_acceptance"
-path = "tests/tier1_language_acceptance.rs"
+name = "scale_perf"
+path = "tests/scale_perf/main.rs"
 
 [[test]]
 name = "graph_correctness"
 path = "tests/graph_correctness.rs"
-
-[[test]]
-name = "map_collision_qe"
-path = "tests/map_collision_qe.rs"
-
-[[test]]
-name = "semantic_search_qe"
-path = "tests/semantic_search_qe.rs"
-
-[[test]]
-name = "semantic_query_timing"
-path = "tests/semantic_query_timing.rs"
-
-[[test]]
-name = "cross_feature_qe"
-path = "tests/cross_feature_qe.rs"
-
-[[test]]
-name = "with_harmonic_cli"
-path = "tests/with_harmonic_cli.rs"
-
-[[test]]
-name = "with_dashboard_cli"
-path = "tests/with_dashboard_cli.rs"
-
-[[test]]
-name = "with_cfg_cli"
-path = "tests/with_cfg_cli.rs"
-
-[[test]]
-name = "dashboard_ecommerce_go"
-path = "tests/dashboard_ecommerce_go.rs"
-
-[[test]]
-name = "dashboard_ecommerce_csharp"
-path = "tests/dashboard_ecommerce_csharp.rs"
-
-[[test]]
-name = "dashboard_ecommerce_c"
-path = "tests/dashboard_ecommerce_c.rs"
-
-[[test]]
-name = "c_cfg_analysis"
-path = "tests/c_cfg_analysis.rs"
-
-[[test]]
-name = "c_taint"
-path = "tests/c_taint.rs"
-
-[[test]]
-name = "dashboard_ecommerce_cpp"
-path = "tests/dashboard_ecommerce_cpp.rs"
-
-[[test]]
-name = "cpp_langfeatures"
-path = "tests/cpp_langfeatures.rs"
-
-[[test]]
-name = "dashboard_ecommerce_python"
-path = "tests/dashboard_ecommerce_python.rs"
-
-[[test]]
-name = "dashboard_ecommerce_rust"
-path = "tests/dashboard_ecommerce_rust.rs"
-
-[[test]]
-name = "dashboard_ecommerce_javascript"
-path = "tests/dashboard_ecommerce_javascript.rs"
-
-[[test]]
-name = "dashboard_ecommerce_typescript"
-path = "tests/dashboard_ecommerce_typescript.rs"
-
-[[test]]
-name = "php_cfg_analysis"
-path = "tests/php_cfg_analysis.rs"
-
-[[test]]
-name = "php_taint"
-path = "tests/php_taint.rs"
-
-[[test]]
-name = "dashboard_ecommerce_php"
-path = "tests/dashboard_ecommerce_php.rs"
-
-[[test]]
-name = "js_taint"
-path = "tests/js_taint.rs"
-
-[[test]]
-name = "rust_taint"
-path = "tests/rust_taint.rs"
-
-[[test]]
-name = "javascript_cfg_analysis"
-path = "tests/javascript_cfg_analysis.rs"
-
-[[test]]
-name = "cpp_cfg_analysis"
-path = "tests/cpp_cfg_analysis.rs"
-
-[[test]]
-name = "cpp_taint"
-path = "tests/cpp_taint.rs"
-
-[[test]]
-name = "go_cfg_analysis"
-path = "tests/go_cfg_analysis.rs"
-
-[[test]]
-name = "go_langfeatures"
-path = "tests/go_langfeatures.rs"
-
-[[test]]
-name = "java_langfeatures"
-path = "tests/java_langfeatures.rs"
-
-[[test]]
-name = "user_guide_scenarios"
-path = "tests/user_guide_scenarios.rs"
-
-[[test]]
-name = "dashboard_metasfresh"
-path = "tests/dashboard_metasfresh.rs"
-
-[[test]]
-name = "discover_perf_baselines"
-path = "tests/discover_perf_baselines.rs"
-
-[[test]]
-name = "cold_profile_gates"
-path = "tests/cold_profile_gates.rs"
-
-[[test]]
-name = "graph_determinism_qe"
-path = "tests/graph_determinism_qe.rs"
-
-[[test]]
-name = "stable_key_invariance_qe"
-path = "tests/stable_key_invariance_qe.rs"
-
-[[test]]
-name = "snapshot_diff_invariance"
-path = "tests/snapshot_diff_invariance.rs"
-
-[[test]]
-name = "writeback_roundtrip_tier1"
-path = "tests/writeback_roundtrip_tier1.rs"
-
-[[test]]
-name = "metamorphic_correctness_qe"
-path = "tests/metamorphic_correctness_qe.rs"
-
-[[test]]
-name = "writeback_patch_integration"
-path = "tests/writeback_patch_integration.rs"
-
-[[test]]
-name = "e2e_workflow_equivalence"
-path = "tests/e2e_workflow_equivalence.rs"
-
-[[test]]
-name = "e2e_feature_contracts"
-path = "tests/e2e_feature_contracts.rs"
-
-[[test]]
-name = "columnar_zero_cold_touch_gate"
-path = "tests/columnar_zero_cold_touch_gate.rs"
-
-[[test]]
-name = "scale_perf_ci_gate"
-path = "tests/scale_perf_ci_gate.rs"
-
-[[test]]
-name = "docs_guides_cli_fact_check"
-path = "tests/docs_guides_cli_fact_check.rs"
-
-[[test]]
-name = "dead_code"
-path = "tests/dead_code.rs"
-
-[[test]]
-name = "mainframe_plugins_correctness"
-path = "tests/mainframe_plugins_correctness.rs"
-
-[[test]]
-name = "tier2_query_plugins_correctness"
-path = "tests/tier2_query_plugins_correctness.rs"
-
-[[test]]
-name = "tier1_vuln_reachability_correctness"
-path = "tests/tier1_vuln_reachability_correctness.rs"
 
 [[bench]]
 name = "parsing"

@@ -16,7 +16,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use uuid::Uuid;
 
 #[cfg(test)]
-#[path = "value_origin_tests.rs"]
+#[path = "tests/value_origin_tests.rs"]
 mod tests;
 
 #[path = "callable_origins.rs"]

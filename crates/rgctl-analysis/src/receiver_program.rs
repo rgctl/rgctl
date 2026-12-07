@@ -372,5 +372,5 @@ pub fn closed_program_receivers<C: InterproceduralCfgAccess + ?Sized>(
 }
 
 #[cfg(test)]
-#[path = "receiver_program_tests.rs"]
+#[path = "tests/receiver_program_tests.rs"]
 mod tests;

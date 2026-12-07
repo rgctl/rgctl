@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use uuid::Uuid;
 
 #[cfg(test)]
-#[path = "call_binding_tests.rs"]
+#[path = "tests/call_binding_tests.rs"]
 mod tests;
 
 /// One invocation in one selected procedural graph/revision.

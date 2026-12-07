@@ -1707,7 +1707,7 @@ interface DeadCodeReport {
 Schema fixtures are tested in CI:
 
 ```bash
-cargo test --test cli_output --test subprocess_golden_path --test all_commands_sanity
+cargo test --test cli_contracts -- cli_output:: subprocess_golden_path:: all_commands_sanity::
 ```
 
 See [internal/integration-tests.md](internal/integration-tests.md) for the full coverage matrix.
@@ -1740,13 +1740,13 @@ See [internal/integration-tests.md](internal/integration-tests.md) for the full 
 
 | Layer | Cargo target | Path | Covers |
 |-------|--------------|------|--------|
-| 1 — Unit schema | `cli_output` | `tests/cli_output/*.rs` | Typed `*_output.rs` fixtures, serde shapes |
-| 2 — Golden path | `subprocess_golden_path` | `tests/cli_output/subprocess_golden_path.rs` | Discover + blast-radius pipelines, exit 1 |
-| 3 — Full sanity | `all_commands_sanity` | `tests/cli_output/all_commands_sanity.rs` | All JSON commands, sandbox `-d`, platform rules |
+| 1 — Unit schema | `cli_contracts` (`cli_output::`) | `tests/cli_contracts/cli_output/*.rs` | Typed `*_output.rs` fixtures, serde shapes |
+| 2 — Golden path | `cli_contracts` (`subprocess_golden_path::`) | `tests/cli_contracts/cli_output/subprocess_golden_path.rs` | Discover + blast-radius pipelines, exit 1 |
+| 3 — Full sanity | `cli_contracts` (`all_commands_sanity::`) | `tests/cli_contracts/cli_output/all_commands_sanity.rs` | All JSON commands, sandbox `-d`, platform rules |
 | Fixture | — | `tests/fixtures/tiny_polyglot_repo/` | Java + Rust polyglot subprocess input |
 
 ```bash
-cargo test --test cli_output --test subprocess_golden_path --test all_commands_sanity
+cargo test --test cli_contracts -- cli_output:: subprocess_golden_path:: all_commands_sanity::
 ```
 
 **Source:** `src/cli/blast_radius_output.rs` — `BLAST_RADIUS_SCHEMA_VERSION` is **2**.
@@ -2395,16 +2395,16 @@ rgctl -f sarif vuln scan --offline -o results.sarif
 
 ```bash
 # Typed schema sanity (unit fixtures per command)
-cargo test --test cli_output
+cargo test --test cli_contracts cli_output::
 
 # Subprocess golden path (discover + blast-radius)
-cargo test --test subprocess_golden_path
+cargo test --test cli_contracts subprocess_golden_path::
 
 # Full platform I/O audit (all structured commands, sandbox -d)
-cargo test --test all_commands_sanity
+cargo test --test cli_contracts all_commands_sanity::
 
 # Combined CI gate
-cargo test --test cli_output --test subprocess_golden_path --test all_commands_sanity
+cargo test --test cli_contracts -- cli_output:: subprocess_golden_path:: all_commands_sanity::
 ```
 
 ---

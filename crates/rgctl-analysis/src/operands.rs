@@ -12,7 +12,7 @@ pub(crate) use lowering::{
 };
 
 #[cfg(test)]
-#[path = "operand_tests.rs"]
+#[path = "tests/operand_tests.rs"]
 mod tests;
 
 /// Function-local expression index.

@@ -312,12 +312,16 @@ pub mod value_origins;
 /// Declaration-qualified scope/environment transfers from cached native syntax.
 pub mod environment;
 #[cfg(test)]
+#[path = "tests/tier1_deferred_tests.rs"]
 mod tier1_deferred_tests;
 #[cfg(test)]
+#[path = "tests/tier1_environment_tests.rs"]
 mod tier1_environment_tests;
 #[cfg(test)]
+#[path = "tests/tier1_lookup_tests.rs"]
 mod tier1_lookup_tests;
 #[cfg(test)]
+#[path = "tests/tier1_operand_tests.rs"]
 mod tier1_operand_tests;
 
 /// Bounded dispatch refinement from completely known local receiver producers.
