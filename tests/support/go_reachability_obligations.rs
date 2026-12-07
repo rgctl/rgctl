@@ -158,6 +158,77 @@ fn go_incremental_interface_update_preserves_existing_and_new_candidates() {
 }
 
 #[test]
+fn go_method_file_deletion_exposes_a_promoted_implementation() {
+    check_promoted_method_after_file_deletion("Do()");
+}
+
+#[test]
+fn go_method_file_deletion_restores_the_contract_to_body_candidate() {
+    // Only Outer has Mark. A.Do cannot qualify through A independently.
+    check_promoted_method_after_file_deletion("Do(); Mark()");
+}
+
+fn check_promoted_method_after_file_deletion(contract: &str) {
+    use rgctl_analysis::go_reachability::{GoReachability, GoReachabilityResult::Candidate};
+    use rgctl_graph::schema::EdgeType;
+    use std::{path::Path, process::Command};
+
+    let incremental = tempfile::tempdir().unwrap();
+    let clean = tempfile::tempdir().unwrap();
+    let discover = |root: &Path, flags: &[&str]| {
+        super::command_output(
+            Command::new(env!("CARGO_BIN_EXE_rgctl"))
+                .current_dir(root)
+                .args(["discover", ".", "-l", "go"])
+                .args(flags),
+        );
+    };
+    let snapshot = |root: &Path| View::load(&root.join(".rgctl").join(SNAPSHOT_FILE));
+    for root in [incremental.path(), clean.path()] {
+        fs::write(root.join("types.go"), format!(
+            "package demo\ntype I interface {{ {contract} }}\ntype A struct{{}}\ntype B struct{{}}\ntype Outer struct{{ A; B }}\nfunc (Outer) Mark() {{}}\n"
+        )).unwrap();
+        fs::write(root.join("a.go"), "package demo\nfunc (A) Do() {}\n").unwrap();
+        fs::write(
+            root.join("invoke.go"),
+            "package demo\nfunc Invoke(i I) { i.Do() }\n",
+        )
+        .unwrap();
+    }
+    let removed = incremental.path().join("b.go");
+    fs::write(&removed, "package demo\nfunc (B) Do() {}\n").unwrap();
+    discover(incremental.path(), &["--with-cfg"]);
+    assert!(
+        !snapshot(incremental.path())
+            .implementation_check("Outer", "I")
+            .represented
+    );
+    fs::remove_file(removed).unwrap();
+    discover(incremental.path(), &["--files", "b.go"]);
+
+    discover(clean.path(), &["--with-cfg"]);
+    for root in [clean.path(), incremental.path()] {
+        // Read the base facts before an archive refresh can change the snapshot.
+        let view = snapshot(root);
+        assert!(view.endpoint("B.Do", true).is_none());
+        let body = view.endpoint("A.Do", true).unwrap();
+        let method = view.endpoint("I.Do", true).unwrap();
+        let implements = view.implementation_check("Outer", "I").represented;
+        let overrides = view.edges.contains(&(body, method, EdgeType::Overrides));
+        if root == incremental.path() {
+            discover(root, &["--with-cfg"]);
+        }
+        let combined = GoReachability::open(root).unwrap().unwrap();
+        assert_eq!(
+            (implements, overrides, combined.assess(&[method], body)),
+            (true, true, Candidate),
+            "promoted Do after deleting b.go in {}",
+            root.display()
+        );
+    }
+}
+
+#[test]
 fn supplying_a_callback_is_distinct_from_invoking_it() {
     let repo = tempfile::tempdir().unwrap();
     let source = repo.path().join("main.go");
