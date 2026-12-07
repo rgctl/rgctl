@@ -487,6 +487,57 @@ mod witnesses {
         call_site("formal", "Invoke", "f()", "B", false);
     }
     #[test]
+    fn interface_and_direct_calls_supply_callbacks_to_the_same_method() {
+        let repo = tempfile::tempdir().unwrap();
+        let source = r#"package main
+
+type I interface{ apply(func()) }
+type W struct{}
+
+func (W) apply(f func()) { f() }
+func A()                 { println("A") }
+func B()                 { println("B") }
+func direct(w W)         { w.apply(A) }
+func indirect(i I)       { i.apply(B) }
+func main()              { direct(W{}); indirect(W{}) }
+"#;
+        fs::write(repo.path().join("main.go"), source).unwrap();
+        let view = discover(repo.path());
+        let id = |name| view.endpoint(name, true).unwrap();
+        let method = id("W.apply");
+        let contract = id("I.apply");
+        assert!(
+            view.edges
+                .contains(&(id("direct"), method, EdgeType::Calls))
+        );
+        assert!(
+            view.edges
+                .contains(&(id("indirect"), contract, EdgeType::Calls))
+        );
+        assert!(
+            view.edges
+                .contains(&(method, contract, EdgeType::Overrides))
+        );
+
+        let query = view.combined.as_ref().unwrap();
+        let offset = source.find("f()").unwrap() as u32;
+        let candidates = query.invocation_candidates(method, offset);
+        for name in ["A", "B"] {
+            let callback = id(name);
+            assert!(!view.edges.contains(&(method, callback, EdgeType::Calls)));
+            assert!(
+                candidates.contains(&callback),
+                "W.apply's f() is missing {name}; candidates: {:?}",
+                candidates
+                    .iter()
+                    .map(|id| view.nodes[id].name.as_str())
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(query.assess(&[method], callback), Candidate);
+        }
+    }
+
+    #[test]
     fn outside_supplier() {
         call_site("boundary/client", "Invoke", "f()", "B", false);
     }
