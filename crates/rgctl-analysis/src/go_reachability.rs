@@ -17,6 +17,8 @@ use uuid::Uuid;
 enum Origin {
     Body(Uuid),
     Formal(Uuid, u32),
+    // Look up supplies through an interface without assuming it has a caller.
+    ContractArgument(Uuid, u32),
     Returned(Uuid),
     IndirectArgument(u32),
     Opaque,
@@ -50,6 +52,7 @@ pub struct GoReachability {
     verified: Set<Uuid>,
     covered: Set<Uuid>,
     steps: Map<Uuid, Vec<Uuid>>,
+    implemented_contracts: Map<Uuid, Vec<Uuid>>,
     supplies: Map<Origin, Vec<Origin>>,
     indirect_arguments: Map<u32, Set<Origin>>,
     function_values: Set<Uuid>,
@@ -168,7 +171,14 @@ impl GoReachability {
                             decl.references.entry((src, name)).or_default().push(dst);
                         }
                     }
-                    EdgeType::Overrides => result.steps.entry(dst).or_default().push(src),
+                    EdgeType::Overrides => {
+                        result.steps.entry(dst).or_default().push(src);
+                        result
+                            .implemented_contracts
+                            .entry(src)
+                            .or_default()
+                            .push(dst);
+                    }
                     _ => {}
                 }
             }
@@ -441,17 +451,27 @@ impl GoReachability {
                         pending.extend(actuals);
                     }
                 }
-                key => {
-                    if let Origin::Formal(body, position) = key
-                        && self.function_values.contains(&body)
-                    {
+                Origin::Formal(body, position) | Origin::ContractArgument(body, position) => {
+                    if let Some(contracts) = self.implemented_contracts.get(&body) {
+                        pending.extend(
+                            contracts
+                                .iter()
+                                .map(|&id| Origin::ContractArgument(id, position)),
+                        );
+                    }
+                    if self.function_values.contains(&body) {
                         pending.push(Origin::IndirectArgument(position));
                     }
-                    match self.supplies.get(&key) {
-                        Some(next) => pending.extend(next),
-                        None => opaque = true,
+                    if let Some(actuals) = self.supplies.get(&Origin::Formal(body, position)) {
+                        pending.extend(actuals);
+                    } else if matches!(origin, Origin::Formal(..)) {
+                        opaque = true;
                     }
                 }
+                Origin::Returned(_) => match self.supplies.get(&origin) {
+                    Some(next) => pending.extend(next),
+                    None => opaque = true,
+                },
             }
         }
         (opaque || !found, may_receive_yield)
@@ -615,5 +635,42 @@ impl Procedure<'_> {
             out.insert(Origin::Opaque);
         }
         out.into_iter().collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn interface_supplies_follow_the_parameter_position_across_contracts() {
+        let [method, first, second, unused, direct, inherited, wrong_slot] =
+            [1, 2, 3, 4, 5, 6, 7].map(Uuid::from_u128);
+        let mut index = GoReachability::default();
+        index
+            .implemented_contracts
+            .insert(method, vec![first, unused]);
+        index.implemented_contracts.insert(first, vec![second]);
+        for (body, slot, callback) in [
+            (method, 1, direct),
+            (second, 1, inherited),
+            (second, 0, wrong_slot),
+        ] {
+            index
+                .supplies
+                .insert(Origin::Formal(body, slot), vec![Origin::Body(callback)]);
+        }
+
+        let mut targets = Set::default();
+        let (opaque, _) = index.resolve(&[Origin::Formal(method, 1)], &mut targets);
+        assert!(!opaque, "an unused contract introduces no unknown argument");
+        assert_eq!(targets, [direct, inherited].into_iter().collect());
+
+        index
+            .supplies
+            .get_mut(&Origin::Formal(second, 1))
+            .unwrap()
+            .push(Origin::Opaque);
+        assert!(index.resolve(&[Origin::Formal(method, 1)], &mut targets).0);
     }
 }
