@@ -36,6 +36,7 @@ pub mod field_write_locals;
 pub mod flow_cache;
 pub mod fragment_clones;
 pub mod git_churn;
+pub mod go_reachability;
 pub mod graph_utils;
 pub mod hash_maps;
 pub mod interprocedural_cfg;

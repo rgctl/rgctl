@@ -303,7 +303,22 @@ fn run_cfg_analysis_batch_impl(
     file_sources: Option<&FileSourceCache>,
     registry: Option<&rgctl_registry::LanguageRegistry>,
 ) -> CfgAnalysisBatchResult {
-    let cache = load_incremental_cache(storage, repo_root);
+    let mut cache = load_incremental_cache(storage, repo_root);
+    let mut current_archive = true;
+    if !cache.index.is_empty()
+        && let Some((path, digest)) = &options.archive_output
+    {
+        // A pack hit alone cannot preserve an absent record in the CFG archive.
+        if let Ok(archive) = crate::analysis::CfgPdgArchiveMmap::open(path) {
+            current_archive = archive.graph_digest() == Some(digest.as_str());
+            cache
+                .index
+                .retain(|_, entry| archive.contains(entry.function_id));
+        } else {
+            current_archive = false;
+            cache.index.clear();
+        }
+    }
     let columnar = if functions.is_empty() {
         node_store.and_then(|s| s.columnar())
     } else {
@@ -311,6 +326,7 @@ fn run_cfg_analysis_batch_impl(
     };
 
     if columnar.is_none()
+        && current_archive
         && let Some(shortcut) = try_full_incremental_shortcut(functions, &cache)
     {
         let active_keys = active_stable_keys(functions, None);
@@ -379,7 +395,7 @@ fn run_cfg_analysis_batch_impl(
                     }
                 }
             }
-            if all_cached && matched > 0 {
+            if current_archive && all_cached && matched > 0 {
                 let mut shortcut = CfgAnalysisBatchResult {
                     success_count: matched,
                     skip_bodiless_declaration: skipped_decls,
@@ -647,8 +663,9 @@ fn run_cfg_analysis_batch_impl(
     result.orphans_removed = storage
         .purge_stale_by_stable_keys(&active_keys)
         .unwrap_or(0);
-    result.archive_unchanged =
-        result.skipped_unchanged == result.success_count && result.recomputed == 0;
+    result.archive_unchanged = current_archive
+        && result.skipped_unchanged == result.success_count
+        && result.recomputed == 0;
     result.stage_profile = stage_profile;
     result
 }
@@ -1028,6 +1045,8 @@ fn compute_function_cfg(
     let total_start = timings.is_some().then(Instant::now);
 
     let build_start = stage.map(|_| Instant::now());
+    // Go combined reachability binds dynamic invocations to the archived operands.
+    let with_operands = with_operands || language == "go";
     let bytes = source.as_bytes();
     let exact_bytes = func_node
         .start_byte

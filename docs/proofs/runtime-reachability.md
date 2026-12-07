@@ -56,7 +56,7 @@ caller --Calls--> interface method --reverse Overrides--> implementation body
 ```
 
 A type-level Implements relation identifies a conforming type. Additional
-evidence links a method invocation to its possible bodies. For a call <code>Invoke(Save)</code> whose body executes <code>f()</code>, the base Calls edge enters Invoke. The supplied callable value reaches the formal f. Invoking that value contributes a candidate step from Invoke to Save in A. Passing Save alone contributes no such step. Ordinary PDG dependencies do not constitute invocation steps. Missing or stale procedural evidence, including after a merge, leaves the affected absence unknown. The interpretation must specify which typed edges participate and in which direction.
+evidence links a method invocation to its possible bodies. For a call `Invoke(Save)` whose body executes `f()`, the base Calls edge enters Invoke. The supplied callable value reaches the formal f. Invoking that value contributes a candidate step from Invoke to Save in A. Passing Save alone contributes no such step. Ordinary PDG dependencies do not constitute invocation steps. Missing or stale procedural evidence, including after a merge, leaves the affected absence unknown. The interpretation must specify which typed edges participate and in which direction.
 
 ## 3. Language and graph obligations
 

@@ -169,6 +169,11 @@ fn supplying_a_callback_is_distinct_from_invoking_it() {
             .values()
             .all(|n| n.node_type != rgctl_graph::schema::NodeType::CallableSet)
     );
+    assert!(view.edges.contains(&(
+        id("one"),
+        id("Save"),
+        rgctl_graph::schema::EdgeType::References
+    )));
     for name in ["Save", "Load", "Clear"] {
         assert!(!view.edges.contains(&(
             id("Invoke"),
@@ -206,4 +211,169 @@ fn supplying_a_callback_is_distinct_from_invoking_it() {
             )
             .represented
     );
+}
+
+#[test]
+fn shadowed_and_indexed_calls_keep_their_procedural_candidates() {
+    let repo = tempfile::tempdir().unwrap();
+    let file = repo.path().join("shadow.go");
+    let source = r#"package demo
+func helper() {}
+func Shadowed(callback func()) { if helper := callback; helper != nil { helper() } }
+func Identity[T any](value T) T { return value }
+func Indexed(Identity []func(int) int) int { return Identity[0](1) }
+func IndexedIdentifier(Identity []func(int) int, int int) int { return Identity[int](1) }
+"#;
+    fs::write(&file, source).unwrap();
+    let (view, _) = fixture_snapshot(repo.path(), &[file]);
+    let id = |name| view.endpoint(name, true).unwrap();
+    let query = view.combined.as_ref().unwrap();
+    for (caller, spelling, expected) in [
+        ("Shadowed", "helper() }", "helper"),
+        ("Indexed", "Identity[0](1)", "Identity"),
+        ("IndexedIdentifier", "Identity[int](1)", "Identity"),
+    ] {
+        let at = source.find(spelling).unwrap() as u32;
+        assert!(
+            query
+                .invocation_candidates(id(caller), at)
+                .contains(&id(expected)),
+            "{caller} at {at}"
+        );
+    }
+}
+
+#[test]
+fn go_methods_and_callable_values_resolve_across_files() {
+    use rgctl_graph::schema::EdgeType;
+    let repo = tempfile::tempdir().unwrap();
+    let files = ["types.go", "methods.go"].map(|f| repo.path().join(f));
+    fs::write(&files[0], "package demo\ntype Work struct{}\ntype Action interface { Do() }\nfunc Execute(a Action) { a.Do() }\nfunc Save() {}\nfunc Generic[T any](v T) {}\ntype Job struct { callbacks []func() }\nfunc Field(j Job) { j.callbacks[0]() }\nfunc Global() { active() }\nfunc Indexed(i int) { handlers[i]() }\n").unwrap();
+    fs::write(&files[1], "package demo\nfunc (Work) Do() {}\nvar active = Save\nvar handlers = []func(){Save}\nfunc Explicit() { Generic[int](1) }\n").unwrap();
+    let (view, _) = fixture_snapshot(repo.path(), &files);
+    assert!(view.implementation_check("Work", "Action").represented);
+    let id = |name| view.endpoint(name, true).unwrap();
+    assert!(
+        view.edges
+            .contains(&(id("Work.Do"), id("Action.Do"), EdgeType::Overrides))
+    );
+    assert!(
+        view.edges
+            .contains(&(id("Explicit"), id("Generic"), EdgeType::Calls))
+    );
+    for caller in ["Indexed", "Field", "Global"] {
+        assert!(
+            !view
+                .edges
+                .contains(&(id(caller), id("Save"), EdgeType::Calls))
+        );
+        assert!(
+            view.path_check(
+                caller,
+                "Save",
+                "GO-F",
+                None,
+                "candidate_execution_path",
+                Some((id(caller), id("Save")))
+            )
+            .represented,
+            "{caller}"
+        );
+    }
+}
+
+#[test]
+fn procedural_candidates_survive_refresh_and_merge_and_drop_removed_adapters() {
+    use rgctl_analysis::go_reachability::GoReachability;
+    use std::{path::Path, process::Command};
+    let repo = tempfile::tempdir().unwrap();
+    let main = repo.path().join("main.go");
+    let src = "package main\nimport r \"reflect\"\nfunc Bridge([]r.Value) []r.Value { return nil }\nfunc Invoke(f func(int,int,int)) { f(1,2,3) }\nfunc main() { var f func(int,int,int); f = r.MakeFunc(r.TypeOf(f), Bridge).Interface().(func(int,int,int)); Invoke(f) }\n";
+    fs::write(&main, src).unwrap();
+    let offset = src.find("f(1,2,3)").unwrap() as u32;
+    fn discover(root: &Path, args: &[&str]) {
+        let result = Command::new(env!("CARGO_BIN_EXE_rgctl"))
+            .current_dir(root)
+            .args(["discover", ".", "-l", "go"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+    }
+    let check = |root: &Path, expected| {
+        let snapshot = rgctl_graph::SnapshotNodeStore::open_from_repo(root).unwrap();
+        let view = GoReachability::open(root).unwrap().unwrap();
+        let id = |name| snapshot.find_nodes_by_name(name).unwrap()[0].id;
+        assert_eq!(
+            view.invocation_candidates(id("Invoke"), offset)
+                .contains(&id("Bridge")),
+            expected
+        );
+    };
+    discover(repo.path(), &[]);
+    assert!(GoReachability::open(repo.path()).unwrap().is_none());
+    discover(repo.path(), &["--with-cfg"]);
+    check(repo.path(), true);
+
+    let old = rgctl_analysis::CfgPdgArchiveMmap::open_if_exists(repo.path())
+        .unwrap()
+        .unwrap();
+    fs::write(
+        repo.path().join("idle.go"),
+        "package main\nfunc Idle() {}\n",
+    )
+    .unwrap();
+    discover(repo.path(), &["--files", "idle.go"]);
+    let revised = rgctl_graph::SnapshotNodeStore::open_from_repo(repo.path()).unwrap();
+    assert!(GoReachability::from_snapshot(&revised, &old).is_err());
+    discover(repo.path(), &["--with-cfg"]);
+    check(repo.path(), true);
+
+    let output = tempfile::tempdir().unwrap();
+    let merged = Command::new(env!("CARGO_BIN_EXE_rgctl"))
+        .arg("merge")
+        .arg(repo.path())
+        .arg("--output-dir")
+        .arg(output.path())
+        .output()
+        .unwrap();
+    assert!(
+        merged.status.success(),
+        "{}",
+        String::from_utf8_lossy(&merged.stderr)
+    );
+    check(output.path(), true);
+
+    fs::write(
+        &main,
+        src.replace(
+            "f = r.MakeFunc(r.TypeOf(f), Bridge).Interface().(func(int,int,int)); ",
+            "",
+        ),
+    )
+    .unwrap();
+    discover(repo.path(), &["--with-cfg"]);
+    check(repo.path(), false);
+}
+
+#[test]
+fn absence_requires_complete_invocation_coverage_of_every_reached_body() {
+    use rgctl_analysis::go_reachability::GoReachabilityResult::*;
+    let repo = tempfile::tempdir().unwrap();
+    let file = repo.path().join("main.go");
+    fs::write(&file, "package main\nfunc Entry() { Leaf() }\nfunc Leaf() {}\nfunc Other() {}\nfunc Open(f func()) { f() }\nfunc Supply() { Open(Leaf) }\n").unwrap();
+    let (view, _) = fixture_snapshot(repo.path(), &[file]);
+    let id = |s| view.endpoint(s, true).unwrap();
+    let query = view.combined.as_ref().unwrap();
+    assert_eq!(query.assess(&[id("Entry")], id("Leaf")), Candidate);
+    assert_eq!(query.assess(&[id("Entry")], id("Other")), Excluded);
+    assert_eq!(
+        query.assess(&[id("Entry"), id("Open")], id("Other")),
+        Unknown
+    );
+    assert_eq!(query.assess(&[id("Entry")], uuid::Uuid::nil()), Unknown);
 }

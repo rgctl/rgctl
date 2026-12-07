@@ -1200,6 +1200,20 @@ impl ColumnarGraphMmap {
         borrowed_optional_string(bytes, &mut 0)
     }
 
+    /// Borrow the source hash from the fixed prefix of the node extension.
+    pub fn node_code_hash_str(&self, idx: usize) -> Result<Option<&str>> {
+        let Some(bytes) = self.extension_bytes_at(idx)? else {
+            return Ok(None);
+        };
+        let mut offset = 0;
+        borrowed_optional_string(bytes, &mut offset)?; // qualified name
+        if self.format_version >= 3 {
+            borrowed_optional_string(bytes, &mut offset)?;
+        }
+        borrowed_optional_string(bytes, &mut offset)?; // return type
+        borrowed_optional_string(bytes, &mut offset)
+    }
+
     /// Borrow canonical identity without decoding parameters, properties or labels.
     pub fn node_identity_discriminator_str(&self, idx: usize) -> Result<Option<&str>> {
         if self.format_version < 3 {

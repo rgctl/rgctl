@@ -154,6 +154,32 @@ impl GraphBuilder {
                 && !self.external_stub_ids.contains(id)
                 && proof.is_none_or(|relation| self.call_language_compatible(id, relation))
         };
+        // Go methods may be declared in any file of the receiver's package.
+        if !name.contains('.')
+            && let Some(anchor) = file
+            && let Some(file_id) = self.lookup_file_id(anchor)
+            && self
+                .import_file_languages
+                .get(&file_id)
+                .is_some_and(|l| l.as_ref() == "go")
+        {
+            let directory = std::path::Path::new(anchor).parent();
+            let package = self.import_file_modules.get(&file_id);
+            let ids = self
+                .symbols_by_suffix
+                .get(name)
+                .or_else(|| self.symbols_by_qualified.get(name))?;
+            return unique_matching(ids, |id| {
+                eligible(id)
+                    && self.symbol_files.get(id).is_some_and(|f| {
+                        self.import_file_modules.get(f) == package
+                            && self
+                                .file_str(*f)
+                                .and_then(|p| std::path::Path::new(p).parent())
+                                == directory
+                    })
+            });
+        }
         if let Some(ids) = self.symbols_by_qualified.get(name) {
             if let Some(file) = file
                 && let Some(local) = unique_matching(ids, |id| {

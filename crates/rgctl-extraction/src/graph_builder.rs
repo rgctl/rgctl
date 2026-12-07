@@ -2594,6 +2594,26 @@ impl GraphBuilder {
         signature_call: bool,
         mut runtime_stub_qns: Option<&mut FxHashSet<String>>,
     ) -> Result<()> {
+        if relation.relation_type == RelationType::References
+            && relation.language_str() == Some("go")
+            && relation.to_qualified_hint_origin == rgctl_plugin_api::QualifiedNameOrigin::Package
+            && relation.to_type_hint.as_deref() == Some("function")
+        {
+            if let Some(from) = from_id
+                && let Some(ids) = relation
+                    .to_qualified_hint
+                    .as_deref()
+                    .and_then(|name| self.symbols_by_qualified.get(name))
+                && let Some(to) = unique_matching(ids, |id| {
+                    self.callable_signatures.contains_key(id)
+                        && !self.member_method_ids.contains(id)
+                        && self.call_language_compatible(id, relation)
+                })
+            {
+                self.add_edge(from, to, EdgeType::References);
+            }
+            return Ok(());
+        }
         if relation.relation_type == RelationType::Extends
             && relation.language_str() == Some("go")
             && relation.to.contains('.')

@@ -369,6 +369,13 @@ pub struct FunctionOperands {
     pub element_writes: Vec<ElementWriteFact>,
     /// This native callable has generator semantics, including delegated/empty yields.
     pub generator: bool,
+    /// Go package function declaration (excludes methods and literals).
+    pub go_package_function: bool,
+    /// Count of simple bare nullary invocations when these exhaust the entire
+    /// body of a parameterless Go package function. None means open coverage.
+    pub go_simple_calls: Option<u32>,
+    /// Go range operands that can select an iterator at runtime.
+    pub go_ranges: Vec<ExpressionId>,
     /// Explicit yielded values, separate from terminal return values.
     pub yields: Vec<ExpressionId>,
     /// Scoped native local keys, indexed by LocalSlotId.
@@ -405,6 +412,7 @@ impl FunctionOperands {
                     _ => true,
                 }
         }) && (self.yields.is_empty() || self.generator)
+            && self.go_ranges.iter().all(|&value| expr(value))
             && self.yields.iter().all(|&value| expr(value))
             && self
                 .assignment_values

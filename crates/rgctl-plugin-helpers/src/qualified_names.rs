@@ -559,7 +559,8 @@ pub fn qualify_in_repo(language: &str, logical_path: &Path, result: &mut Extract
         }
     }
 
-    result.file_namespace = any_file_origin_kept.then(|| module.into_boxed_str());
+    result.file_namespace =
+        (language == "go" || any_file_origin_kept).then(|| module.into_boxed_str());
     if !cleared_prefixes.is_empty() {
         let policy = match language {
             "typescript" => crate::callable_identity::Policy::Typescript,

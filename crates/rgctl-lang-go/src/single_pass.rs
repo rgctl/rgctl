@@ -549,6 +549,52 @@ pub fn extract_all_single_pass_in_repo(
             &mut signature,
             &mut relations[identity_relation_start..],
         );
+        // Record bare package values passed as arguments. Declaration resolution
+        // in pass two distinguishes a callable reference from other Go values.
+        if let (Some(package), Some(args)) = (
+            go_module.as_deref(),
+            pending.node.child_by_field_name("arguments"),
+        ) {
+            for arg in args
+                .named_children(&mut args.walk())
+                .map(crate::semantics::unparen)
+            {
+                if arg.kind() != "identifier" {
+                    continue;
+                }
+                let name = arg.utf8_text(source)?;
+                if call_file_index.go_binding_contains(name, arg.start_byte()) {
+                    continue;
+                }
+                relations.push(Relation {
+                    from: from_fn
+                        .qualified_name
+                        .as_deref()
+                        .unwrap_or(&from_fn.name)
+                        .to_owned(),
+                    to: name.to_owned(),
+                    to_type_hint: Some("function".into()),
+                    to_qualified_hint: Some(format!("{package}.{name}")),
+                    to_qualified_hint_origin: QualifiedNameOrigin::Package,
+                    relation_type: RelationType::References,
+                    call_signature: special_source.map(|offset| {
+                        Box::new(CallSignature {
+                            go_source_start: Some(offset),
+                            ..Default::default()
+                        })
+                    }),
+                    location: SourceLocation {
+                        file: file_path_str.to_string(),
+                        start_line: arg.start_position().row + 1,
+                        end_line: arg.end_position().row + 1,
+                        start_column: arg.start_position().column,
+                        end_column: arg.end_position().column,
+                    },
+                    language: Some("go".into()),
+                    ..Default::default()
+                });
+            }
+        }
     }
 
     dispatch.emit_hierarchy(file_path, &mut relations);

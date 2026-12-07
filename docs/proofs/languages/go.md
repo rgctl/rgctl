@@ -126,7 +126,7 @@ The conformance test compares three sources of evidence.
    contribute compiler-checked inventories and explicit source obligations.
    Their runtime witness sets are empty.
 
-The snapshot supplies the actual graph. The oracle never supplies missing edges
+The source snapshot and the matching procedural archive supply the actual graph. The oracle never supplies missing edges
 or fills missing nodes in that graph. Extra candidates are permitted. The source
 boundary and candidate projection are explicit in the report. A failed oracle or
 fixture process is an error, not a skipped or successful case.
@@ -157,7 +157,9 @@ coverage. Additional languages can reuse this helper and supply their own oracle
 
 The frozen suite passes all 140 source identity checks and all 96 required relationships across 29 configurations. Those relationships comprise 57 caller paths, 19 interface-method paths and 20 structural Implements facts. Both compiler-backed audits run when the ignored tests are enabled.
 
-The builder matches structural method sets after the admitted files have contributed their declarations. An implementation can lead to another contract through an embedded interface. A source method can represent multiple instantiations of its generic receiver. For function values with uncertain provenance, the builder shares candidate nodes by argument count. Reflection can supply arguments from a runtime slice. Function iterators can invoke a yield callback supplied by the loop.
+The builder matches structural method sets after the admitted files have contributed their declarations. An implementation can lead to another contract through an embedded interface. A source method can represent multiple instantiations of its generic receiver. The Go combined view binds actual values to formals, follows return values and reaching definitions, and expands shared arity groups on demand for opaque invocations. These groups exist only in the analysis index. Reflection can supply arguments from a runtime slice. Function iterators can invoke a yield callback supplied by the loop.
+
+The combined query returns **Candidate** for a represented path. It can return **Excluded** when every visited function has a complete local invocation inventory and the target has a matching source body. The implemented inventory rule admits parameterless Go package functions with empty bodies or sequences of bare nullary calls to same-file package functions. This syntax excludes shadowing and other expression evaluations. Requiring the complete reachable closure to satisfy the rule gives L1 for each step of such a query. A missing archive, a stale body identity or an uncovered reachable procedure leaves absence **Unknown**. Structural type conformance alone cannot certify a negative.
 
 The strict audit measures inclusion for these fixtures. Language-wide exclusion still requires the premises in the limits section. In particular, method-set inference for composite generic substitutions, type constraints, package aliases, implicit runtime activations and arbitrary interprocedural value flow needs independent evidence.
 

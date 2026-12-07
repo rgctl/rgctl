@@ -520,6 +520,15 @@ fn merge_inputs(repos: &[PathBuf]) -> Result<Vec<(PathBuf, String)>> {
 
 /// Merge multiple discovered repositories into one columnar snapshot under `out`.
 pub fn merge_repositories(repos: &[PathBuf], out: &Path) -> Result<MergeReport> {
+    merge_repositories_with_remap(repos, out, |_, _, _, _| Ok(()))
+}
+
+/// Supply each input snapshot's exact UUID mapping to a procedural archive merger.
+pub fn merge_repositories_with_remap(
+    repos: &[PathBuf],
+    out: &Path,
+    mut on_input: impl FnMut(&Path, &str, &str, &FxHashMap<Uuid, Uuid>) -> Result<()>,
+) -> Result<MergeReport> {
     if repos.is_empty() {
         return Err(Error::GraphError(
             "rgctl merge requires at least one repository path".into(),
@@ -561,6 +570,7 @@ pub fn merge_repositories(repos: &[PathBuf], out: &Path) -> Result<MergeReport> 
             node_repo.insert(node.id, repo_idx);
             merged_nodes.push(node);
         }
+        on_input(&rgctl, &repo_name, &input.content_digest, &id_remap)?;
         let remap = |id| id_remap.get(&id).copied().unwrap_or(id);
         for mut edge in input.edges {
             edge.from = remap(edge.from);

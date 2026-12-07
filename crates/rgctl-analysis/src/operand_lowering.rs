@@ -112,6 +112,10 @@ pub(crate) fn lower_operand_roots(
     {
         lowerer.facts.generator = true;
     }
+    if language == OperandLanguage::Go && function.kind() == "function_declaration" {
+        lowerer.facts.go_package_function = true;
+        lowerer.facts.go_simple_calls = simple_go_calls(function, body);
+    }
     if function.has_error() {
         lowerer.diagnostic(function, OperandDiagnosticKind::MalformedSyntax)?;
     }
@@ -205,6 +209,16 @@ pub(crate) fn lower_operand_roots(
                     }
                 }
             }
+        }
+        if language == OperandLanguage::Go
+            && node.kind() == "range_clause"
+            && let Some(right) = node.child_by_field_name("right")
+        {
+            let iter = lowerer.expression(right, 0)?;
+            lowerer.facts.go_ranges.push(iter);
+        }
+        if go_indexed_invocation(node, language) {
+            lowerer.expression(node, 0)?;
         }
         if language == OperandLanguage::Go
             && node.kind() == "send_statement"
@@ -338,6 +352,49 @@ pub(crate) fn lower_operand_roots(
         }
     }
     Ok(lowerer.facts)
+}
+
+// A restricted syntax proof for negative answers. Every nontrivia child must
+// be accounted for. Parameter/result bindings could shadow a package name.
+fn simple_go_calls(function: Node<'_>, body: Node<'_>) -> Option<u32> {
+    if function.has_error()
+        || body.kind() != "block"
+        || function.child_by_field_name("result").is_some()
+        || function.child_by_field_name("type_parameters").is_some()
+        || function
+            .child_by_field_name("parameters")?
+            .named_child_count()
+            != 0
+    {
+        return None;
+    }
+    let mut count = 0u32;
+    for list in body
+        .named_children(&mut body.walk())
+        .filter(|n| !n.is_extra())
+    {
+        if list.kind() != "statement_list" {
+            return None;
+        }
+        for stmt in list
+            .named_children(&mut list.walk())
+            .filter(|n| !n.is_extra())
+        {
+            if stmt.kind() != "expression_statement" || stmt.named_child_count() != 1 {
+                return None;
+            }
+            let call = stmt.named_child(0)?;
+            if call.kind() != "call_expression"
+                || call.child_by_field_name("function")?.kind() != "identifier"
+                || call.child_by_field_name("type_arguments").is_some()
+                || call.child_by_field_name("arguments")?.named_child_count() != 0
+            {
+                return None;
+            }
+            count = count.checked_add(1)?;
+        }
+    }
+    Some(count)
 }
 
 struct Lowerer<'a> {

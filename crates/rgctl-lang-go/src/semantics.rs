@@ -291,7 +291,7 @@ impl<'a> Calls<'a> {
                 Some(GoBindingRole::Type | GoBindingRole::Ambiguous) => return None,
                 None => {}
             }
-            if indexed && !self.generic.get(name).is_some_and(Option::is_some) {
+            if indexed && self.generic.get(name).is_some_and(Option::is_none) {
                 return None;
             }
         } else if indexed {

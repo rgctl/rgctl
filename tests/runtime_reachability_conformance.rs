@@ -156,6 +156,7 @@ struct View {
     nodes: HashMap<Uuid, Node>,
     edges: Vec<(Uuid, Uuid, EdgeType)>,
     candidates: CandidateGraph,
+    combined: Option<rgctl_analysis::go_reachability::GoReachability>,
 }
 
 impl View {
@@ -186,6 +187,7 @@ impl View {
             nodes,
             edges,
             candidates,
+            combined: None,
         }
     }
 
@@ -267,6 +269,18 @@ impl View {
         pair: Option<(Uuid, Uuid)>,
     ) -> InclusionCheck {
         let (represented, assessment) = match pair {
+            Some((from, target)) if self.combined.is_some() => {
+                let reachable = self.combined.as_ref().unwrap().assess(&[from], target)
+                    == rgctl_analysis::go_reachability::GoReachabilityResult::Candidate;
+                (
+                    reachable,
+                    if reachable {
+                        "candidate"
+                    } else {
+                        "unknown_missing_candidate_path"
+                    },
+                )
+            }
             Some((from, target)) => {
                 // Complete S1-S5 is deliberately NOT inferred from these examples.
                 match self
@@ -397,7 +411,53 @@ fn fixture_snapshot(root: &Path, files: &[PathBuf]) -> (View, String) {
         .process_files_to_snapshot(root, files, &snapshot, None)
         .expect("extract real Go fixture snapshot");
     assert_eq!(stats.files_failed, 0, "fixture extraction failures");
-    let view = View::load(&snapshot);
+    let mut view = View::load(&snapshot);
+    let mut archive = rgctl_analysis::CfgPdgArchive {
+        graph_digest: Some(digest.clone()),
+        ..Default::default()
+    };
+    for file in files {
+        let source = fs::read(file).unwrap();
+        let parsed = rgctl_analysis::ParsedSourceFile::parse("go", &source).unwrap();
+        for node in view.nodes.values().filter(|n| {
+            n.node_type == NodeType::Function
+                && n.file_path
+                    .as_deref()
+                    .is_some_and(|p| file.ends_with(p) || Path::new(p) == file)
+        }) {
+            let (Some(start), Some(end)) = (node.start_byte, node.end_byte) else {
+                continue;
+            };
+            let Ok(cfg) = parsed.build_cfg_for_byte_range(
+                "go",
+                &source,
+                &node.name,
+                start as usize,
+                end as usize,
+            ) else {
+                continue;
+            };
+            let pdg = rgctl_analysis::pdg::ProgramDependenceGraph::build(&cfg, &source).unwrap();
+            archive.insert(rgctl_analysis::CfgPdgRecord {
+                function_id: node.id,
+                code_hash: node.code_hash.as_deref().unwrap_or_default().to_owned(),
+                function_name: node.name.to_string(),
+                file_path: node.file_path.as_deref().map(str::to_owned),
+                cfg: Arc::new(cfg),
+                pdg: Arc::new(pdg),
+            });
+        }
+    }
+    let path = rgctl_analysis::CfgPdgArchive::default_path(root);
+    archive.write_to_path(&path).unwrap();
+    let mmap = rgctl_analysis::CfgPdgArchiveMmap::open(&path).unwrap();
+    view.combined = Some(
+        rgctl_analysis::go_reachability::GoReachability::from_snapshot(
+            &SnapshotNodeStore::open(&snapshot).unwrap(),
+            &mmap,
+        )
+        .unwrap(),
+    );
     (view, digest)
 }
 
@@ -705,7 +765,7 @@ fn audit() -> Vec<FixtureReport> {
             } else {
                 "explicit fixture source files; fixture inclusion evidence only"
             },
-            projection: "Calls forward + Overrides backward; no inferred graph facts",
+            projection: "Calls forward + Overrides backward + archived Go invocation operands",
             snapshot_digest: digest,
             oracle: expected,
             observed_targets,

@@ -310,6 +310,9 @@ impl Extractor {
                     .iter_mut()
                     .find(|symbol| symbol.import_binding.is_none())
             {
+                if plugin.language_id() == "go" {
+                    symbol.language = Some("go".into());
+                }
                 // Carry the existing per-file qualification context once, not
                 // one duplicate namespace allocation for every declaration.
                 symbol
