@@ -448,3 +448,134 @@ fn absence_requires_complete_invocation_coverage_of_every_reached_body() {
     );
     assert_eq!(query.assess(&[id("Entry")], uuid::Uuid::nil()), Unknown);
 }
+
+mod witnesses {
+    use super::*;
+    use rgctl_analysis::go_reachability::{GoReachability, GoReachabilityResult::Candidate};
+    use rgctl_graph::schema::EdgeType;
+    use std::{path::Path, process::Command};
+
+    fn discover(root: &Path) -> View {
+        super::super::command_output(
+            Command::new(env!("CARGO_BIN_EXE_rgctl"))
+                .current_dir(root)
+                .args(["discover", ".", "-l", "go", "--with-cfg"]),
+        );
+        let mut view = View::load(&root.join(".rgctl").join(SNAPSHOT_FILE));
+        view.combined = GoReachability::open(root).unwrap();
+        view
+    }
+
+    fn call_site(case: &str, caller: &str, call: &str, target: &str, initializer: bool) {
+        let fixture = copy_fixture(&format!("witnesses/{case}"));
+        let view = discover(fixture.path());
+        let source = fs::read_to_string(fixture.path().join("main.go")).unwrap();
+        let offset = source.find(call).unwrap() as u32;
+        let from = view.endpoint(caller, !initializer).unwrap();
+        let to = view.endpoint(target, true).unwrap();
+        let combined = view.combined.unwrap();
+        assert!(
+            combined.invocation_candidates(from, offset).contains(&to),
+            "{case}: {caller} must include {target} at {call}"
+        );
+        assert_eq!(combined.assess(&[from], to), Candidate);
+        assert!(!view.edges.contains(&(from, to, EdgeType::Calls)));
+    }
+
+    #[test]
+    fn indirect_supplier() {
+        call_site("formal", "Invoke", "f()", "B", false);
+    }
+    #[test]
+    fn outside_supplier() {
+        call_site("boundary/client", "Invoke", "f()", "B", false);
+    }
+    #[test]
+    fn deferred_callback() {
+        call_site("deferred", "Launch", "f()", "B", false);
+    }
+    #[test]
+    fn dot_imported_reflection_adapter() {
+        call_site("reflection", "Invoke", "f(1, 2, 3)", "Bridge", false);
+    }
+    #[test]
+    fn package_initializer() {
+        call_site("initial_callback", "Trigger", "callback()", "B", true);
+    }
+
+    fn check_contract(view: &View, receiver: &str, expected_owners: usize) {
+        let contract = view.endpoint("Contract", false).unwrap();
+        let method = view.endpoint("Contract.M", true).unwrap();
+        let body = view.endpoint(&format!("{receiver}.M"), true).unwrap();
+        let owners: Vec<_> = view
+            .nodes
+            .values()
+            .filter(|n| n.name.as_str() == receiver)
+            .collect();
+        assert_eq!(owners.len(), expected_owners);
+        for owner in owners {
+            assert!(
+                view.edges
+                    .contains(&(owner.id, contract, EdgeType::Implements)),
+                "{receiver} in {:?} must implement Contract",
+                owner.file_path
+            );
+        }
+        assert!(view.edges.contains(&(body, method, EdgeType::Overrides)));
+        assert_eq!(
+            view.combined.as_ref().unwrap().assess(&[method], body),
+            Candidate
+        );
+    }
+
+    #[test]
+    fn alias_equivalent_signature() {
+        let fixture = copy_fixture("witnesses/interface");
+        check_contract(&discover(fixture.path()), "Worker", 1);
+    }
+
+    #[test]
+    fn build_union_keeps_each_implementation() {
+        for omit in [Some("alpha.go"), Some("other.go"), None] {
+            let fixture = copy_fixture("witnesses/union");
+            if let Some(file) = omit {
+                fs::remove_file(fixture.path().join(file)).unwrap();
+            }
+            check_contract(
+                &discover(fixture.path()),
+                "W",
+                if omit.is_none() { 2 } else { 1 },
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "requires Go toolchain to execute the regression programs"]
+    fn go_executes_each_required_target() {
+        for (case, tags, output) in [
+            ("formal", "", "true"),
+            ("boundary", "", "true"),
+            ("deferred", "", "true"),
+            ("reflection", "", "true"),
+            ("initial_callback", "", "true 1"),
+            ("interface", "", "true"),
+            ("union", "", "worker"),
+            ("union", "alpha", "worker"),
+        ] {
+            let repo = copy_fixture(&format!("witnesses/{case}"));
+            let result = super::super::command_output(
+                Command::new("go")
+                    .current_dir(repo.path())
+                    .env("GOTOOLCHAIN", "local")
+                    .env("GOWORK", "off")
+                    .env("GOPROXY", "off")
+                    .args(["run", "-tags", tags, "."]),
+            );
+            assert_eq!(
+                String::from_utf8(result.stderr).unwrap().trim(),
+                output,
+                "{case}"
+            );
+        }
+    }
+}
