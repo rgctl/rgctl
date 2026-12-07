@@ -233,7 +233,8 @@ fn supplying_a_callback_is_distinct_from_invoking_it() {
     let repo = tempfile::tempdir().unwrap();
     let source = repo.path().join("main.go");
     fs::write(&source, "package main\nfunc Save() {}\nfunc Load() {}\nfunc Clear() {}\nfunc Invoke(f func()) { f() }\nfunc one() { Invoke(Save) }\nfunc two() { Invoke(Load) }\n").unwrap();
-    let (view, _) = fixture_snapshot(repo.path(), &[source]);
+    let (mut view, _) = fixture_snapshot(repo.path(), &[source]);
+    view.combined = view.combined.take().map(|q| q.with_complete_callers());
     let id = |name| view.endpoint(name, true).unwrap();
     assert!(
         view.nodes
@@ -437,7 +438,8 @@ fn absence_requires_complete_invocation_coverage_of_every_reached_body() {
     let repo = tempfile::tempdir().unwrap();
     let file = repo.path().join("main.go");
     fs::write(&file, "package main\nfunc Entry() { Leaf() }\nfunc Leaf() {}\nfunc Other() {}\nfunc Open(f func()) { f() }\nfunc Supply() { Open(Leaf) }\n").unwrap();
-    let (view, _) = fixture_snapshot(repo.path(), &[file]);
+    let (mut view, _) = fixture_snapshot(repo.path(), &[file]);
+    view.combined = view.combined.take().map(|q| q.with_complete_callers());
     let id = |s| view.endpoint(s, true).unwrap();
     let query = view.combined.as_ref().unwrap();
     assert_eq!(query.assess(&[id("Entry")], id("Leaf")), Candidate);
@@ -500,6 +502,76 @@ mod witnesses {
                 "missing target at {call}"
             );
             assert_eq!(query.assess(&[caller], target), Candidate);
+        }
+
+        #[test]
+        fn method_expression_binds_callback_in_a_complete_program() {
+            let repo = reviewed("methodexpr");
+            let src = fs::read_to_string(repo.path().join("main.go")).unwrap();
+            let mut view = discover(repo.path());
+            view.combined = view.combined.take().map(|q| q.with_complete_callers());
+            for callback in ["A", "B"] {
+                require_candidate(&view, "W.Invoke", callback, &src, "f()");
+            }
+        }
+
+        #[test]
+        #[ignore = "requires Go toolchain to execute the review programs"]
+        fn reviewed_programs_execute_the_required_bodies() {
+            let mut cases = std::collections::BTreeSet::new();
+            for (case, tag, output) in [
+                ("importvar", "", "true"),
+                ("bareret", "", "true"),
+                ("builtin", "", "true"),
+                ("rawsig", "", "true"),
+                ("impname", "", "true"),
+                ("tagged", "", "true"),
+                ("tagged", "alpha", "true"),
+                ("makefunc", "", "true"),
+                ("refcallvalue", "", "true"),
+                ("qualified", "", "entered Writer.Save"),
+                ("methodexpr", "", "entered B"),
+                ("promoted", "", "Right.M"),
+                ("promoted", "alpha", "Left.M"),
+                ("partial", "", "true"),
+                ("rename", "", "B"),
+            ] {
+                cases.insert(case.to_owned());
+                let fixture = reviewed(case);
+                let mut dir = fixture.path().to_owned();
+                if case == "partial" {
+                    fs::write(
+                        dir.join("driver.go"),
+                        "package main\nfunc main(){Invoke(B);println(Ran)}",
+                    )
+                    .unwrap();
+                }
+                if case == "rename" {
+                    dir = dir.join("driver");
+                    fs::create_dir(&dir).unwrap();
+                    fs::write(dir.join("main.go"), "package main\nimport \"example.test/libs\"\nfunc main(){libs.W{}.Invoke(libs.B)}").unwrap();
+                }
+                let module = fixture.path().join("go.mod").exists();
+                let run = super::super::super::command_output(
+                    super::super::super::go_command()
+                        .current_dir(dir)
+                        .env("GO111MODULE", if module { "on" } else { "off" })
+                        .args(["run", "-tags", tag, "."]),
+                );
+                assert_eq!(
+                    String::from_utf8(run.stderr).unwrap().trim(),
+                    output,
+                    "{case}"
+                );
+            }
+            let fixtures = super::super::super::fixture_root().join("witnesses/review");
+            assert_eq!(
+                cases,
+                fs::read_dir(fixtures)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name().into_string().unwrap())
+                    .collect()
+            );
         }
 
         macro_rules! callback {
@@ -598,6 +670,62 @@ mod witnesses {
             "Writer.Save",
             "Store.Save"
         );
+
+        #[test]
+        fn co_admitted_promotions_remain_ambiguous() {
+            let repo = reviewed("promoted");
+            let right = repo.path().join("right.go");
+            let src = fs::read_to_string(&right).unwrap();
+            fs::write(right, src.replace("!alpha", "alpha")).unwrap();
+            let main = repo.path().join("main.go");
+            let src = fs::read_to_string(&main).unwrap();
+            fs::write(main, src.replace("Invoke(W{})", "")).unwrap();
+            let view = discover(repo.path());
+            assert!(!view.implementation_check("W", "I").represented);
+        }
+
+        #[test]
+        fn qualified_makefunc_value_includes_its_adapter() {
+            let repo = reviewed("makefunc");
+            let file = repo.path().join("main.go");
+            let src = fs::read_to_string(&file)
+                .unwrap()
+                .replace("import .", "import r")
+                .replace("[]Value", "[]r.Value")
+                .replace(":= MakeFunc", ":= r.MakeFunc")
+                .replace("mk(TypeOf", "mk(r.TypeOf");
+            fs::write(file, &src).unwrap();
+            require_candidate(
+                &discover(repo.path()),
+                "Invoke",
+                "Bridge",
+                &src,
+                "f(1, 2, 3)",
+            );
+        }
+
+        #[test]
+        fn cfg_archive_contains_only_executable_go_variables() {
+            let repo = reviewed("importvar");
+            let view = discover(repo.path());
+            let archive = rgctl_analysis::CfgPdgArchiveMmap::open_if_exists(repo.path())
+                .unwrap()
+                .unwrap();
+            for (name, executable) in [("F", true), ("Ran", false)] {
+                let variable = view
+                    .nodes
+                    .values()
+                    .find(|n| {
+                        n.node_type == rgctl_graph::schema::NodeType::Variable
+                            && n.name.as_str() == name
+                            && n.file_path
+                                .as_deref()
+                                .is_some_and(|file| file.ends_with("shared/f.go"))
+                    })
+                    .unwrap();
+                assert_eq!(archive.contains(variable.id), executable, "{name}");
+            }
+        }
 
         #[test]
         fn tagged_aliases_keep_both_witnesses() {

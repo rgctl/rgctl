@@ -1199,6 +1199,10 @@ impl GraphBuilder {
             );
         }
         if let Some(signature) = owned_signature.or_else(|| symbol.callable_signature.clone()) {
+            if let Some(condition) = signature.go_build_constraint.as_deref() {
+                self.override_resolver
+                    .add_go_conditional_method(id, condition);
+            }
             self.callable_signatures.insert(id, signature);
         }
     }

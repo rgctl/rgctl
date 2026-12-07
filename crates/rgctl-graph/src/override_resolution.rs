@@ -73,6 +73,9 @@ pub struct OverrideResolver {
     // One Go method declaration can belong to several build-alternative receiver types.
     go_alternative_owners: Vec<(Uuid, Uuid)>,
     go_alias_contracts: HashMap<Uuid, Box<str>>,
+    go_build_aliases: HashMap<Box<str>, Vec<Box<str>>>,
+    go_conditional_methods: HashMap<Uuid, usize>,
+    go_conditions: HashMap<Box<str>, usize>,
     invalid: HashSet<Uuid>,
     prepared: bool,
 }
@@ -121,6 +124,25 @@ impl OverrideResolver {
     /// Additional structural signature when the declaring package resolves a Go alias.
     pub fn add_go_alias_contract(&mut self, id: Uuid, identity: Box<str>) {
         self.go_alias_contracts.insert(id, identity);
+    }
+
+    /// Alternative underlying types for a package alias in a source union.
+    pub fn add_go_build_alias(&mut self, alias: Box<str>, options: Vec<Box<str>>) {
+        self.go_build_aliases.insert(alias, options);
+    }
+
+    /// Intern source conditions once across declarations in the same build.
+    pub fn add_go_conditional_method(&mut self, method: Uuid, condition: &str) {
+        let condition_id = self
+            .go_conditions
+            .get(condition)
+            .copied()
+            .unwrap_or_else(|| {
+                let id = self.go_conditions.len();
+                self.go_conditions.insert(condition.into(), id);
+                id
+            });
+        self.go_conditional_methods.insert(method, condition_id);
     }
 
     /// Attach an existing source method to another declaration of its Go receiver.

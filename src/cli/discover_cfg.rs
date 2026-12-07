@@ -749,12 +749,10 @@ fn group_work_items_from_columnar(
         let Ok(Some(file_path)) = col.node_file_path_str(idx) else {
             continue;
         };
+        // Go extraction assigns a body hash to a Variable only for a package
+        // initializer. Group its hot row here and decode it with its file.
         if nt == NodeType::Variable
-            && !(file_path.ends_with(".go")
-                && col.node_code_hash_str(idx).ok().flatten().is_some()
-                && col
-                    .materialize_node_at(idx)
-                    .is_ok_and(|n| n.has_label("go_package_initializer")))
+            && !(file_path.ends_with(".go") && col.node_code_hash_str(idx).ok().flatten().is_some())
         {
             continue;
         }

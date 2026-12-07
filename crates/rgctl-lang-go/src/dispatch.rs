@@ -9,8 +9,112 @@ use std::{
 };
 use tree_sitter::Node;
 
-fn compact(raw: &str) -> String {
-    raw.chars().filter(|c| !c.is_whitespace()).collect()
+// Emit nested function types iteratively. Go function type identity ignores
+// parameter/result names and treats one result with or without parentheses alike.
+fn type_text(root: Node<'_>, source: &[u8]) -> String {
+    if root.child_count() == 0 {
+        return root.utf8_text(source).unwrap_or_default().to_owned();
+    }
+    enum Part<'a> {
+        Node(Node<'a>),
+        Text(&'a str),
+        StartList,
+        EndParameter(usize),
+        EndList,
+    }
+    let mut work = vec![Part::Node(root)];
+    let mut out = String::new();
+    // Render each parameter type once, even in func(a,b func(c,d ...)).
+    let mut lists: Vec<(usize, Vec<(String, usize)>)> = Vec::new();
+    while let Some(part) = work.pop() {
+        let node = match part {
+            Part::Text(s) => {
+                out.push_str(s);
+                continue;
+            }
+            Part::StartList => {
+                lists.push((out.len(), Vec::new()));
+                continue;
+            }
+            Part::EndParameter(count) => {
+                if let Some((start, runs)) = lists.last_mut() {
+                    let ty = out.split_off(*start);
+                    if let Some((previous, n)) = runs.last_mut()
+                        && previous == &ty
+                    {
+                        *n += count;
+                    } else {
+                        runs.push((ty, count));
+                    }
+                }
+                continue;
+            }
+            Part::EndList => {
+                if let Some((_, runs)) = lists.pop() {
+                    for (i, (ty, n)) in runs.into_iter().enumerate() {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        if n > 1 {
+                            out.push('#');
+                            out.push_str(&n.to_string());
+                            out.push(':');
+                        }
+                        out.push_str(&ty);
+                    }
+                }
+                continue;
+            }
+            Part::Node(n) => n,
+        };
+        match node.kind() {
+            "function_type" => {
+                work.push(Part::Text(")"));
+                if let Some(result) = node.child_by_field_name("result") {
+                    work.push(Part::Node(result));
+                }
+                work.push(Part::Text(")("));
+                if let Some(params) = node.child_by_field_name("parameters") {
+                    work.push(Part::Node(params));
+                }
+                work.push(Part::Text("func("));
+            }
+            "parameter_list" => {
+                let mut parts = vec![Part::StartList];
+                for p in node.named_children(&mut node.walk()) {
+                    let Some(t) = p.child_by_field_name("type") else {
+                        continue;
+                    };
+                    let count = p
+                        .children_by_field_name("name", &mut p.walk())
+                        .count()
+                        .max(1);
+                    if p.kind() == "variadic_parameter_declaration" {
+                        parts.push(Part::Text("..."));
+                    }
+                    parts.push(Part::Node(t));
+                    parts.push(Part::EndParameter(count));
+                }
+                parts.push(Part::EndList);
+                work.extend(parts.into_iter().rev());
+            }
+            "comment" => {}
+            _ if node.child_count() == 0
+                || matches!(
+                    node.kind(),
+                    "raw_string_literal" | "interpreted_string_literal"
+                ) =>
+            {
+                out.push_str(node.utf8_text(source).unwrap_or_default())
+            }
+            _ => {
+                let at = work.len();
+                work.extend(node.children(&mut node.walk()).map(Part::Node));
+                work[at..].reverse();
+            }
+        }
+    }
+    out
 }
 
 /// Parameter names do not participate in Go method contracts; results and
@@ -25,13 +129,10 @@ pub(crate) fn contract(node: Node<'_>, source: &[u8]) -> String {
             ) {
                 continue;
             }
-            let Some(ty) = parameter
-                .child_by_field_name("type")
-                .and_then(|n| n.utf8_text(source).ok())
-            else {
+            let Some(ty) = parameter.child_by_field_name("type") else {
                 continue;
             };
-            let mut ty = compact(ty);
+            let mut ty = type_text(ty, source);
             if variadic && parameter.kind() == "variadic_parameter_declaration" {
                 ty.insert_str(0, "...");
             }
@@ -53,7 +154,7 @@ pub(crate) fn contract(node: Node<'_>, source: &[u8]) -> String {
             if n.kind() == "parameter_list" {
                 list(n, source, false)
             } else {
-                n.utf8_text(source).ok().map(compact).into_iter().collect()
+                vec![type_text(n, source)]
             }
         })
         .unwrap_or_default();
@@ -693,8 +794,92 @@ impl<'a> Dispatch<'a> {
     }
 }
 
+// Go's internal/syslist also recognizes retired ports for filename selection.
+fn go_build_constraint(path: &Path, header: &[u8]) -> Option<Box<str>> {
+    const OS: &[&str] = &[
+        "aix",
+        "android",
+        "darwin",
+        "dragonfly",
+        "freebsd",
+        "hurd",
+        "illumos",
+        "ios",
+        "js",
+        "linux",
+        "nacl",
+        "netbsd",
+        "openbsd",
+        "plan9",
+        "solaris",
+        "wasip1",
+        "windows",
+        "zos",
+    ];
+    const ARCH: &[&str] = &[
+        "386",
+        "amd64",
+        "amd64p32",
+        "arm",
+        "armbe",
+        "arm64",
+        "arm64be",
+        "loong64",
+        "mips",
+        "mipsle",
+        "mips64",
+        "mips64le",
+        "mips64p32",
+        "mips64p32le",
+        "ppc",
+        "ppc64",
+        "ppc64le",
+        "riscv",
+        "riscv64",
+        "s390",
+        "s390x",
+        "sparc",
+        "sparc64",
+        "wasm",
+    ];
+    let stem = path.file_stem()?.to_str()?;
+    let mut conditions = Vec::new();
+    let stem = if let Some(stem) = stem.strip_suffix("_test") {
+        conditions.push("_test");
+        stem
+    } else {
+        stem
+    };
+    if let Some((head, last)) = stem.rsplit_once('_') {
+        if ARCH.contains(&last) {
+            conditions.push(last);
+            if let Some((_, os)) = head.rsplit_once('_')
+                && OS.contains(&os)
+            {
+                conditions.push(os);
+            }
+        } else if OS.contains(&last) {
+            conditions.push(last);
+        }
+    }
+    if let Ok(header) = std::str::from_utf8(header) {
+        conditions.extend(
+            header
+                .lines()
+                .map(str::trim)
+                .filter(|line| line.starts_with("//go:build ") || line.starts_with("// +build ")),
+        );
+    }
+    (!conditions.is_empty()).then(|| conditions.join("\n").into_boxed_str())
+}
+
 /// Set owner facts after the existing naming pass without rewriting stable QNames.
-pub(crate) fn finalize_symbols(symbols: &mut [Symbol]) {
+pub(crate) fn finalize_symbols(symbols: &mut [Symbol], path: &Path, source: &[u8], root: Node<'_>) {
+    let header_end = root
+        .named_children(&mut root.walk())
+        .find(|n| n.kind() == "package_clause")
+        .map_or(0, |n| n.start_byte());
+    let constraint = go_build_constraint(path, &source[..header_end]);
     for symbol in symbols {
         if symbol.symbol_type == SymbolType::Function
             && symbol.dispatch_owner.is_some()
@@ -704,6 +889,9 @@ pub(crate) fn finalize_symbols(symbols: &mut [Symbol]) {
                 .and_then(|qn| qn.rsplit_once('.').map(|(owner, _)| owner))
         {
             symbol.dispatch_owner = Some(owner.into());
+            if let Some(signature) = &mut symbol.callable_signature {
+                signature.go_build_constraint.clone_from(&constraint);
+            }
         }
     }
 }

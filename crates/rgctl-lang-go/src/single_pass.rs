@@ -624,6 +624,6 @@ pub fn extract_all_single_pass_in_repo(
         &mut result.symbols,
         &mut result.relations,
     );
-    crate::dispatch::finalize_symbols(&mut result.symbols);
+    crate::dispatch::finalize_symbols(&mut result.symbols, file_path, source, root);
     Ok(result)
 }

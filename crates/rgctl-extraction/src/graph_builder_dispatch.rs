@@ -260,6 +260,15 @@ impl GraphBuilder {
         }
         let aliases =
             Self::go_signature_aliases(&self.go_aliases, &self.dispatch_type_names, &packages);
+        for (package, names) in &aliases {
+            for (name, options) in names.iter().filter(|(_, options)| options.len() > 1) {
+                self.override_resolver.add_go_build_alias(
+                    format!("0goAlias_{package}_{name}").into(),
+                    options.iter().map(|s| Box::from(*s)).collect(),
+                );
+            }
+        }
+        let mut imported = FxHashMap::default();
         for method in pending {
             let file = self.file_str(method.file);
             let package = packages.get(&method.file).copied();
@@ -307,7 +316,7 @@ impl GraphBuilder {
                         .add_go_alternative_owner(alternative, method.id);
                 }
             }
-            if let Some(aliases) = package.and_then(|p| aliases.get(&p))
+            if let Some(package) = package
                 && let Some(identity) = method.identity.as_ref()
             {
                 let parameters = self
@@ -315,9 +324,24 @@ impl GraphBuilder {
                     .get(&method.id)
                     .map(|s| s.owner_type_parameters.as_slice())
                     .unwrap_or_default();
-                if let Some(expanded) =
-                    super::go_values::expand_signature_aliases(identity, aliases, parameters)
-                {
+                if let Some(expanded) = super::go_values::expand_signature_aliases(
+                    identity,
+                    aliases.get(&package),
+                    |name| {
+                        let id = if name.contains('.') {
+                            *imported
+                                .entry((method.file, name.to_owned()))
+                                .or_insert_with(|| self.go_alias_target(method.file, name))
+                        } else {
+                            go_owners
+                                .get(&(package, name))
+                                .and_then(|ids| ids.iter().min().copied())
+                        };
+                        id.map(|id| format!("0goType_{}", id.simple()))
+                    },
+                    package,
+                    parameters,
+                ) {
                     self.override_resolver
                         .add_go_alias_contract(method.id, expanded.into_boxed_str());
                 }

@@ -66,6 +66,9 @@ pub struct CallableSignature {
     /// Unshadowed package function named by the sole return of a Go factory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub go_returned_function: Option<Box<str>>,
+    /// Source build constraint shared by Go method declarations compiled together.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_build_constraint: Option<Box<str>>,
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignatureArgument {

@@ -27,7 +27,7 @@ impl OverrideResolver {
         let mut frontier = HashMap::from_iter([(root, 1u8)]);
         let mut visited = HashSet::default();
         while !frontier.is_empty() {
-            let mut layer = HashMap::<Selector, Vec<Uuid>>::default();
+            let mut layer = HashMap::<Selector, Vec<(u8, &[Uuid])>>::default();
             let mut next = HashMap::<Uuid, u8>::default();
             visited.extend(frontier.keys().copied());
             for (owner, paths) in frontier {
@@ -46,24 +46,7 @@ impl OverrideResolver {
                     if !interface && result.members.contains_key(&selector) {
                         continue;
                     }
-                    // Multiple declarations on one receiver can be separate build
-                    // alternatives. Multiple embedding paths at this depth make
-                    // the selector ambiguous, even when they reach the same body.
-                    match layer.entry(selector) {
-                        std::collections::hash_map::Entry::Vacant(entry) => {
-                            entry.insert(if interface || paths == 1 {
-                                methods.clone()
-                            } else {
-                                Vec::new()
-                            });
-                        }
-                        std::collections::hash_map::Entry::Occupied(mut entry) if interface => {
-                            entry.get_mut().extend(methods);
-                        }
-                        std::collections::hash_map::Entry::Occupied(mut entry) => {
-                            entry.get_mut().clear()
-                        }
-                    }
+                    layer.entry(selector).or_default().push((paths, methods));
                 }
                 for &(base, kind) in &facts.bases {
                     if kind != HeritageKind::Embedding
@@ -78,8 +61,45 @@ impl OverrideResolver {
                     }
                 }
             }
-            for (name, methods) in layer {
-                result.members.entry(name).or_default().extend(methods);
+            for (name, families) in layer {
+                let methods = result.members.entry(name).or_default();
+                if interface || families.len() == 1 {
+                    for (paths, family) in families {
+                        if interface || paths == 1 {
+                            methods.extend(family);
+                        }
+                    }
+                    continue;
+                }
+                // With competing paths, an unconditional method blocks the other
+                // paths in every build. Equal file conditions are co-admitted.
+                let mut unconditional = 0;
+                let mut guards = HashMap::default();
+                for (_, family) in &families {
+                    let mut conditions = HashSet::default();
+                    for id in *family {
+                        conditions.insert(self.go_conditional_methods.get(id).copied());
+                    }
+                    for condition in conditions {
+                        if let Some(condition) = condition {
+                            *guards.entry(condition).or_insert(0) += 1;
+                        } else {
+                            unconditional += 1;
+                        }
+                    }
+                }
+                for (paths, family) in families {
+                    let always_present = family
+                        .iter()
+                        .any(|m| !self.go_conditional_methods.contains_key(m));
+                    if paths == 1 && unconditional == usize::from(always_present) {
+                        methods.extend(family.iter().filter(|id| {
+                            self.go_conditional_methods
+                                .get(id)
+                                .is_none_or(|g| guards.get(g) == Some(&1))
+                        }));
+                    }
+                }
             }
             frontier = next;
         }
@@ -192,6 +212,7 @@ impl GoMethodSets {
                     };
                     if original == contract
                         || signature == expected
+                        || build_alias_match(signature, expected, &resolver.go_build_aliases)
                         || instantiated_contract(
                             method.owner,
                             signature,
@@ -215,6 +236,70 @@ impl GoMethodSets {
         witnesses.dedup();
         Some(witnesses)
     }
+}
+
+// Compare a union signature at the point of each alias use. Do not form
+// the Cartesian product of alias choices for an entire method signature.
+fn build_alias_match(left: &str, right: &str, choices: &HashMap<Box<str>, Vec<Box<str>>>) -> bool {
+    if choices.is_empty() || !(left.contains("0goAlias_") || right.contains("0goAlias_")) {
+        return false;
+    }
+    fn token(s: &str) -> &str {
+        let end = s
+            .find(|c: char| c != '_' && !c.is_alphanumeric())
+            .unwrap_or(s.len());
+        &s[..end]
+    }
+    let mut pending = vec![(left, right)];
+    let mut seen = HashSet::default();
+    while let Some((mut a, mut b)) = pending.pop() {
+        if !seen.insert((a.len(), b.len())) {
+            continue;
+        }
+        loop {
+            if a == b {
+                return true;
+            }
+            let x = token(a);
+            let y = token(b);
+            let ax = choices.get(x);
+            let by = choices.get(y);
+            match (ax, by) {
+                (Some(xs), Some(ys)) => {
+                    if xs.iter().any(|v| ys.contains(v)) {
+                        pending.push((&a[x.len()..], &b[y.len()..]));
+                    }
+                }
+                (Some(xs), None) => {
+                    pending.extend(xs.iter().filter_map(|v| {
+                        b.strip_prefix(v.as_ref()).map(|rest| (&a[x.len()..], rest))
+                    }));
+                }
+                (None, Some(ys)) => {
+                    pending.extend(ys.iter().filter_map(|v| {
+                        a.strip_prefix(v.as_ref()).map(|rest| (rest, &b[y.len()..]))
+                    }));
+                }
+                (None, None) if !x.is_empty() && x == y => {
+                    a = &a[x.len()..];
+                    b = &b[y.len()..];
+                    continue;
+                }
+                (None, None) if x.is_empty() && y.is_empty() => {
+                    if let (Some(c), Some(d)) = (a.chars().next(), b.chars().next())
+                        && c == d
+                    {
+                        a = &a[c.len_utf8()..];
+                        b = &b[d.len_utf8()..];
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            break;
+        }
+    }
+    false
 }
 
 // Receiver parameter names can differ across declarations. The declaring

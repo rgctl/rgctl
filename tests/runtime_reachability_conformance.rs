@@ -545,6 +545,7 @@ fn audit() -> Vec<FixtureReport> {
             "reflection",
             "initial_callback",
             "interface",
+            "review",
             "union"
         ]
         .map(str::to_owned)

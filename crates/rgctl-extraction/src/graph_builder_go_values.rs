@@ -7,7 +7,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 // Follow named alias chains iteratively. An ambiguous build-specific alias keeps its spelling.
 pub(super) fn expand_signature_aliases(
     identity: &str,
-    aliases: &FxHashMap<&str, Option<&str>>,
+    aliases: Option<&FxHashMap<&str, Vec<&str>>>,
+    mut type_id: impl FnMut(&str) -> Option<String>,
+    package: u32,
     params: &[SignatureTypeParameter],
 ) -> Option<String> {
     let ident = |c: char| c == '_' || c.is_alphanumeric();
@@ -33,27 +35,49 @@ pub(super) fn expand_signature_aliases(
             chunks.next();
         }
         let end = chunks.peek().map_or(identity.len(), |(i, _)| *i);
+        let mut end = end;
+        // A package qualifier and its selected type form one name.
+        if identity[end..].starts_with('.') && !identity[end..].starts_with("...") {
+            chunks.next();
+            while chunks.peek().is_some_and(|(_, c)| ident(*c)) {
+                chunks.next();
+            }
+            end = chunks.peek().map_or(identity.len(), |(i, _)| *i);
+        }
         let token = &identity[start..end];
-        if identity[..start].ends_with('.') && !identity[..start].ends_with("...")
-            || identity[end..].starts_with('.')
-            || params.iter().any(|p| p.name.as_ref() == token)
-        {
+        if params.iter().any(|p| p.name.as_ref() == token) {
             continue;
         }
-        let Some(Some(mut target)) = aliases.get(token).copied() else {
-            continue;
-        };
+        let mut target = token;
         let mut seen = FxHashSet::default();
-        while let Some(Some(next)) = aliases.get(target) {
+        while let Some(options) = aliases.and_then(|a| a.get(target)) {
             if !seen.insert(target) {
-                target = token;
                 break;
             }
-            target = next;
+            if options.len() != 1 {
+                break;
+            }
+            target = options[0];
         }
-        if target != token {
+        let replacement = if aliases
+            .and_then(|a| a.get(target))
+            .is_some_and(|v| v.len() > 1)
+        {
+            Some(format!("0goAlias_{package}_{target}"))
+        } else {
+            type_id(target).or_else(|| match target {
+                "any" => Some("interface{}".into()),
+                "byte" => Some("uint8".into()),
+                "rune" => Some("int32".into()),
+                _ if target != token => {
+                    Some(target.chars().filter(|c| !c.is_whitespace()).collect())
+                }
+                _ => None,
+            })
+        };
+        if let Some(replacement) = replacement {
             expanded.push_str(&identity[copied..start]);
-            expanded.extend(target.chars().filter(|c| !c.is_whitespace()));
+            expanded.push_str(&replacement);
             copied = end;
         }
     }
@@ -69,8 +93,8 @@ impl GraphBuilder {
         aliases: &'a [(Uuid, u32, Box<str>)],
         names: &'a FxHashMap<Uuid, Box<str>>,
         packages: &FxHashMap<u32, u32>,
-    ) -> FxHashMap<u32, FxHashMap<&'a str, Option<&'a str>>> {
-        let mut result = FxHashMap::<u32, FxHashMap<&str, Option<&str>>>::default();
+    ) -> FxHashMap<u32, FxHashMap<&'a str, Vec<&'a str>>> {
+        let mut result = FxHashMap::<u32, FxHashMap<&str, Vec<&str>>>::default();
         for (id, file, rhs) in aliases {
             let Some(package) = packages.get(file) else {
                 continue;
@@ -82,9 +106,9 @@ impl GraphBuilder {
                 .entry(*package)
                 .or_default()
                 .entry(name.rsplit('.').next().unwrap_or(name))
-                .or_insert(Some(rhs.trim()));
-            if *entry != Some(rhs.trim()) {
-                *entry = None;
+                .or_default();
+            if !entry.contains(&rhs.trim()) {
+                entry.push(rhs.trim());
             }
         }
         result

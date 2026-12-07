@@ -21,6 +21,9 @@ enum Origin {
     ContractArgument(Uuid, u32),
     Returned(Uuid),
     IndirectArgument(u32),
+    ReflectCall,
+    MakeFunc,
+    MethodExpression(Uuid),
     Opaque,
 }
 
@@ -50,10 +53,11 @@ pub enum GoReachabilityResult {
 pub struct GoReachability {
     bodies: Set<Uuid>,
     verified: Set<Uuid>,
+    complete_callers: bool,
     covered: Set<Uuid>,
     steps: Map<Uuid, Vec<Uuid>>,
     implemented_contracts: Map<Uuid, Vec<Uuid>>,
-    supplies: Map<Origin, Vec<Origin>>,
+    supplies: Map<Origin, Set<Origin>>,
     indirect_arguments: Map<u32, Set<Origin>>,
     function_values: Set<Uuid>,
     sites: Map<Uuid, Vec<Site>>,
@@ -71,6 +75,8 @@ struct Declarations<'a> {
     offsets: Map<(&'a str, u32), Uuid>,
     imports: Map<(&'a str, &'a str), &'a str>,
     dot_reflect: Set<&'a str>,
+    package_variables: Set<&'a str>,
+    methods: Map<(&'a str, &'a str), Vec<Uuid>>,
     initializers: Set<Uuid>,
     references: Map<(Uuid, &'a str), Vec<Uuid>>,
     direct: Map<(Uuid, &'a str), Vec<Uuid>>,
@@ -131,6 +137,9 @@ impl GoReachability {
             }
             let id = col.node_id_at(row)?;
             result.bodies.insert(id);
+            if kind == NodeType::Variable {
+                decl.package_variables.insert(name);
+            }
             if kind == NodeType::Variable && archive.contains(id) {
                 decl.initializers.insert(id);
                 decl.names.insert(id, name);
@@ -139,6 +148,15 @@ impl GoReachability {
             if kind == NodeType::Function {
                 decl.files.insert(id, file);
                 decl.names.insert(id, name);
+                if let Some((receiver, _)) = col
+                    .node_qualified_name_str(row)?
+                    .and_then(|n| n.rsplit_once('.'))
+                {
+                    decl.methods
+                        .entry((receiver.rsplit('.').next().unwrap_or(receiver), name))
+                        .or_default()
+                        .push(id);
+                }
                 if let Some(parent) = Path::new(file).parent() {
                     decl.package_names
                         .entry((parent, name))
@@ -274,7 +292,7 @@ impl GoReachability {
                 .supplies
                 .entry(Origin::Formal(iterator, 0))
                 .or_default()
-                .push(Origin::Body(owner));
+                .insert(Origin::Body(owner));
         }
         Ok(result)
     }
@@ -312,17 +330,15 @@ impl GoReachability {
             decl,
             inputs,
         };
-        if ops.go_external_entry {
-            for formal in &ops.formals {
-                if let FormalKind::Positional(index) = formal.kind {
-                    self.supplies
-                        .entry(Origin::Formal(id, index))
-                        .or_default()
-                        .push(Origin::Opaque);
-                }
-            }
-        }
         for ret in &ops.returns {
+            // A bare Go return reads its named result slots. Their final values
+            // may differ from operands on other, explicit return paths.
+            if ret.values.len == 0 {
+                self.supplies
+                    .entry(Origin::Returned(id))
+                    .or_default()
+                    .insert(Origin::Opaque);
+            }
             for &value in ret.values.slice(&ops.inputs).unwrap_or_default() {
                 self.supplies
                     .entry(Origin::Returned(id))
@@ -357,6 +373,16 @@ impl GoReachability {
                         .extend(proc.origins(arg.value));
                 }
             }
+            for origin in &value_targets {
+                if let Origin::MethodExpression(target) = origin {
+                    for (index, arg) in args.iter().skip(1).enumerate() {
+                        self.supplies
+                            .entry(Origin::Formal(*target, index as u32))
+                            .or_default()
+                            .extend(proc.origins(arg.value));
+                    }
+                }
+            }
             let member = matches!(
                 ops.expressions[call.callee.0 as usize].kind,
                 ExpressionKind::Member(_)
@@ -371,14 +397,17 @@ impl GoReachability {
             let dot_reflect = call.receiver.is_none()
                 && decl.dot_reflect.contains(decl.files[&id])
                 && !proc.inputs.contains_key(&call.callee);
-            if (package == Some("reflect") || dot_reflect)
-                && name == Some("MakeFunc")
+            if ((package == Some("reflect") || dot_reflect) && name == Some("MakeFunc")
+                || value_targets.contains(&Origin::MakeFunc))
                 && let Some(arg) = args.get(1)
             {
                 self.adapters.extend(proc.origins(arg.value));
             }
-            let reflect = member && matches!(name, Some("Call" | "CallSlice"));
-            if !reflect && (static_targets.is_some() || package.is_some()) {
+            let reflect = (member && matches!(name, Some("Call" | "CallSlice")))
+                || value_targets.contains(&Origin::ReflectCall);
+            let package_variable =
+                package.is_some() && name.is_some_and(|n| decl.package_variables.contains(n));
+            if !reflect && !package_variable && (static_targets.is_some() || package.is_some()) {
                 continue;
             }
             // A returned or supplied callee can resolve after its caller's archive
@@ -441,17 +470,18 @@ impl GoReachability {
             }
             may_receive_yield |= matches!(origin, Origin::Formal(_, 0));
             match origin {
-                Origin::Body(id) => {
+                Origin::Body(id) | Origin::MethodExpression(id) => {
                     out.insert(id);
                     found = true;
                 }
-                Origin::Opaque => opaque = true,
+                Origin::Opaque | Origin::ReflectCall | Origin::MakeFunc => opaque = true,
                 Origin::IndirectArgument(index) => {
                     if let Some(actuals) = self.indirect_arguments.get(&index) {
                         pending.extend(actuals);
                     }
                 }
                 Origin::Formal(body, position) | Origin::ContractArgument(body, position) => {
+                    opaque |= !self.complete_callers && matches!(origin, Origin::Formal(..));
                     if let Some(contracts) = self.implemented_contracts.get(&body) {
                         pending.extend(
                             contracts
@@ -503,6 +533,13 @@ impl GoReachability {
         }
     }
 
+    /// Select a boundary that includes every supplier of callable arguments.
+    /// Ordinary source inventories admit same-package callers outside the snapshot.
+    pub fn with_complete_callers(mut self) -> Self {
+        self.complete_callers = true;
+        self
+    }
+
     /// Candidate bodies for a procedural invocation at its source byte offset.
     pub fn invocation_candidates(&self, caller: Uuid, offset: u32) -> Vec<Uuid> {
         let mut targets = Set::default();
@@ -530,6 +567,9 @@ impl GoReachability {
         let mut visited = Set::default();
         let mut groups = Set::default();
         let mut yields_expanded = false;
+        // Repeated invocations with identical value sources and arity make the
+        // same contribution to the transitive candidate set.
+        let mut expanded_sites = Set::default();
         while let Some(id) = pending.pop() {
             if id == target {
                 return GoReachabilityResult::Candidate;
@@ -541,7 +581,9 @@ impl GoReachability {
             pending.extend(self.steps.get(&id).into_iter().flatten());
             let mut next = Set::default();
             for site in self.sites.get(&id).into_iter().flatten() {
-                self.expand_site(site, &mut next, &mut groups, &mut yields_expanded);
+                if expanded_sites.insert((site.origins.as_slice(), site.arity)) {
+                    self.expand_site(site, &mut next, &mut groups, &mut yields_expanded);
+                }
             }
             pending.extend(next);
         }
@@ -608,7 +650,35 @@ impl Procedure<'_> {
                         continue;
                     }
                 }
+                ExpressionKind::Member(member) => {
+                    let member = self.ops.operand_name(member);
+                    let receiver = expr
+                        .inputs
+                        .slice(&self.ops.inputs)
+                        .and_then(|i| i.first())
+                        .and_then(|r| self.name(*r));
+                    if member == Some("MakeFunc")
+                        && receiver.and_then(|r| self.decl.imports.get(&(file, r)))
+                            == Some(&"reflect")
+                    {
+                        out.insert(Origin::MakeFunc);
+                    }
+                    if matches!(member, Some("Call" | "CallSlice")) {
+                        out.insert(Origin::ReflectCall);
+                    }
+                    if let Some(methods) = receiver
+                        .zip(member)
+                        .and_then(|key| self.decl.methods.get(&key))
+                    {
+                        out.extend(methods.iter().copied().map(Origin::MethodExpression));
+                    }
+                }
                 ExpressionKind::Name(name) => {
+                    if self.ops.operand_name(name) == Some("MakeFunc")
+                        && self.decl.dot_reflect.contains(file)
+                    {
+                        out.insert(Origin::MakeFunc);
+                    }
                     if let Some(name) = self.ops.operand_name(name)
                         && let Some(ids) =
                             self.decl.references.get(&(self.id, name)).or_else(|| {
@@ -646,7 +716,7 @@ mod tests {
     fn interface_supplies_follow_the_parameter_position_across_contracts() {
         let [method, first, second, unused, direct, inherited, wrong_slot] =
             [1, 2, 3, 4, 5, 6, 7].map(Uuid::from_u128);
-        let mut index = GoReachability::default();
+        let mut index = GoReachability::default().with_complete_callers();
         index
             .implemented_contracts
             .insert(method, vec![first, unused]);
@@ -656,9 +726,10 @@ mod tests {
             (second, 1, inherited),
             (second, 0, wrong_slot),
         ] {
-            index
-                .supplies
-                .insert(Origin::Formal(body, slot), vec![Origin::Body(callback)]);
+            index.supplies.insert(
+                Origin::Formal(body, slot),
+                [Origin::Body(callback)].into_iter().collect(),
+            );
         }
 
         let mut targets = Set::default();
@@ -670,7 +741,7 @@ mod tests {
             .supplies
             .get_mut(&Origin::Formal(second, 1))
             .unwrap()
-            .push(Origin::Opaque);
+            .insert(Origin::Opaque);
         assert!(index.resolve(&[Origin::Formal(method, 1)], &mut targets).0);
     }
 }

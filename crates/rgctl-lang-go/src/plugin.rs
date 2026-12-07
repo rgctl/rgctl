@@ -1066,7 +1066,7 @@ impl LanguagePlugin for GoPlugin {
     }
 
     fn cache_fingerprint(&self) -> Option<&[u8]> {
-        Some(b"go-reachability-structural-aliases-v2")
+        Some(b"go-reachability-structural-builds-v3")
     }
 
     fn grammar(&self) -> Option<tree_sitter::Language> {
@@ -1087,7 +1087,7 @@ impl LanguagePlugin for GoPlugin {
             &mut symbols,
             &mut [],
         );
-        crate::dispatch::finalize_symbols(&mut symbols);
+        crate::dispatch::finalize_symbols(&mut symbols, file_path, source, tree.root_node());
         Ok(symbols)
     }
 

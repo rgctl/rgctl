@@ -36,6 +36,13 @@ In the timer fixture, Tick enters via the omitted standard library. Its outgoing
 path to the included registry dispatcher and the dispatcher's path to the
 registered handler are both in scope. [Go initialization and range semantics](https://go.dev/ref/spec).
 
+A source inventory can omit a caller from the same Go package, even in
+`package main`. The combined query therefore admits unobserved arguments at
+formal-parameter invocations by default. A consumer that establishes that its
+boundary contains every caller supplying these values can select
+`GoReachability::with_complete_callers()`. Other unknown value origins still
+widen the candidate set. Both modes use the same stored graph and CFG/PDG.
+
 ## GO-I. Structural interface candidate lemma
 
 For a fixed build, use (I,m) as the identity of a method contract. I is the
