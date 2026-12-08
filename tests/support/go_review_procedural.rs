@@ -176,7 +176,7 @@ fn procedural_programs_execute_the_required_targets() {
 #[test]
 fn procedural_known_nil_callable_keeps_its_empty_target_set_until_a_write() {
     let repo = tempfile::tempdir().unwrap();
-    let src = "package main\nfunc B(x int){}\nfunc Entry(){var f func(int);f(1)}\nfunc Reassign(){var f func(int);f=B;f(1)}\nfunc Set(p *func(int)){*p=B}\nfunc Escape(){var f func(int);Set(&f);f(1)}\nfunc Deferred(){var f func(int);defer func(){f(1)}();f=B}\n";
+    let src = "package main\nfunc B(x int){}\nfunc Entry(){var f func(int);f(1)}\nfunc Reassign(){var f func(int);f=B;f(1)}\nfunc Set(p *func(int)){*p=B}\nfunc Escape(){var f func(int);Set(&f);f(1)}\nfunc Deferred(){var f func(int);defer func(){f(1)}();f=B}\nfunc Shadow(){nil:=B; f:=nil; f(2)}\n";
     fs::write(repo.path().join("main.go"), src).unwrap();
     let mut view = discover(repo.path());
     for closed in [false, true] {
@@ -190,6 +190,13 @@ fn procedural_known_nil_callable_keeps_its_empty_target_set_until_a_write() {
             !query
                 .invocation_candidates(entry, src.find("f(1)").unwrap() as u32)
                 .contains(&b)
+        );
+        let shadow = view.endpoint("Shadow", true).unwrap();
+        assert!(
+            query
+                .invocation_candidates(shadow, src.find("f(2)").unwrap() as u32)
+                .contains(&b),
+            "the identifier nil is locally bound to B"
         );
         for caller in ["Reassign", "Escape", "Deferred"] {
             let from = view.endpoint(caller, true).unwrap();
