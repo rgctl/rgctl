@@ -22,7 +22,7 @@ structure! {
     channel_of_type_parameter => ("generic_chan", "W", "W.M"),
     function_of_type_parameter => ("generic_mixed", "W", "W.M"),
     qualified_alias => ("importalias", "W", "W.M"),
-    shadowed_local_receiver => ("localshadow", "main.W", "A.M"),
+    shadowed_local_receiver => ("localshadow", "main.main.W", "A.M"),
     alias_receiver_owner => ("alias_receiver", "W", "Alias.M"),
     mutually_exclusive_embedding_paths => ("build-diamond", "W", "Leaf.M"),
 }

@@ -505,6 +505,53 @@ fn go_generic_constraint_and_tagged_builds_keep_their_interface_targets() {
     }
 }
 
+#[test]
+#[ignore = "requires Go toolchain for independent executable controls"]
+fn go_review_structural_and_lifecycle_fixtures_execute_the_expected_body() {
+    fn execute(root: &Path, tags: &str, expected: &str) {
+        let output = command_output(
+            go_command()
+                .current_dir(root)
+                .env("CGO_ENABLED", "0")
+                .env("GOWORK", "off")
+                .env(
+                    "GO111MODULE",
+                    if root.join("go.mod").exists() {
+                        "on"
+                    } else {
+                        "off"
+                    },
+                )
+                .args(["run", "-tags", tags, "."]),
+        );
+        assert_eq!(
+            String::from_utf8(output.stderr).unwrap().trim(),
+            expected,
+            "{} ({tags})",
+            root.display()
+        );
+    }
+
+    for entry in fs::read_dir(fixture_root().join("review_structural")).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        match entry.file_name().to_str().unwrap() {
+            "build-nested" => {
+                execute(&path, "", "string");
+                execute(&path, "alpha", "int");
+            }
+            "build-diamond" => {
+                execute(&path, "", "true");
+                execute(&path, "alpha", "true");
+            }
+            _ => execute(&path, "", "true"),
+        }
+    }
+    let lifecycle = fixture_root().join("review_lifecycle");
+    execute(&lifecycle.join("cross_module/app"), "", "M\nExported");
+    execute(&lifecycle.join("new_import"), "", "entered M");
+}
+
 fn audit() -> Vec<FixtureReport> {
     let tools = TempDir::new().expect("oracle build directory");
     let oracle = tools.path().join("oracle");
@@ -527,7 +574,15 @@ fn audit() -> Vec<FixtureReport> {
         cases
             .iter()
             .map(|(case, f)| f.directory.as_ref().unwrap_or(case).clone())
-            .chain(std::iter::once("witnesses".to_owned()))
+            .chain(
+                [
+                    "witnesses",
+                    "review_structural",
+                    "review_procedural",
+                    "review_lifecycle"
+                ]
+                .map(str::to_owned)
+            )
             .collect(),
         "unaudited fixture directory"
     );
