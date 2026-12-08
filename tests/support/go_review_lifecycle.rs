@@ -639,3 +639,86 @@ fn scoped_updates_follow_go_package_arrival_and_removal_on_a_fixed_search_path()
         [vec!["second"], vec!["first"], vec!["second"]]
     );
 }
+
+#[test]
+fn synthesized_go_snapshots_keep_separate_resolution_contexts_across_updates() {
+    use rgctl_incremental::{file_tracker::ChangeSet, updater::IncrementalUpdater};
+    use std::fs;
+    let source = tempfile::tempdir().unwrap();
+    let root = source.path();
+    let provider = root.join("dep/v2");
+    fs::create_dir_all(&provider).unwrap();
+    let module = |name: &str| {
+        fs::write(
+            root.join("go.mod"),
+            format!("module example.org/{name}\n\ngo 1.23\n"),
+        )
+        .unwrap()
+    };
+    module("app");
+    fs::write(
+        root.join("app.go"),
+        "package app\nimport \"example.org/app/dep/v2\"\ntype I interface{ M(paint.Token) }\n",
+    )
+    .unwrap();
+    fs::write(
+        provider.join("w.go"),
+        "package paint\ntype Token struct{}\ntype W struct{}\nfunc(W) M(Token){}\n",
+    )
+    .unwrap();
+    discover_lifecycle(root, &[]);
+    let live = root.join(".rgctl").join(rgctl_graph::SNAPSHOT_FILE);
+    let stamp = root.join(".rgctl/extraction_semantics.json");
+    let previous = (fs::read(&live).unwrap(), fs::read(&stamp).unwrap());
+    let mut registry = rgctl_registry::LanguageRegistry::new();
+    rgctl_lang_go::register(&mut registry);
+    let updater = IncrementalUpdater::new(std::sync::Arc::new(registry));
+    let scratch = tempfile::tempdir().unwrap();
+    let matches_contract = |path: &std::path::Path| {
+        let view = crate::View::load(path);
+        let body = view.endpoint("W.M", true).unwrap();
+        let contract = view.endpoint("I.M", true).unwrap();
+        view.edges
+            .contains(&(body, contract, rgctl_graph::schema::EdgeType::Overrides))
+    };
+    assert!(matches_contract(&live));
+    for initial in [
+        ChangeSet::default(),
+        ChangeSet {
+            changed: vec!["app.go".into()],
+            ..Default::default()
+        },
+    ] {
+        let first = scratch.path().join("first.bin");
+        let second = scratch.path().join("second.bin");
+        let check = scratch.path().join("check.bin");
+        let synth = |base: &std::path::Path, out: &std::path::Path, changes| {
+            updater
+                .apply_change_set_to_snapshot(
+                    base,
+                    out,
+                    &scratch.path().join("work"),
+                    root,
+                    changes,
+                )
+                .unwrap()
+        };
+        synth(&live, &first, initial);
+        module("different");
+        synth(&first, &second, ChangeSet::default());
+        module("app");
+        let untouched = synth(&first, &check, ChangeSet::default());
+        assert_eq!(
+            (
+                matches_contract(&first),
+                matches_contract(&second),
+                untouched.files_affected()
+            ),
+            (true, false, 0)
+        );
+        assert_eq!(
+            (fs::read(&live).unwrap(), fs::read(&stamp).unwrap()),
+            previous
+        );
+    }
+}
