@@ -273,12 +273,12 @@ pub(crate) fn lower_operand_roots(
             }
         }
         if language == OperandLanguage::Go
-            && node.kind() == "call_expression"
-            && let Some(callee) = node.child_by_field_name("function")
-            && callee.kind() == "selector_expression"
-            && let Some(receiver) = callee.child_by_field_name("operand")
+            && node.kind() == "selector_expression"
+            && let Some(receiver) = node.child_by_field_name("operand")
         {
-            // A method call can implicitly take an address for a pointer receiver.
+            // Evaluating a method value can implicitly take the address of an
+            // addressable receiver, whether it is invoked now, stored, returned,
+            // or deferred. Selection alone is not an invocation edge.
             let receiver = unparenthesized_operand(receiver);
             if receiver.kind() == "identifier" {
                 let name = lowerer.node_name(receiver)?;

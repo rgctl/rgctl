@@ -1091,17 +1091,30 @@ impl GoContext {
         context.link(Some(root), Some(file));
     }
 
-    fn method(&mut self, file: usize, name: &str, signature: Option<&str>) {
-        let Some(s) = signature.map(str::trim_start) else {
+    fn method(
+        &mut self,
+        file: usize,
+        name: &str,
+        signature: Option<&str>,
+        contract: bool,
+        receiver: bool,
+    ) {
+        if name.starts_with("$lambda$") {
             return;
-        };
-        let contract = s
-            .strip_prefix(name)
-            .is_some_and(|rest| rest.trim_start().starts_with('('));
-        let receiver = s
-            .strip_prefix("func")
-            .is_some_and(|rest| rest.trim_start().starts_with('('));
-        if contract || (receiver && !name.starts_with("$lambda$")) {
+        }
+        let signature = signature.unwrap_or_default().trim_start();
+        let contract = contract
+            || signature
+                .strip_prefix(name)
+                .is_some_and(|s| s.trim_start().starts_with(['(', '/']));
+        // Earlier snapshots may lack role metadata. A concrete declaration's
+        // first source line can end immediately after func or within a comment.
+        let receiver = receiver
+            || signature.strip_prefix("func").is_some_and(|s| {
+                let rest = s.trim_start();
+                rest.is_empty() || rest.starts_with(['(', '/'])
+            });
+        if contract || receiver {
             let family = self.selectors.entry(name.to_owned()).or_default();
             family.0 |= contract;
             family.1.insert(file);
@@ -1327,6 +1340,8 @@ fn source_import_context_paths(
                         file,
                         base.node_name_str(row)?,
                         base.node_signature_str(row)?,
+                        base.node_property_starts_with(row, "interface_method", "true")?,
+                        base.node_property_starts_with(row, "receiver_type", "")?,
                     ),
                     _ => {}
                 }
@@ -1403,9 +1418,13 @@ fn source_import_context_paths_in_memory(
                     {
                         index.basic_interface_files.insert(file);
                     }
-                    NodeType::Function => {
-                        index.method(file, node.name.as_str(), node.signature.as_deref())
-                    }
+                    NodeType::Function => index.method(
+                        file,
+                        node.name.as_str(),
+                        node.signature.as_deref(),
+                        node.get_property("interface_method") == Some("true"),
+                        node.get_property("receiver_type").is_some(),
+                    ),
                     _ => {}
                 }
             }
