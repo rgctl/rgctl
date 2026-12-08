@@ -293,6 +293,9 @@ pub struct GraphBuilder {
     export_imports: FxHashMap<u32, FxHashMap<Box<str>, Vec<u32>>>,
     ecmascript_local_imports: FxHashMap<u32, FxHashMap<Box<str>, Vec<u32>>>,
     import_paths: FxHashMap<String, SmallVec<[u32; 1]>>,
+    /// A Go import path can name a package independently of its final path segment.
+    go_import_package_names: FxHashMap<Box<str>, FxHashSet<Box<str>>>,
+    go_file_imports: FxHashMap<u32, imports::GoFileImports>,
     import_callable_names: FxHashMap<u32, FxHashMap<String, Vec<Uuid>>>,
     import_file_languages: FxHashMap<u32, Box<str>>,
     import_file_modules: FxHashMap<u32, Box<str>>,
@@ -374,6 +377,11 @@ impl GraphBuilder {
 
     pub(crate) fn register_file_namespace(&mut self, file: &str, namespace: Box<str>) {
         let file_id = self.intern_file(file);
+        if file.ends_with(".go")
+            && let Some(dir) = Path::new(file).parent()
+        {
+            self.register_go_import_package(&format!("{}/", dir.display()), &namespace);
+        }
         self.import_file_modules.entry(file_id).or_insert(namespace);
     }
 
@@ -771,6 +779,9 @@ impl GraphBuilder {
                     .insert("go_package".into(), package.to_string());
             }
             if let Some(import) = go_import_path {
+                if let Some(package) = node.get_property("go_package") {
+                    self.register_go_import_package(&import, package);
+                }
                 node.properties.insert("go_import_path".into(), import);
             }
         }

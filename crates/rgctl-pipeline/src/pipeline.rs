@@ -281,7 +281,11 @@ impl ProcessingPipeline {
         let digest = write_columnar_from_spill(finished, snapshot_path)?;
         let spill_elapsed = spill_start.elapsed();
         let sidecar_start = Instant::now();
-        rgctl_extraction::callable_resolution::mark_current(store)?;
+        let go_context = files
+            .iter()
+            .any(|path| path.extension().is_some_and(|ext| ext == "go"))
+            .then(|| extractor.go_context_key());
+        rgctl_extraction::callable_resolution::mark_current_with_go(store, repo_root, go_context)?;
         if !annotation_args.is_empty()
             && let Some(parent) = snapshot_path.parent()
         {

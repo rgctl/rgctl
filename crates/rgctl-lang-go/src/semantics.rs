@@ -3,7 +3,7 @@ use rgctl_plugin_api::{CallNamespace, LanguageSemantics, no_additional_bindings}
 pub(crate) static SEMANTICS: LanguageSemantics = {
     let mut rules =
         LanguageSemantics::new("go", CallNamespace::Values, true, no_additional_bindings);
-    rules.version = 8;
+    rules.version = 9;
     rules.dispatch_policy = rgctl_plugin_api::DispatchPolicy::GoPromotion;
     rules.signature_matcher = Some(|declaration, call| {
         rgctl_plugin_api::match_call(rgctl_plugin_api::SignatureDialect::Go, declaration, call)
@@ -17,47 +17,47 @@ use tree_sitter::Node;
 /// File-local package aliases, preserving ambiguity instead of selecting a winner.
 pub(crate) struct Imports<'a> {
     index: ImportCallIndex<'a>,
+    // A package's default name is declared in another file. Keep a source
+    // anchor for selectors whose qualifier is unknown at per-file extraction.
+    default_import: Option<u32>,
 }
 impl<'a> Imports<'a> {
     pub(crate) fn new(symbols: &'a [Symbol]) -> Self {
         Self {
             index: ImportCallIndex::new(symbols),
+            default_import: symbols.iter().find_map(|s| {
+                s.import_binding.as_ref()?;
+                if s.metadata
+                    .get("import_alias")
+                    .and_then(|v| v.as_str())
+                    .is_some()
+                {
+                    return None;
+                }
+                s.start_byte
+            }),
         }
     }
 
     pub(crate) fn annotate(
         &self,
-        call: Node<'_>,
+        function: Node<'_>,
         source: &[u8],
         index: &CallFileIndex<'_>,
         relations: &mut [Relation],
     ) {
-        let Some(mut function) = call.child_by_field_name("function") else {
+        // The grammar represents an instantiated call with one value argument
+        // as a conversion of a qualified type. The admitted package declaration
+        // determines whether the selector names a callable or a conversion.
+        let (receiver, member) = match function.kind() {
+            "selector_expression" => ("operand", "field"),
+            "qualified_type" => ("package", "name"),
+            _ => return,
+        };
+        let Some(operand) = function.child_by_field_name(receiver) else {
             return;
         };
-        // Instantiated package functions retain their selector before type arguments.
-        for _ in 0..32 {
-            if !matches!(
-                function.kind(),
-                "index_expression" | "type_instantiation_expression" | "parenthesized_expression"
-            ) {
-                break;
-            }
-            let Some(inner) = function
-                .child_by_field_name("operand")
-                .or_else(|| function.named_child(0))
-            else {
-                return;
-            };
-            function = inner;
-        }
-        if function.kind() != "selector_expression" {
-            return;
-        }
-        let Some(operand) = function.child_by_field_name("operand") else {
-            return;
-        };
-        if operand.kind() != "identifier" {
+        if !matches!(operand.kind(), "identifier" | "package_identifier") {
             return;
         }
         let Ok(local) = operand.utf8_text(source) else {
@@ -67,7 +67,7 @@ impl<'a> Imports<'a> {
             return;
         }
         let Some(member) = function
-            .child_by_field_name("field")
+            .child_by_field_name(member)
             .and_then(|field| field.utf8_text(source).ok())
         else {
             return;
@@ -75,9 +75,25 @@ impl<'a> Imports<'a> {
         let Ok(at) = u32::try_from(function.start_byte()) else {
             return;
         };
-        let Some(binding) = self.index.select(local, Some(member), at) else {
+        let binding = self.index.select(local, Some(member), at).or_else(|| {
+            if !member.starts_with(char::is_uppercase) {
+                return None;
+            }
+            Some(rgctl_plugin_api::ImportCall {
+                binding_start: self.default_import?,
+                local: local.into(),
+                member: Some(member.into()),
+                unresolved: false,
+            })
+        });
+        let Some(mut binding) = binding else {
             return;
         };
+        // Two imports can share a path suffix while their declared names differ.
+        // Pass two resolves the actual qualifier in this file's imports.
+        if self.default_import.is_some() {
+            binding.unresolved = false;
+        }
         for relation in relations {
             if !relation.indirect_call {
                 relation.import_call = Some(Box::new(binding.clone()));
@@ -295,7 +311,17 @@ impl<'a> Calls<'a> {
                 return None;
             }
         } else if indexed {
-            return None;
+            let receiver = match head.kind() {
+                "qualified_type" => head.child_by_field_name("package")?,
+                "selector_expression" => head.child_by_field_name("operand")?,
+                _ => return None,
+            };
+            if !matches!(receiver.kind(), "identifier" | "package_identifier")
+                || index
+                    .go_binding_contains(receiver.utf8_text(source).ok()?, receiver.start_byte())
+            {
+                return None;
+            }
         }
         Some((head, false, arguments))
     }

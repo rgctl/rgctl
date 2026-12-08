@@ -2,8 +2,15 @@
 use super::*;
 use rgctl_plugin_api::ImportBinding;
 
+#[derive(Default)]
+pub(super) struct GoFileImports {
+    names: FxHashMap<Box<str>, Option<u32>>,
+    unknown_defaults: bool,
+}
+
 #[derive(Clone)]
 pub(super) struct RegisteredImport {
+    pub(super) default_go_name: bool,
     id: Uuid,
     fact: ImportBinding,
     language: Option<Box<str>>,
@@ -89,6 +96,12 @@ impl GraphBuilder {
             self.source_imports.entry(file).or_default().insert(
                 start,
                 RegisteredImport {
+                    default_go_name: symbol.language_str() == Some("go")
+                        && symbol
+                            .metadata
+                            .get("import_alias")
+                            .and_then(|v| v.as_str())
+                            .is_none(),
                     id,
                     fact: binding.as_ref().clone(),
                     language: symbol.language_str().map(Into::into),
@@ -270,20 +283,26 @@ impl GraphBuilder {
             relation,
             relation.relation_type == RelationType::Calls,
         );
-        let binding = self
-            .lookup_file_id(&relation.location.file)
-            .and_then(|file| self.source_imports.get(&file))
-            .and_then(|bindings| {
-                relation
-                    .import_call
-                    .as_ref()
-                    .and_then(|call| bindings.get(&call.binding_start))
-            });
-        let binding = binding.filter(|registered| {
-            relation
-                .import_call
-                .as_ref()
-                .is_some_and(|call| !call.unresolved && call.local == registered.fact.local)
+        let go = relation.language_str() == Some("go");
+        let binding = relation.import_call.as_deref().and_then(|call| {
+            if call.unresolved {
+                return None;
+            }
+            let file = self.lookup_file_id(&relation.location.file)?;
+            let imports = self.source_imports.get(&file)?;
+            let anchor = imports.get(&call.binding_start)?;
+            if !go {
+                return (anchor.fact.local == call.local).then_some(anchor);
+            }
+            if let Some(index) = self.go_file_imports.get(&file) {
+                return index
+                    .names
+                    .get(call.local.as_ref())
+                    .and_then(|start| start.as_ref())
+                    .and_then(|start| imports.get(start));
+            }
+            self.go_import_name_matches(anchor, &call.local)
+                .then_some(anchor)
         });
         let constructing = relation.language_str() == Some("rust")
             && relation.relation_type == RelationType::Instantiates;
@@ -300,7 +319,7 @@ impl GraphBuilder {
             .and_then(|_| self.resolve_dispatch_call(relation));
         let to_id = if terminal_call {
             None
-        } else if receiver_call {
+        } else if receiver_call && !(go && binding.is_some()) {
             self.resolve_bound_call_target(relation)
         } else if let Some(member) = member_target {
             member.filter(|id| self.dispatch_candidate_eligible(id, relation))
@@ -384,6 +403,53 @@ impl GraphBuilder {
                 self.record_dispatch_base(from, to, relation);
             }
         }
+        if to_id.is_none()
+            && relation.language_str() == Some("go")
+            && relation.relation_type == RelationType::Calls
+            && let Some(call) = relation.import_call.as_deref()
+            && let Some(member) = call
+                .member
+                .as_deref()
+                .filter(|m| m.starts_with(char::is_uppercase))
+            && let Some(file) = self.lookup_file_id(&relation.location.file)
+        {
+            let binding = binding_id.and_then(|id| {
+                self.source_imports
+                    .get(&file)?
+                    .values()
+                    .find(|b| b.id == id)
+            });
+            let deferred = self
+                .go_file_imports
+                .get(&file)
+                .is_some_and(|index| index.unknown_defaults);
+            // Record one invocation. When the qualifier cannot be bound until
+            // merge, its source file's default import declarations carry the
+            // possible module paths. An explicit alias carries one exact path.
+            let import = binding
+                .and_then(|b| {
+                    b.fact
+                        .module
+                        .as_deref()
+                        .map(|module| (module, b.default_go_name))
+                })
+                .or_else(|| deferred.then_some((call.local.as_ref(), true)));
+            if let Some((module, verify_qualifier)) = import {
+                self.parked_relations
+                    .push(crate::parked_relations::ParkedRelationRecord {
+                        from_node_id: from,
+                        from_qualified_name: relation.from.clone(),
+                        from_file: relation.location.file.clone(),
+                        to_name: member.to_owned(),
+                        to_qualified_hint: Some(format!("{module}.{member}")),
+                        to_type_hint: verify_qualifier.then(|| call.local.to_string()),
+                        import_module_hint: Some(module.to_owned()),
+                        relation_type: RelationType::Calls,
+                        call_site_line: relation.location.start_line as u32,
+                        stub_node_id: None,
+                    });
+            }
+        }
         // Missing typed imports remain bound to their searchable source import.
         // Legacy parked-call merge lacks this binding's authoritative protocol
         // and must not guess a declaration from an unrelated suffix.
@@ -425,6 +491,40 @@ impl GraphBuilder {
     }
 
     pub(super) fn link_import_declarations(&mut self) {
+        // Resolve each source import once, after package clauses from the
+        // admitted inventory are available. Selector sites then use an O(1)
+        // file-local lookup regardless of the number of imports.
+        for (&file, imports) in &self.source_imports {
+            if self
+                .import_file_languages
+                .get(&file)
+                .is_none_or(|l| l.as_ref() != "go")
+            {
+                continue;
+            }
+            let mut index = GoFileImports::default();
+            for (&start, binding) in imports {
+                let mut add = |name: &str| {
+                    index
+                        .names
+                        .entry(name.into())
+                        .and_modify(|slot| *slot = None)
+                        .or_insert(Some(start));
+                };
+                if binding.default_go_name {
+                    if let Some(names) = self.go_import_declared_names(binding) {
+                        for name in names {
+                            add(name);
+                        }
+                    } else {
+                        index.unknown_defaults = true;
+                    }
+                } else {
+                    add(&binding.fact.local);
+                }
+            }
+            self.go_file_imports.insert(file, index);
+        }
         self.index_cpp_import_visibility();
         self.index_rust_module_owners();
         let mut files: Vec<_> = self.source_imports.keys().copied().collect();
@@ -1099,6 +1199,49 @@ impl GraphBuilder {
         None
     }
 
+    pub(super) fn register_go_import_package(&mut self, path: &str, package: &str) {
+        // The graph namespace is directory-qualified. The last component is
+        // the identifier from the package clause, including in nested packages.
+        let package = package.rsplit('.').next().unwrap_or(package);
+        if let Some(names) = self.go_import_package_names.get_mut(path) {
+            if !names.contains(package) {
+                names.insert(package.into());
+            }
+        } else {
+            self.go_import_package_names
+                .insert(path.into(), FxHashSet::from_iter([package.into()]));
+        }
+    }
+
+    pub(super) fn go_import_declared_names(
+        &self,
+        binding: &RegisteredImport,
+    ) -> Option<&FxHashSet<Box<str>>> {
+        binding
+            .fact
+            .module
+            .as_deref()
+            .and_then(|path| self.go_import_package_names.get(path))
+            .or_else(|| {
+                binding
+                    .fact
+                    .target_file
+                    .as_deref()
+                    .and_then(|path| self.go_import_package_names.get(path))
+            })
+    }
+
+    /// A default import takes its name from the admitted package declaration.
+    /// An explicit alias shadows that default, even if it equals a path basename.
+    pub(super) fn go_import_name_matches(&self, binding: &RegisteredImport, name: &str) -> bool {
+        if binding.default_go_name
+            && let Some(names) = self.go_import_declared_names(binding)
+        {
+            return names.contains(name);
+        }
+        binding.fact.local.as_ref() == name
+    }
+
     pub(super) fn go_alias_target(&self, file: u32, raw: &str) -> Option<Uuid> {
         let mut found = None;
         for id in self.go_type_targets(file, raw, false) {
@@ -1146,10 +1289,19 @@ impl GraphBuilder {
                 .get(&file)
                 .into_iter()
                 .flat_map(|m| m.values())
-                .filter(|b| b.language.as_deref() == Some("go") && b.fact.local.as_ref() == alias)
+                .filter(|b| {
+                    b.language.as_deref() == Some("go") && self.go_import_name_matches(b, alias)
+                })
             {
                 for target in self.import_target_files(anchor, binding) {
-                    add(target, name);
+                    if !binding.default_go_name
+                        || self
+                            .import_file_modules
+                            .get(&target)
+                            .is_none_or(|package| package.rsplit('.').next() == Some(alias))
+                    {
+                        add(target, name);
+                    }
                 }
             }
         } else if let Some(files) = Path::new(anchor)

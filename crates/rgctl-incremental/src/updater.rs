@@ -33,6 +33,45 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
+fn go_context_changed(snapshot: &Path, repo: &Path, changes: &ChangeSet) -> bool {
+    let admitting_go = changes
+        .added
+        .iter()
+        .chain(changes.renamed.iter().map(|(_, new)| new))
+        .any(|path| path.ends_with(".go"));
+    rgctl_extraction::callable_resolution::go_context_requires_rebuild(snapshot, repo, admitting_go)
+}
+
+/// An explicit delta is confined to the base inventory plus the requested changes.
+/// Read only the snapshot's hot file rows when the Go resolution context changes.
+fn boundary_files_after_changes(
+    snapshot: &Path,
+    repo: &Path,
+    changes: &ChangeSet,
+) -> Result<Vec<PathBuf>> {
+    let base = open_columnar_mmap(snapshot)?;
+    let mut files = FxHashSet::default();
+    for row in 0..base.node_count() {
+        if base.node_type_at(row)? == NodeType::File
+            && let Some(path) = base.node_file_path_str(row)?
+        {
+            files.insert(resolve_path(repo, path));
+        }
+    }
+    for path in changes.invalidation_paths() {
+        files.remove(&resolve_path(repo, &path));
+    }
+    files.extend(
+        changes
+            .extract_paths()
+            .iter()
+            .map(|path| resolve_path(repo, path)),
+    );
+    let mut files: Vec<_> = files.into_iter().filter(|file| file.is_file()).collect();
+    files.sort_unstable();
+    Ok(files)
+}
+
 /// Minimum repository size before considering a full streaming rebuild over delta compaction.
 const LARGE_DELTA_MIN_REPO_FILES: usize = 500;
 /// Absolute extracted-file count above which streaming snapshot rebuild beats delta compaction.
@@ -167,6 +206,9 @@ impl IncrementalUpdater {
             tracker.detect_changes_with_hashes(&all_files)?
         };
 
+        if go_context_changed(&snapshot_path, repo_root, &changes) {
+            return self.full_rebuild_to_snapshot(repo_root, &all_files, None, start);
+        }
         if changes.is_empty() {
             let needs_version_upgrade = open_columnar_mmap(&snapshot_path)
                 .map(|base| base.format_version() != rgctl_graph::COLUMNAR_SNAPSHOT_VERSION)
@@ -199,14 +241,10 @@ impl IncrementalUpdater {
         relative_paths: &[String],
     ) -> Result<UpdateResult> {
         let start = Instant::now();
-        if relative_paths.is_empty() {
-            return Ok(UpdateResult {
-                duration: start.elapsed(),
-                ..Default::default()
-            });
-        }
-
         let snapshot_path = MmappedGraphSnapshot::default_path(repo_root);
+        if relative_paths.is_empty() && !snapshot_path.is_file() {
+            return Ok(UpdateResult::default());
+        }
         if !snapshot_path.is_file() {
             return Err(rgctl_error::Error::NotFound(format!(
                 "snapshot not found at {}",
@@ -215,6 +253,10 @@ impl IncrementalUpdater {
         }
 
         let changes = changes_for_paths(repo_root, relative_paths)?;
+        if go_context_changed(&snapshot_path, repo_root, &changes) {
+            let files = boundary_files_after_changes(&snapshot_path, repo_root, &changes)?;
+            return self.full_rebuild_to_snapshot(repo_root, &files, None, start);
+        }
         if changes.is_empty() {
             return Ok(UpdateResult {
                 duration: start.elapsed(),
@@ -294,13 +336,19 @@ impl IncrementalUpdater {
         changes: ChangeSet,
     ) -> Result<UpdateResult> {
         let start = Instant::now();
+        let snapshot_path = MmappedGraphSnapshot::default_path(repo_root);
+        if snapshot_path.is_file() && go_context_changed(&snapshot_path, repo_root, &changes) {
+            let files = boundary_files_after_changes(&snapshot_path, repo_root, &changes)?;
+            let result = self.full_rebuild_to_snapshot(repo_root, &files, None, start)?;
+            *graph = CodeGraph::open_snapshot(&snapshot_path)?;
+            return Ok(result);
+        }
         if changes.is_empty() {
             return Ok(UpdateResult {
                 duration: start.elapsed(),
                 ..Default::default()
             });
         }
-        let snapshot_path = MmappedGraphSnapshot::default_path(repo_root);
         let discoverer =
             FileDiscoverer::with_config(Arc::clone(&self.registry), self.config.discovery.clone());
         let all_files = discoverer.discover(repo_root)?;
@@ -348,6 +396,26 @@ impl IncrementalUpdater {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::create_dir_all(work_root)?;
+
+        if go_context_changed(base_snapshot, repo_root, &changes) {
+            let files = boundary_files_after_changes(base_snapshot, repo_root, &changes)?;
+            let previous = open_columnar_mmap(base_snapshot)?;
+            let (stats, _) = self.rebuild_pipeline(repo_root).process_files_to_snapshot(
+                repo_root,
+                &files,
+                output_snapshot,
+                Some(work_root),
+            )?;
+            return Ok(UpdateResult {
+                files_changed: stats.files_processed,
+                nodes_removed: previous.node_count(),
+                edges_removed: previous.edge_count(),
+                nodes_added: stats.nodes_created,
+                edges_added: stats.edges_created,
+                duration: start.elapsed(),
+                ..Default::default()
+            });
+        }
 
         if changes.is_empty() {
             std::fs::copy(base_snapshot, output_snapshot)?;
@@ -436,13 +504,6 @@ impl IncrementalUpdater {
         relative_paths: &[String],
     ) -> Result<UpdateResult> {
         let start = Instant::now();
-        if relative_paths.is_empty() {
-            return Ok(UpdateResult {
-                duration: start.elapsed(),
-                ..Default::default()
-            });
-        }
-
         let snapshot_path = MmappedGraphSnapshot::default_path(repo_root);
         if snapshot_path.is_file() {
             let result = self.update_repo_files(repo_root, relative_paths)?;
@@ -450,6 +511,13 @@ impl IncrementalUpdater {
                 *graph = CodeGraph::open_snapshot(&snapshot_path)?;
             }
             return Ok(result);
+        }
+
+        if relative_paths.is_empty() {
+            return Ok(UpdateResult {
+                duration: start.elapsed(),
+                ..Default::default()
+            });
         }
 
         let discoverer =
@@ -465,6 +533,19 @@ impl IncrementalUpdater {
         }
 
         self.apply_changes_in_memory(graph, repo_root, &all_files, changes, start)
+    }
+
+    fn rebuild_pipeline(&self, repo_root: &Path) -> ProcessingPipeline {
+        ProcessingPipeline::with_config(
+            Arc::clone(&self.registry),
+            PipelineConfig {
+                discovery: self.config.discovery.clone(),
+                show_progress: self.config.show_progress,
+                thread_count: self.config.thread_count,
+                materialize_fields: Self::fields_enabled(repo_root),
+                ..PipelineConfig::default()
+            },
+        )
     }
 
     fn full_rebuild_to_snapshot(
@@ -483,16 +564,7 @@ impl IncrementalUpdater {
             (0, 0)
         };
 
-        let pipeline = ProcessingPipeline::with_config(
-            Arc::clone(&self.registry),
-            PipelineConfig {
-                discovery: self.config.discovery.clone(),
-                show_progress: self.config.show_progress,
-                thread_count: self.config.thread_count,
-                materialize_fields: Self::fields_enabled(repo_root),
-                ..PipelineConfig::default()
-            },
-        );
+        let pipeline = self.rebuild_pipeline(repo_root);
 
         std::fs::create_dir_all(repo_root.join(".rgctl"))?;
         rgctl_graph::paths::ensure_rgctl_git_exclude(repo_root);

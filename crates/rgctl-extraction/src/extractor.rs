@@ -28,6 +28,115 @@ pub struct Extractor {
     /// Session / repo root used to store repo-relative paths in lossless sidecars.
     repo_root: Option<PathBuf>,
     go_module: Option<Arc<str>>,
+    go_path: Option<Arc<GoPath>>,
+}
+
+/// Explicit GOPATH source roots in Go search order. Cache a directory lookup
+/// (including a miss) once per imported package for concurrent file workers.
+#[derive(Default)]
+struct GoPath {
+    roots: Vec<PathBuf>,
+    packages: std::sync::RwLock<HashMap<String, Option<PathBuf>>>,
+}
+
+impl GoPath {
+    fn configured() -> Option<Arc<Self>> {
+        let paths = std::env::var_os("GOPATH")?;
+        let roots: Vec<_> = std::env::split_paths(&paths)
+            .filter(|path| path.is_absolute())
+            .map(|path| path.join("src"))
+            .map(|source| source.canonicalize().unwrap_or(source))
+            .collect();
+        (!roots.is_empty()).then(|| {
+            Arc::new(Self {
+                roots,
+                ..Default::default()
+            })
+        })
+    }
+
+    fn directory(&self, import: &str) -> Option<PathBuf> {
+        if let Some(target) = self
+            .packages
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(import)
+        {
+            return target.clone();
+        }
+        let path = Path::new(import);
+        let dir = (!import.is_empty()
+            && path
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_))))
+        .then(|| {
+            self.roots
+                .iter()
+                .map(|root| root.join(path))
+                .find(|p| p.is_dir())
+        })
+        .flatten();
+        self.packages
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(import.to_owned(), dir.clone());
+        dir
+    }
+
+    fn import_path(&self, dir: &Path) -> Option<String> {
+        let relative = self
+            .roots
+            .iter()
+            .find_map(|root| dir.strip_prefix(root).ok())?;
+        (!relative.as_os_str().is_empty()).then(|| relative.to_string_lossy().replace('\\', "/"))
+    }
+}
+
+fn go_resolution_context(root: &Path) -> (Option<Arc<str>>, Option<Arc<GoPath>>) {
+    let mut module = std::fs::read_to_string(root.join("go.mod"))
+        .ok()
+        .and_then(|text| {
+            text.lines().find_map(|line| {
+                let mut fields = line.split_whitespace();
+                (fields.next() == Some("module"))
+                    .then(|| {
+                        fields.next().map(|name| {
+                            Arc::<str>::from(name.trim_matches([char::from(34), char::from(96)]))
+                        })
+                    })
+                    .flatten()
+            })
+        });
+    let mode = std::env::var_os("GO111MODULE");
+    if mode.as_deref() == Some(std::ffi::OsStr::new("off")) {
+        module = None;
+    }
+    let go_path = if module.is_none() && mode.as_deref() != Some(std::ffi::OsStr::new("on")) {
+        GoPath::configured()
+    } else {
+        None
+    };
+    (module, go_path)
+}
+
+fn go_context_key(module: Option<&str>, search: Option<&GoPath>) -> String {
+    let mut digest = blake3::Hasher::new();
+    if let Some(name) = module {
+        digest.update(b"module\0");
+        digest.update(name.as_bytes());
+    } else if let Some(path) = search {
+        digest.update(b"gopath\0");
+        for root in &path.roots {
+            digest.update(root.as_os_str().as_encoded_bytes());
+            digest.update(&[0]);
+        }
+    }
+    digest.finalize().to_hex().to_string()
+}
+
+pub(crate) fn current_go_context_key(root: &Path) -> String {
+    let (module, path) = go_resolution_context(root);
+    go_context_key(module.as_deref(), path.as_deref())
 }
 
 /// Precomputed pass-1 work for one symbol (filled on extract workers).
@@ -126,6 +235,7 @@ impl Extractor {
             lossless: false,
             repo_root: None,
             go_module: None,
+            go_path: None,
         }
     }
 
@@ -144,24 +254,14 @@ impl Extractor {
     /// Set the repo root so lossless frames / CST entries use repo-relative paths.
     pub fn with_repo_root(mut self, root: impl Into<PathBuf>) -> Self {
         let root = root.into();
-        self.go_module = std::fs::read_to_string(root.join("go.mod"))
-            .ok()
-            .and_then(|text| {
-                text.lines().find_map(|line| {
-                    let mut fields = line.split_whitespace();
-                    (fields.next() == Some("module"))
-                        .then(|| {
-                            fields.next().map(|name| {
-                                Arc::<str>::from(
-                                    name.trim_matches([char::from(34), char::from(96)]),
-                                )
-                            })
-                        })
-                        .flatten()
-                })
-            });
+        (self.go_module, self.go_path) = go_resolution_context(&root);
         self.repo_root = Some(root);
         self
+    }
+
+    /// Search context captured for this extraction, independent of cached parser facts.
+    pub fn go_context_key(&self) -> String {
+        go_context_key(self.go_module.as_deref(), self.go_path.as_deref())
     }
 
     /// Whether lossless sidecars are requested.
@@ -272,24 +372,28 @@ impl Extractor {
             } else {
                 plugin.extract_all_in_repo(path, logical_path, &source)?
             };
-            if plugin.language_id() == "go"
-                && let (Some(module), Some(root)) = (&self.go_module, &self.repo_root)
-            {
+            if plugin.language_id() == "go" {
                 for symbol in &mut extracted.symbols {
-                    if let Some(binding) = symbol.import_binding.as_mut()
-                        && let Some(path) = binding.module.as_deref()
-                        && let Some(relative) = path.strip_prefix(module.as_ref())
-                        && (relative.is_empty() || relative.starts_with('/'))
-                    {
-                        let joined = root.join(relative.trim_start_matches('/'));
-                        let raw = joined.to_string_lossy().replace('\\', "/");
+                    let Some(binding) = symbol.import_binding.as_mut() else {
+                        continue;
+                    };
+                    let Some(import) = binding.module.as_deref() else {
+                        continue;
+                    };
+                    let target = self
+                        .go_module
+                        .as_deref()
+                        .zip(self.repo_root.as_ref())
+                        .and_then(|(module, root)| {
+                            let relative = import.strip_prefix(module)?;
+                            (relative.is_empty() || relative.starts_with('/'))
+                                .then(|| root.join(relative.trim_start_matches('/')))
+                        })
+                        .or_else(|| self.go_path.as_ref()?.directory(import));
+                    if let Some(dir) = target {
+                        let raw = dir.to_string_lossy().replace('\\', "/");
                         let trimmed = raw.trim_start_matches("./").trim_end_matches('/');
-                        let dir_key = if trimmed.is_empty() {
-                            "/".to_owned()
-                        } else {
-                            format!("{trimmed}/")
-                        };
-                        binding.target_file = Some(dir_key.into_boxed_str());
+                        binding.target_file = Some(format!("{trimmed}/").into_boxed_str());
                     }
                 }
             }
@@ -488,20 +592,25 @@ impl Extractor {
         }
         drop(path_lossy);
 
-        let go_import_path = self
-            .go_module
-            .as_ref()
-            .zip(self.repo_root.as_ref())
-            .filter(|_| extraction.path.extension().is_some_and(|ext| ext == "go"))
-            .and_then(|(module, root)| {
-                let package = extraction.path.strip_prefix(root).ok()?.parent()?;
-                let relative = package.to_string_lossy().replace('\\', "/");
-                Some(if relative.is_empty() {
-                    module.to_string()
-                } else {
-                    format!("{module}/{relative}")
-                })
-            });
+        let go_import_path = (extraction.path.extension().is_some_and(|ext| ext == "go"))
+            .then(|| {
+                let dir = extraction.path.parent()?;
+                if let Some((module, root)) = self.go_module.as_deref().zip(self.repo_root.as_ref())
+                {
+                    let relative = dir
+                        .strip_prefix(root)
+                        .ok()?
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    return Some(if relative.is_empty() {
+                        module.to_owned()
+                    } else {
+                        format!("{module}/{relative}")
+                    });
+                }
+                self.go_path.as_ref()?.import_path(dir)
+            })
+            .flatten();
         let file_id = builder.ensure_source_file(
             &extraction.path,
             (!extraction.source.is_empty()).then_some(extraction.source.as_slice()),

@@ -499,7 +499,7 @@ pub fn extract_all_single_pass_in_repo(
             &mut relations,
         );
         imports.annotate(
-            pending.node,
+            head,
             source,
             &call_file_index,
             &mut relations[identity_relation_start..],
