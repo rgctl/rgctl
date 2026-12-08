@@ -1,0 +1,173 @@
+// Regression programs first added against the independently reviewed baseline.
+fn procedural(case: &str) -> tempfile::TempDir {
+    copy_fixture(&format!("review_procedural/{case}"))
+}
+
+fn procedure_candidate(case: &str, caller: &str, call: &str, target: &str, closed: bool) {
+    let repo = procedural(case);
+    let source = fs::read_to_string(repo.path().join("main.go")).unwrap();
+    let mut view = discover(repo.path());
+    if closed {
+        view.combined = view.combined.take().map(|q| q.with_complete_callers());
+    }
+    require_candidate(&view, caller, target, &source, call);
+}
+
+#[test]
+fn procedural_static_evidence_belongs_to_its_occurrence() {
+    let repo = procedural("call_binding");
+    let source = fs::read_to_string(repo.path().join("main.go")).unwrap();
+    let view = discover(repo.path());
+    require_candidate(&view, "Field", "B", &source, "a.F()");
+    require_candidate(&view, "Qualified", "B", &source, "foreign.F()");
+    // The imported declaration can be outside a source-only inventory.
+    fs::remove_dir_all(repo.path().join("foreign")).unwrap();
+    require_candidate(
+        &discover(repo.path()),
+        "Qualified",
+        "B",
+        &source,
+        "foreign.F()",
+    );
+}
+
+#[test]
+fn procedural_address_taken_in_capture_invalidates_outer_definition() {
+    procedure_candidate("capture_pointer", "Invoke", "f()", "B", true);
+}
+
+#[test]
+fn procedural_capture_keeps_lexical_binding_when_package_name_matches() {
+    procedure_candidate("capture_shadow", "Invoke.$lambda$0", "Pick()};", "B", true);
+}
+
+#[test]
+fn procedural_implicit_pointer_receiver_invalidates_function_cell() {
+    procedure_candidate("implicit_receiver", "Invoke", "f(1,2,3)", "B", true);
+}
+
+#[test]
+fn procedural_unnamed_parameters_retain_native_arity() {
+    procedure_candidate("unnamed_formals", "Invoke", "f(1,2,3)", "B", true);
+}
+
+#[test]
+fn procedural_unnamed_variadic_parameter_remains_flexible() {
+    procedure_candidate("variadic_formals", "Invoke", "f(1,2,3)", "B", true);
+}
+
+#[test]
+fn procedural_method_named_init_remains_a_callable() {
+    procedure_candidate("method_init", "Invoke", "methods[0]()", "W.init", true);
+}
+
+#[test]
+fn procedural_bound_receiver_can_shadow_type_name() {
+    procedure_candidate("bound_receiver", "W.Run", "f()", "B", true);
+}
+
+#[test]
+fn procedural_multiple_results_bind_all_actual_positions() {
+    procedure_candidate("multi_arguments", "Apply", "f()", "B", true);
+}
+
+#[test]
+fn procedural_reflection_call_keeps_convention_through_storage() {
+    procedure_candidate(
+        "reflect_storage",
+        "Invoke",
+        "calls[\"x\"](nil)",
+        "Target",
+        true,
+    );
+}
+
+#[test]
+fn procedural_reflection_call_can_be_supplied_by_omitted_caller() {
+    let repo = procedural("reflect_external");
+    fs::remove_file(repo.path().join("driver.go")).unwrap();
+    let source = fs::read_to_string(repo.path().join("main.go")).unwrap();
+    require_candidate(
+        &discover(repo.path()),
+        "Invoke",
+        "Target",
+        &source,
+        "call(nil)",
+    );
+}
+
+#[test]
+fn procedural_reflection_bridge_survives_makefunc_storage() {
+    procedure_candidate(
+        "makefunc_storage",
+        "Invoke",
+        "ms[0](signature,Bridge)",
+        "Bridge",
+        true,
+    );
+}
+
+#[test]
+fn procedural_range_yield_survives_capture() {
+    let repo = procedural("range_capture");
+    let view = discover(repo.path());
+    let from = view.endpoint("Sequence", true).unwrap();
+    let target = view.endpoint("Visit", true).unwrap();
+    assert_eq!(
+        view.combined
+            .unwrap()
+            .with_complete_callers()
+            .assess(&[from], target),
+        Candidate
+    );
+}
+
+#[test]
+fn procedural_known_function_value_preserves_precision_and_safe_exclusions() {
+    use rgctl_analysis::go_reachability::GoReachabilityResult::Excluded;
+    let repo = tempfile::tempdir().unwrap();
+    let source = "package main\nfunc A(){}\nfunc B(){}\nfunc Entry(){f:=A;f()}\nfunc Closed(){Leaf()}\nfunc Leaf(){}\n";
+    fs::write(repo.path().join("main.go"), source).unwrap();
+    let view = discover(repo.path());
+    let entry = view.endpoint("Entry", true).unwrap();
+    let b = view.endpoint("B", true).unwrap();
+    let closed = view.endpoint("Closed", true).unwrap();
+    let query = view.combined.unwrap().with_complete_callers();
+    assert!(
+        !query
+            .invocation_candidates(entry, source.find("f()").unwrap() as u32)
+            .contains(&b)
+    );
+    assert_eq!(query.assess(&[closed], b), Excluded);
+}
+
+#[test]
+#[ignore = "requires Go toolchain for independent executable controls"]
+fn procedural_programs_execute_the_required_targets() {
+    let cases = [
+        "call_binding",
+        "capture_pointer",
+        "capture_shadow",
+        "implicit_receiver",
+        "unnamed_formals",
+        "variadic_formals",
+        "method_init",
+        "bound_receiver",
+        "multi_arguments",
+        "reflect_storage",
+        "reflect_external",
+        "makefunc_storage",
+        "range_capture",
+    ];
+    for case in cases {
+        let repo = procedural(case);
+        let output = super::super::super::super::command_output(
+            super::super::super::super::go_command()
+                .current_dir(repo.path())
+                .env("CGO_ENABLED", "0")
+                .args(["run", "."]),
+        );
+        let actual = String::from_utf8(output.stderr).unwrap();
+        assert!(actual.trim().ends_with("true"), "{case}: {actual}");
+    }
+}

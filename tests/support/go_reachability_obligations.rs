@@ -487,6 +487,53 @@ mod witnesses {
     mod remaining {
         use super::*;
 
+        mod review_structural {
+            use super::*;
+            include!("go_review_structural.rs");
+        }
+
+        mod review_procedural {
+            use super::*;
+            include!("go_review_procedural.rs");
+        }
+
+        mod review_lifecycle {
+            include!("go_review_lifecycle.rs");
+        }
+
+        #[test]
+        fn review_package_initializers_keep_each_executable_declaration() {
+            use rgctl_graph::schema::NodeType;
+            let repo = tempfile::tempdir().unwrap();
+            let source = "package main\nfunc First() int { return 1 }\nfunc Second() int { return 2 }\nvar _ = First()\nvar _ = Second()\nfunc init() { Second() }\nfunc init() { Second() }\nfunc main() {}\n";
+            fs::write(repo.path().join("main.go"), source).unwrap();
+            let view = discover(repo.path());
+            let query = view.combined.as_ref().unwrap();
+            for (site, name, kind, callee) in [
+                ("_ = First()", "_", NodeType::Variable, "First"),
+                ("_ = Second()", "_", NodeType::Variable, "Second"),
+                ("func init()", "init", NodeType::Function, "Second"),
+            ] {
+                for (offset, _) in source.match_indices(site) {
+                    let initializer = view
+                        .nodes
+                        .values()
+                        .find(|n| {
+                            n.node_type == kind
+                                && n.name == name
+                                && n.start_byte == Some(offset as u32)
+                        })
+                        .unwrap_or_else(|| panic!("missing {name} source origin at {offset}"));
+                    let target = view.endpoint(callee, true).unwrap();
+                    assert!(
+                        view.edges
+                            .contains(&(initializer.id, target, EdgeType::Calls))
+                    );
+                    assert_eq!(query.assess(&[initializer.id], target), Candidate);
+                }
+            }
+        }
+
         fn reviewed(case: &str) -> tempfile::TempDir {
             copy_fixture(&format!("witnesses/review/{case}"))
         }
