@@ -5,4 +5,4 @@ package main
 type X = string
 type A = []X
 
-func (W) M([]string) { println("string") }
+func (W) M([]string, []int) { println("string") }
