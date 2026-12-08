@@ -162,6 +162,8 @@ pub struct SymbolPass1Prep {
     pub overload_disc: Option<u64>,
     /// Worker-extracted `(cyclomatic, cognitive, loc)` for `HotFunctionSummary`.
     pub hot_metrics: Option<(u32, u32, u32)>,
+    /// An explicit GOPATH selected the physical directory for this import.
+    pub go_gopath_import: bool,
     /// Whether the built node carries the `"field"` label.
     pub is_field_label: bool,
     /// Byte range `(offset, len)` inside [`FileExtraction::encoded_nodes_arena`].
@@ -427,8 +429,11 @@ impl Extractor {
             let dispatch_policy = rules.map(|r| r.dispatch_policy);
             let signature_matcher = rules.and_then(|r| r.signature_matcher);
             let config_usages = ConfigUsageDetector::detect(plugin.language_id(), &source, path);
-            let (symbol_preps, encoded_nodes_arena) =
-                prepare_symbol_pass1(&source, &extracted.symbols);
+            let (symbol_preps, encoded_nodes_arena) = prepare_symbol_pass1(
+                &source,
+                &extracted.symbols,
+                self.go_path.is_some() && plugin.language_id() == "go",
+            );
             let (lossless_frame, green_cst) =
                 self.maybe_lossless_sidecars(path, &source, *digest.as_bytes(), plugin.as_ref())?;
             return Ok(FileExtraction {
@@ -453,7 +458,8 @@ impl Extractor {
         // Manifests: Dependency extractors (section 3).
         if self.registry.is_manifest_file(path) {
             let (symbols, relations) = crate::manifests::extract_manifest(path, &source);
-            let (symbol_preps, encoded_nodes_arena) = prepare_symbol_pass1(&source, &symbols);
+            let (symbol_preps, encoded_nodes_arena) =
+                prepare_symbol_pass1(&source, &symbols, false);
             return Ok(FileExtraction {
                 path: path.to_path_buf(),
                 file_hash,
@@ -615,6 +621,7 @@ impl Extractor {
             &extraction.path,
             (!extraction.source.is_empty()).then_some(extraction.source.as_slice()),
             go_import_path,
+            self.go_path.is_some(),
         );
         builder.merge_content_blobs(&extraction.content_blobs);
 
@@ -958,7 +965,11 @@ fn repo_relative_path(repo_root: Option<&Path>, path: &Path) -> String {
     rgctl_graph::normalize_path_str(&rel.to_string_lossy()).into_owned()
 }
 
-fn prepare_symbol_pass1(source: &[u8], symbols: &[Symbol]) -> (Vec<SymbolPass1Prep>, Vec<u8>) {
+fn prepare_symbol_pass1(
+    source: &[u8],
+    symbols: &[Symbol],
+    go_gopath: bool,
+) -> (Vec<SymbolPass1Prep>, Vec<u8>) {
     if symbols.is_empty() {
         return (Vec::new(), Vec::new());
     }
@@ -1020,6 +1031,7 @@ fn prepare_symbol_pass1(source: &[u8], symbols: &[Symbol]) -> (Vec<SymbolPass1Pr
         let overload_disc = (is_callable && !has_disc).then(|| overload_disc_for_symbol(symbol));
 
         let mut prep = SymbolPass1Prep {
+            go_gopath_import: go_gopath && symbol.import_binding.is_some(),
             code_hash: code_hash.clone(),
             token_bloom,
             start_byte: symbol.start_byte,

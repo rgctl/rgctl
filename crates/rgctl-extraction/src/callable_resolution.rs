@@ -4,7 +4,7 @@ use rgctl_error::{Error, Result};
 use rgctl_plugin_api::Relation;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
-pub const SEMANTICS_VERSION: u32 = 49;
+pub const SEMANTICS_VERSION: u32 = 50;
 pub const DIAGNOSTIC_LIMIT: usize = 1024;
 const SEMANTICS_FILE: &str = "extraction_semantics.json";
 #[derive(Serialize, Deserialize)]

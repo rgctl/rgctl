@@ -55,6 +55,15 @@ impl GraphBuilder {
             if let Some(package) = node.get_property("go_package") {
                 builder.register_file_namespace(path, package.into());
             }
+            // A saved GOPATH selection refers to the directory at discovery,
+            // before merge namespaced the admitted file paths.
+            if let Some(dir) = node.get_property("go_gopath_directory") {
+                builder
+                    .import_paths
+                    .entry(format!("{dir}/"))
+                    .or_default()
+                    .push(file);
+            }
             if let Some(import) = node.get_property("go_import_path") {
                 if let Some(package) = node.get_property("go_package") {
                     builder.register_go_import_package(import, package);
@@ -112,11 +121,16 @@ impl GraphBuilder {
                     let Some(module) = node.qualified_name.as_deref() else {
                         continue;
                     };
-                    let target = imports
-                        .get(&node.id)
-                        .and_then(|file| builder.file_str(*file))
-                        .and_then(|path| Path::new(path).parent())
-                        .map(|dir| format!("{}/", dir.display()))
+                    let target = node
+                        .get_property("go_resolved_directory")
+                        .map(|dir| format!("{dir}/"))
+                        .or_else(|| {
+                            imports
+                                .get(&node.id)
+                                .and_then(|file| builder.file_str(*file))
+                                .and_then(|path| Path::new(path).parent())
+                                .map(|dir| format!("{}/", dir.display()))
+                        })
                         .unwrap_or_else(|| format!("{module}/"));
                     symbol.import_binding = Some(Box::new(ImportBinding {
                         local: node.name.as_str().into(),

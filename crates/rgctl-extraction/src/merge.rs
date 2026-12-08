@@ -33,14 +33,28 @@ pub struct ExportCandidate {
     go_package_function: bool,
 }
 
+#[derive(Debug, Default)]
+struct GoFileImports {
+    defaults: FxHashSet<Box<str>>,
+    // GO111MODULE=off chooses the first matching directory in GOPATH.
+    // Preserve that choice even when only a shadowed copy is admitted so far.
+    selected_directories: FxHashMap<Box<str>, Box<str>>,
+}
+
+#[derive(Debug)]
+struct GoExportPackage {
+    path: Box<str>,
+    name: Option<Box<str>>,
+    directory: Option<Box<str>>,
+}
+
 /// Export indexes built across all input repositories.
 #[derive(Debug, Default)]
 pub struct CrossRepoExportIndex {
     /// Portable Go module/package of each input source file, when known.
-    go_packages: FxHashMap<String, Box<str>>,
-    go_package_names: FxHashMap<String, Box<str>>,
+    go_packages: FxHashMap<String, GoExportPackage>,
     /// Default imports for a source file from its own input snapshot.
-    go_default_imports: FxHashMap<usize, FxHashMap<Box<str>, FxHashSet<Box<str>>>>,
+    go_file_imports: FxHashMap<usize, FxHashMap<Box<str>, GoFileImports>>,
     /// Exact qualified-name → candidates.
     pub by_qualified: FxHashMap<String, Vec<(usize, Uuid)>>,
     /// Route qualified names (`route::METHOD /path`) → candidates.
@@ -283,10 +297,14 @@ impl CrossRepoExportIndex {
                 if let Some(path) = node.file_path.as_deref()
                     && let Some(package) = node.get_property("go_import_path")
                 {
-                    index.go_packages.insert(path.to_owned(), package.into());
-                    if let Some(name) = node.get_property("go_package") {
-                        index.go_package_names.insert(path.to_owned(), name.into());
-                    }
+                    index.go_packages.insert(
+                        path.to_owned(),
+                        GoExportPackage {
+                            path: package.into(),
+                            name: node.get_property("go_package").map(Into::into),
+                            directory: node.get_property("go_gopath_directory").map(Into::into),
+                        },
+                    );
                 }
                 continue;
             }
@@ -305,19 +323,25 @@ impl CrossRepoExportIndex {
             let file_path = node.file_path.as_deref().unwrap_or("").to_string();
             if node.node_type == NodeType::Import
                 && file_path.ends_with(".go")
-                && node.get_property("import_alias").is_none()
                 && let Some(module) = node.qualified_name.as_deref()
                 && let Some(source) = file_path
                     .strip_prefix(repo_name)
                     .and_then(|p| p.strip_prefix('/'))
             {
-                index
-                    .go_default_imports
+                let imports = index
+                    .go_file_imports
                     .entry(repo_idx)
                     .or_default()
                     .entry(source.into())
-                    .or_default()
-                    .insert(module.into());
+                    .or_default();
+                if node.get_property("import_alias").is_none() {
+                    imports.defaults.insert(module.into());
+                }
+                if let Some(directory) = node.get_property("go_resolved_directory") {
+                    imports
+                        .selected_directories
+                        .insert(module.into(), directory.into());
+                }
             }
             let simple = simple_name(node.name.as_str()).to_string();
             let norm_segments = candidate_norm_segments(repo_name, &file_path, &qn);
@@ -374,6 +398,19 @@ impl CrossRepoExportIndex {
     }
 
     fn resolve_parked(&self, rec: &ParkedRelationRecord, src_repo: usize) -> ResolveOutcome {
+        let source_imports = self
+            .go_file_imports
+            .get(&src_repo)
+            .and_then(|files| files.get(rec.from_file.as_str()));
+        let selected_directory = |path: &str| {
+            source_imports
+                .and_then(|imports| imports.selected_directories.get(path))
+                .map(AsRef::as_ref)
+        };
+        let selected = |package: &GoExportPackage| {
+            selected_directory(&package.path)
+                .is_none_or(|dir| package.directory.as_deref() == Some(dir))
+        };
         // A fully qualified Go function (import path + member) carries its
         // binding across a source-free merge. For a default import the source
         // qualifier has to agree with the destination package declaration.
@@ -386,28 +423,28 @@ impl CrossRepoExportIndex {
                 .and_then(|q| q.rsplit_once('.'))
                 == Some((module, rec.to_name.as_str()))
         {
-            let source_imports = self
-                .go_default_imports
-                .get(&src_repo)
-                .and_then(|files| files.get(rec.from_file.as_str()));
             let from_source = rec.to_type_hint.as_deref() == Some(module);
             let mut exact = smallvec::SmallVec::<[Uuid; 1]>::new();
             for target in self.by_name.get(&rec.to_name).into_iter().flatten() {
                 if target.repo_idx != src_repo
                     && target.go_package_function
-                    && self.go_packages.get(&target.file_path).is_some_and(|path| {
-                        if from_source {
-                            source_imports.is_some_and(|paths| paths.contains(path))
-                        } else {
-                            path.as_ref() == module
-                        }
-                    })
-                    && rec.to_type_hint.as_deref().is_none_or(|name| {
-                        self.go_package_names
-                            .get(&target.file_path)
-                            .map(AsRef::as_ref)
-                            == Some(name)
-                    })
+                    && self
+                        .go_packages
+                        .get(&target.file_path)
+                        .is_some_and(|package| {
+                            let imported = if from_source {
+                                source_imports
+                                    .is_some_and(|imports| imports.defaults.contains(&package.path))
+                            } else {
+                                package.path.as_ref() == module
+                            };
+                            imported
+                                && selected(package)
+                                && rec
+                                    .to_type_hint
+                                    .as_deref()
+                                    .is_none_or(|name| package.name.as_deref() == Some(name))
+                        })
                 {
                     exact.push(target.node_id);
                 }
@@ -436,7 +473,9 @@ impl CrossRepoExportIndex {
                         || c.node_type == NodeType::TypeAlias)
             }) {
                 match self.go_packages.get(&candidate.file_path) {
-                    Some(package) if package.as_ref() == module => exact.push(candidate.node_id),
+                    Some(package) if package.path.as_ref() == module && selected(package) => {
+                        exact.push(candidate.node_id)
+                    }
                     None => all_known = false,
                     _ => {}
                 }
@@ -447,7 +486,7 @@ impl CrossRepoExportIndex {
                 // Build-constrained source files may each declare the imported type.
                 _ => return ResolveOutcome::GoBuildAlternatives(exact),
             }
-            if all_known {
+            if all_known || selected_directory(module).is_some() {
                 return ResolveOutcome::Unresolved;
             }
         }

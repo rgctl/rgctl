@@ -753,7 +753,7 @@ impl GraphBuilder {
 
     /// Ensure a file node exists, optionally recording full-file content hash / blob ref.
     pub fn ensure_file_node_with_source(&mut self, path: &Path, source: Option<&[u8]>) -> Uuid {
-        self.ensure_source_file(path, source, None)
+        self.ensure_source_file(path, source, None, false)
     }
 
     pub(crate) fn ensure_source_file(
@@ -761,6 +761,7 @@ impl GraphBuilder {
         path: &Path,
         source: Option<&[u8]>,
         go_import_path: Option<String>,
+        go_gopath: bool,
     ) -> Uuid {
         let file_path = path.to_string_lossy().to_string();
         if let Some(id) = self.file_nodes.get(&file_path) {
@@ -777,6 +778,12 @@ impl GraphBuilder {
             {
                 node.properties
                     .insert("go_package".into(), package.to_string());
+            }
+            if go_gopath && let Some(dir) = path.parent() {
+                node.properties.insert(
+                    "go_gopath_directory".into(),
+                    normalize_file_key(&dir.to_string_lossy()),
+                );
             }
             if let Some(import) = go_import_path {
                 if let Some(package) = node.get_property("go_package") {
@@ -4157,6 +4164,16 @@ pub(crate) fn build_node_from_symbol(
         node.labels.push("go_package_initializer".into());
     }
 
+    if prep.is_some_and(|p| p.go_gopath_import)
+        && let Some(target) = symbol
+            .import_binding
+            .as_ref()
+            .and_then(|binding| binding.target_file.as_deref())
+        && Path::new(target).is_absolute()
+    {
+        node.properties
+            .insert("go_resolved_directory".into(), normalize_file_key(target));
+    }
     if node_type == NodeType::Struct && symbol.location.file.ends_with(".go") {
         let mut fields = String::new();
         for selector in merge_go::embedded_selectors(symbol) {
