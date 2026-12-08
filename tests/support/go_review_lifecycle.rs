@@ -154,4 +154,49 @@ fn staged_merge_retries_the_go_embedding_whose_module_arrives_last() {
             graph.display()
         );
     }
+    // Repositories can share a basename, file, package and type name while
+    // declaring different Go modules. Check the typed embedding destination.
+    let decoy = inputs.path().join("shadow/dep");
+    std::fs::create_dir_all(&decoy).unwrap();
+    std::fs::write(
+        decoy.join("go.mod"),
+        "module unrelated.example/dep\n\ngo 1.23\n",
+    )
+    .unwrap();
+    std::fs::write(
+        decoy.join("w.go"),
+        "package dep\ntype W struct{}\nfunc (W) Decoy() {}\n",
+    )
+    .unwrap();
+    discover_lifecycle(&decoy, &["--with-cfg"]);
+    let wrong_only = merge(&[&app, &decoy]);
+    let both = merge(&[&app, &decoy, &dep]);
+    let embedded_owners = |root: &std::path::Path| {
+        let view = crate::View::load(&root.join(".rgctl").join(rgctl_graph::SNAPSHOT_FILE));
+        let outer = view.endpoint("Outer", false).unwrap();
+        view.edges
+            .iter()
+            .filter_map(|(from, to, kind)| {
+                let node = view.nodes.get(to)?;
+                (*from == outer
+                    && *kind == rgctl_graph::schema::EdgeType::Extends
+                    && node.name.as_str() == "W"
+                    && node.node_type == rgctl_graph::schema::NodeType::Struct)
+                    .then(|| {
+                        node.file_path
+                            .as_deref()
+                            .unwrap()
+                            .ends_with("/shadow/dep/w.go")
+                    })
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        (
+            embedded_owners(wrong_only.path()),
+            embedded_owners(both.path())
+        ),
+        (vec![], vec![false])
+    );
+    assert_eq!(contract_candidate(both.path(), "W.M"), Candidate);
 }
