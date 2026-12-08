@@ -1,5 +1,7 @@
+use crate::runtime_reachability_conformance::{View, command_output, copy_fixture};
+
 fn discover_lifecycle(root: &std::path::Path, flags: &[&str]) {
-    crate::command_output(
+    command_output(
         std::process::Command::new(env!("CARGO_BIN_EXE_rgctl"))
             .current_dir(root)
             .args(["discover", ".", "-l", "go"])
@@ -8,7 +10,7 @@ fn discover_lifecycle(root: &std::path::Path, flags: &[&str]) {
 }
 
 fn structural_witness(root: &std::path::Path, body: &str) -> (bool, bool) {
-    let view = crate::View::load(&root.join(".rgctl").join(rgctl_graph::SNAPSHOT_FILE));
+    let view = View::load(&root.join(".rgctl").join(rgctl_graph::SNAPSHOT_FILE));
     let method = view.endpoint("I.M", true).unwrap();
     let body = view.endpoint(body, true).unwrap();
     (
@@ -22,7 +24,7 @@ fn contract_candidate(
     root: &std::path::Path,
     body: &str,
 ) -> rgctl_analysis::go_reachability::GoReachabilityResult {
-    let view = crate::View::load(&root.join(".rgctl").join(rgctl_graph::SNAPSHOT_FILE));
+    let view = View::load(&root.join(".rgctl").join(rgctl_graph::SNAPSHOT_FILE));
     let query = rgctl_analysis::go_reachability::GoReachability::open(root)
         .unwrap()
         .unwrap();
@@ -35,8 +37,8 @@ fn contract_candidate(
 #[test]
 fn incremental_new_go_import_rebuilds_downstream_embedded_method_set() {
     use rgctl_analysis::go_reachability::GoReachabilityResult::Candidate;
-    let warm = crate::copy_fixture("review_lifecycle/new_import");
-    let cold = crate::copy_fixture("review_lifecycle/new_import");
+    let warm = copy_fixture("review_lifecycle/new_import");
+    let cold = copy_fixture("review_lifecycle/new_import");
     let middle = warm.path().join("middle/main.go");
     std::fs::write(&middle, "package middle\ntype V struct{}\n").unwrap();
     discover_lifecycle(warm.path(), &["--with-cfg"]);
@@ -69,7 +71,7 @@ fn incremental_new_go_import_rebuilds_downstream_embedded_method_set() {
 #[test]
 fn merging_go_snapshots_composes_cross_module_method_sets() {
     use rgctl_analysis::go_reachability::GoReachabilityResult::Candidate;
-    let repos = crate::copy_fixture("review_lifecycle/cross_module");
+    let repos = copy_fixture("review_lifecycle/cross_module");
     let app = repos.path().join("app");
     let dep = repos.path().join("dep");
     for repo in [&app, &dep] {
@@ -79,7 +81,7 @@ fn merging_go_snapshots_composes_cross_module_method_sets() {
     // Merge consumes published graph artifacts; a source checkout is optional.
     std::fs::remove_file(app.join("main.go")).unwrap();
     std::fs::remove_file(dep.join("w.go")).unwrap();
-    crate::command_output(
+    command_output(
         std::process::Command::new(env!("CARGO_BIN_EXE_rgctl"))
             .arg("merge")
             .arg(&app)
@@ -96,7 +98,7 @@ fn merging_go_snapshots_composes_cross_module_method_sets() {
         ),
         (true, true, Candidate)
     );
-    let view = crate::View::load(
+    let view = View::load(
         &output
             .path()
             .join(".rgctl")
@@ -114,7 +116,7 @@ fn merging_go_snapshots_composes_cross_module_method_sets() {
 fn staged_merge_retries_the_go_embedding_whose_module_arrives_last() {
     use rgctl_analysis::go_reachability::GoReachabilityResult::Candidate;
 
-    let inputs = crate::copy_fixture("review_lifecycle/cross_module");
+    let inputs = copy_fixture("review_lifecycle/cross_module");
     let app = inputs.path().join("app");
     let dep = inputs.path().join("dep");
     let other = inputs.path().join("unrelated");
@@ -126,7 +128,7 @@ fn staged_merge_retries_the_go_embedding_whose_module_arrives_last() {
     }
     let merge = |repos: &[&std::path::Path]| {
         let output = tempfile::tempdir().unwrap();
-        crate::command_output(
+        command_output(
             std::process::Command::new(env!("CARGO_BIN_EXE_rgctl"))
                 .arg("merge")
                 .args(repos)
@@ -139,7 +141,7 @@ fn staged_merge_retries_the_go_embedding_whose_module_arrives_last() {
     let partial = merge(&[&app, &other]);
     let staged = merge(&[partial.path(), &dep]);
     for graph in [joint.path(), staged.path()] {
-        let view = crate::View::load(&graph.join(".rgctl").join(rgctl_graph::SNAPSHOT_FILE));
+        let view = View::load(&graph.join(".rgctl").join(rgctl_graph::SNAPSHOT_FILE));
         let body = view.endpoint("W.M", true).unwrap();
         let method = view.endpoint("I.M", true).unwrap();
         assert_eq!(
@@ -172,7 +174,7 @@ fn staged_merge_retries_the_go_embedding_whose_module_arrives_last() {
     let wrong_only = merge(&[&app, &decoy]);
     let both = merge(&[&app, &decoy, &dep]);
     let embedded_owners = |root: &std::path::Path| {
-        let view = crate::View::load(&root.join(".rgctl").join(rgctl_graph::SNAPSHOT_FILE));
+        let view = View::load(&root.join(".rgctl").join(rgctl_graph::SNAPSHOT_FILE));
         let outer = view.endpoint("Outer", false).unwrap();
         view.edges
             .iter()
@@ -204,8 +206,8 @@ fn staged_merge_retries_the_go_embedding_whose_module_arrives_last() {
 #[test]
 fn source_free_merge_retains_each_build_selected_embedding() {
     use rgctl_graph::schema::EdgeType;
-    let parts = crate::copy_fixture("review_lifecycle/tagged_merge");
-    let joint = crate::copy_fixture("review_lifecycle/tagged_merge");
+    let parts = copy_fixture("review_lifecycle/tagged_merge");
+    let joint = copy_fixture("review_lifecycle/tagged_merge");
     let app = parts.path().join("app");
     let dep = parts.path().join("dep");
     let joint_app = joint.path().join("app");
@@ -224,7 +226,7 @@ fn source_free_merge_retains_each_build_selected_embedding() {
     }
     let merge = |repos: &[&std::path::Path]| {
         let output = tempfile::tempdir().unwrap();
-        crate::command_output(
+        command_output(
             std::process::Command::new(env!("CARGO_BIN_EXE_rgctl"))
                 .arg("merge")
                 .args(repos)
@@ -237,7 +239,7 @@ fn source_free_merge_retains_each_build_selected_embedding() {
     let direct = merge(&[&app, &dep]);
     let staged = merge(&[partial.path(), &dep]);
     for root in [joint_app.as_path(), direct.path(), staged.path()] {
-        let view = crate::View::load(&root.join(".rgctl").join(rgctl_graph::SNAPSHOT_FILE));
+        let view = View::load(&root.join(".rgctl").join(rgctl_graph::SNAPSHOT_FILE));
         let query = rgctl_analysis::go_reachability::GoReachability::open(root)
             .unwrap()
             .unwrap();
@@ -318,7 +320,7 @@ fn incremental_go_marker_contract_and_new_concrete_type_match_cold_discovery() {
         std::fs::write(path.join(changed), source).unwrap();
         discover_lifecycle(path, &["--files", changed]);
         let memberships = || {
-            let view = crate::View::load(&path.join(".rgctl").join(rgctl_graph::SNAPSHOT_FILE));
+            let view = View::load(&path.join(".rgctl").join(rgctl_graph::SNAPSHOT_FILE));
             (
                 view.implementation_check("W", "I").represented,
                 view.implementation_check("W", "Numeric").represented,
@@ -359,7 +361,7 @@ fn incremental_go_marker_contract_and_new_concrete_type_match_cold_discovery() {
 
 #[test]
 fn go_signature_uses_the_imported_package_declaration_as_its_default_qualifier() {
-    let repos = crate::copy_fixture("review_lifecycle/cross_module");
+    let repos = copy_fixture("review_lifecycle/cross_module");
     let app = repos.path().join("app");
     let dep = repos.path().join("dep");
     std::fs::write(app.join("go.mod"),
@@ -398,7 +400,7 @@ fn go_signature_uses_the_imported_package_declaration_as_its_default_qualifier()
         std::fs::remove_file(root.join(file)).unwrap();
     }
     let merged = tempfile::tempdir().unwrap();
-    crate::command_output(
+    command_output(
         std::process::Command::new(env!("CARGO_BIN_EXE_rgctl"))
             .arg("merge")
             .args([&app, &dep])
@@ -406,7 +408,7 @@ fn go_signature_uses_the_imported_package_declaration_as_its_default_qualifier()
             .arg(merged.path()),
     );
     let calls = |root: &std::path::Path| {
-        let view = crate::View::load(&root.join(".rgctl").join(rgctl_graph::SNAPSHOT_FILE));
+        let view = View::load(&root.join(".rgctl").join(rgctl_graph::SNAPSHOT_FILE));
         let source = view.endpoint("FromDirect", true).unwrap();
         for name in ["paint.B", "paint.Generic"] {
             let target = view.endpoint(name, true).unwrap();
@@ -437,7 +439,7 @@ fn go_signature_uses_the_imported_package_declaration_as_its_default_qualifier()
         std::fs::copy(nested.join(file), package.join(file)).unwrap();
     }
     std::fs::copy(joint.path().join("main.go"), caller.join("main.go")).unwrap();
-    crate::command_output(
+    command_output(
         std::process::Command::new(env!("CARGO_BIN_EXE_rgctl"))
             .current_dir(&src)
             .env("GO111MODULE", "off")
@@ -465,7 +467,7 @@ fn go_signature_uses_the_imported_package_declaration_as_its_default_qualifier()
         (original_root, other_root.as_path(), "admitted"),
         (other_root.as_path(), original_root, "other"),
     ] {
-        crate::command_output(
+        command_output(
             std::process::Command::new(env!("CARGO_BIN_EXE_rgctl"))
                 .current_dir(roots.path())
                 .env("GO111MODULE", "off")
@@ -475,7 +477,7 @@ fn go_signature_uses_the_imported_package_declaration_as_its_default_qualifier()
                 )
                 .args(["discover", ".", "-l", "go"]),
         );
-        let view = crate::View::load(&roots.path().join(".rgctl").join(rgctl_graph::SNAPSHOT_FILE));
+        let view = View::load(&roots.path().join(".rgctl").join(rgctl_graph::SNAPSHOT_FILE));
         let contract = view.endpoint("I.M", true).unwrap();
         let winners: Vec<_> = view
             .edges
@@ -496,7 +498,7 @@ fn go_signature_uses_the_imported_package_declaration_as_its_default_qualifier()
     let consumer = tempfile::tempdir().unwrap();
     std::fs::copy(caller.join("main.go"), consumer.path().join("main.go")).unwrap();
     for root in [consumer.path(), package.as_path(), alternative.as_path()] {
-        crate::command_output(
+        command_output(
             std::process::Command::new(env!("CARGO_BIN_EXE_rgctl"))
                 .current_dir(root)
                 .env("GO111MODULE", "off")
@@ -515,7 +517,7 @@ fn go_signature_uses_the_imported_package_declaration_as_its_default_qualifier()
     }
     let merge = |inputs: &[&std::path::Path]| {
         let out = tempfile::tempdir().unwrap();
-        crate::command_output(
+        command_output(
             std::process::Command::new(env!("CARGO_BIN_EXE_rgctl"))
                 .arg("merge")
                 .args(inputs)
@@ -526,7 +528,7 @@ fn go_signature_uses_the_imported_package_declaration_as_its_default_qualifier()
     };
     let winners = |root: &std::path::Path| {
         use rgctl_graph::schema::EdgeType;
-        let view = crate::View::load(&root.join(".rgctl").join(rgctl_graph::SNAPSHOT_FILE));
+        let view = View::load(&root.join(".rgctl").join(rgctl_graph::SNAPSHOT_FILE));
         let caller = view.endpoint("FromDirect", true).unwrap();
         let contract = view.endpoint("I.M", true).unwrap();
         let mut calls = Vec::new();
@@ -598,7 +600,7 @@ fn scoped_updates_follow_go_package_arrival_and_removal_on_a_fixed_search_path()
     fs::write(second.join(import).join("b.go"), package).unwrap();
     fs::write(root.join("app/main.go"), "package main\nimport \"example.org/paint/v2\"\nfunc Direct(){paint.B()}\nfunc main(){Direct()}\n").unwrap();
     let visit = |flags: &[&str]| {
-        crate::command_output(
+        command_output(
             std::process::Command::new(env!("CARGO_BIN_EXE_rgctl"))
                 .current_dir(root)
                 .env("GO111MODULE", "off")
@@ -606,7 +608,7 @@ fn scoped_updates_follow_go_package_arrival_and_removal_on_a_fixed_search_path()
                 .args(["discover", ".", "-l", "go"])
                 .args(flags),
         );
-        let view = crate::View::load(&root.join(".rgctl").join(rgctl_graph::SNAPSHOT_FILE));
+        let view = View::load(&root.join(".rgctl").join(rgctl_graph::SNAPSHOT_FILE));
         let caller = view.endpoint("Direct", true).unwrap();
         view.edges
             .iter()
@@ -675,7 +677,7 @@ fn synthesized_go_snapshots_keep_separate_resolution_contexts_across_updates() {
     let updater = IncrementalUpdater::new(std::sync::Arc::new(registry));
     let scratch = tempfile::tempdir().unwrap();
     let matches_contract = |path: &std::path::Path| {
-        let view = crate::View::load(path);
+        let view = View::load(path);
         let body = view.endpoint("W.M", true).unwrap();
         let contract = view.endpoint("I.M", true).unwrap();
         view.edges

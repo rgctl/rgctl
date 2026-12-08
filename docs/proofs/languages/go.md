@@ -140,13 +140,13 @@ fixture process is an error, not a skipped or successful case.
 
 ```sh
 # Ordinary tests, including the Go regressions. Requires Rust only.
-cargo test --test runtime_reachability_conformance
+cargo test --test cli_contracts runtime_reachability_conformance::
 
 # Independent baseline: fails on new obligations beyond its frozen exemptions.
-cargo test --test runtime_reachability_conformance go_candidate_audit -- --ignored --nocapture
+cargo test --test cli_contracts runtime_reachability_conformance::go_candidate_audit -- --ignored --nocapture
 
 # Strict fixture-inclusion gate: all required relationships must be present.
-cargo test --test runtime_reachability_conformance go_strict_candidate_inclusion -- --ignored --nocapture
+cargo test --test cli_contracts runtime_reachability_conformance::go_strict_candidate_inclusion -- --ignored --nocapture
 ```
 
 The baseline and strict audits emit a JSON report with `certified: false`, observed runtime

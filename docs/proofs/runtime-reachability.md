@@ -127,7 +127,7 @@ An implementation must process the declared inputs correctly.
 The independent oracles are source declarations and call inventories for the
 source fixtures, and mathematical relations supplied before serialization for
 the finite graph tests. Run them with
-`cargo test --test runtime_reachability_conformance`.
+`cargo test --test cli_contracts runtime_reachability_conformance::`.
 
 | Obligation | What the tests check on the graph | Limit of the evidence |
 | --- | --- | --- |

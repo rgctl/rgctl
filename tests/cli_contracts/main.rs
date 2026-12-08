@@ -72,6 +72,7 @@ mod rgctl_no_daemon;
 mod ruby_cfg_analysis;
 mod ruby_langfeatures;
 mod runtime_correctness_v0428;
+mod runtime_reachability_conformance;
 mod rust_langfeatures;
 mod semantic_query_timing;
 mod semantic_search_qe;

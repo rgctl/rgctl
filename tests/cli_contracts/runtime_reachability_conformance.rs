@@ -1,9 +1,9 @@
 //! Proof-derived inclusion audit; no passing fixture certifies a language.
-#[path = "support/reachability_contract.rs"]
+#[path = "../support/reachability_contract.rs"]
 mod contract;
-#[path = "support/go_reachability_obligations.rs"]
+#[path = "../support/go_reachability_obligations.rs"]
 mod go_obligations;
-#[path = "support/reachability_snapshots.rs"]
+#[path = "../support/reachability_snapshots.rs"]
 mod snapshot_tests;
 
 use contract::{Assessment, CandidateGraph};
@@ -382,7 +382,7 @@ fn configured_pipeline(threads: usize, cache: bool) -> ProcessingPipeline {
 
 fn fixture_expectations() -> BTreeMap<String, Fixture> {
     serde_json::from_str(include_str!(
-        "fixtures/runtime_reachability/go/expectations.json"
+        "../fixtures/runtime_reachability/go/expectations.json"
     ))
     .expect("Go fixture expectations")
 }
@@ -864,7 +864,7 @@ fn go_candidate_audit() {
     // Known gaps remain visible in the strict gate. A new missing identity or
     // path must fail this baseline audit too. Improvements need no exemption.
     let known_gaps: BTreeMap<String, BTreeSet<[String; 3]>> = serde_json::from_str(include_str!(
-        "fixtures/runtime_reachability/go/known_gaps.json"
+        "../fixtures/runtime_reachability/go/known_gaps.json"
     ))
     .expect("reviewed Go baseline");
     let mut regressions = Vec::new();
