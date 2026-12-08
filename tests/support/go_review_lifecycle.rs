@@ -200,3 +200,83 @@ fn staged_merge_retries_the_go_embedding_whose_module_arrives_last() {
     );
     assert_eq!(contract_candidate(both.path(), "W.M"), Candidate);
 }
+
+#[test]
+fn source_free_merge_retains_each_build_selected_embedding() {
+    use rgctl_graph::schema::EdgeType;
+    let parts = crate::copy_fixture("review_lifecycle/tagged_merge");
+    let joint = crate::copy_fixture("review_lifecycle/tagged_merge");
+    let app = parts.path().join("app");
+    let dep = parts.path().join("dep");
+    let joint_app = joint.path().join("app");
+    std::fs::rename(joint.path().join("dep"), joint_app.join("dep")).unwrap();
+    std::fs::remove_file(joint_app.join("dep/go.mod")).unwrap();
+    for repo in [&joint_app, &app, &dep] {
+        discover_lifecycle(repo, &["--with-cfg"]);
+    }
+    for repo in [&app, &dep] {
+        for file in std::fs::read_dir(repo).unwrap() {
+            let path = file.unwrap().path();
+            if path.extension().is_some_and(|ext| ext == "go") {
+                std::fs::remove_file(path).unwrap();
+            }
+        }
+    }
+    let merge = |repos: &[&std::path::Path]| {
+        let output = tempfile::tempdir().unwrap();
+        crate::command_output(
+            std::process::Command::new(env!("CARGO_BIN_EXE_rgctl"))
+                .arg("merge")
+                .args(repos)
+                .arg("--output-dir")
+                .arg(output.path()),
+        );
+        output
+    };
+    let partial = merge(&[&app]);
+    let direct = merge(&[&app, &dep]);
+    let staged = merge(&[partial.path(), &dep]);
+    for root in [joint_app.as_path(), direct.path(), staged.path()] {
+        let view = crate::View::load(&root.join(".rgctl").join(rgctl_graph::SNAPSHOT_FILE));
+        let query = rgctl_analysis::go_reachability::GoReachability::open(root)
+            .unwrap()
+            .unwrap();
+        let mut actual = std::collections::BTreeSet::new();
+        for (body, contract, kind) in &view.edges {
+            if *kind != EdgeType::Overrides {
+                continue;
+            }
+            let name = view.nodes[contract].qualified_name.as_deref().unwrap_or("");
+            if !matches!(name, "I.M" | "I.N") {
+                continue;
+            }
+            let node = &view.nodes[body];
+            let body_name = node.qualified_name.as_deref().unwrap();
+            if !matches!(body_name, "Branch.M" | "Choice.N") {
+                continue;
+            }
+            let file = std::path::Path::new(node.file_path.as_deref().unwrap())
+                .file_name()
+                .unwrap();
+            actual.insert((file.to_str().unwrap(), body_name, name));
+            assert_eq!(
+                query.assess(&[*contract], *body),
+                rgctl_analysis::go_reachability::GoReachabilityResult::Candidate
+            );
+        }
+        assert_eq!(
+            (view.implementation_check("Outer", "I").represented, actual),
+            (
+                true,
+                std::collections::BTreeSet::from([
+                    ("a.go", "Branch.M", "I.M"),
+                    ("b.go", "Branch.M", "I.M"),
+                    ("a.go", "Choice.N", "I.N"),
+                    ("b.go", "Choice.N", "I.N"),
+                ])
+            ),
+            "build-selected Go embeddings in {}",
+            root.display()
+        );
+    }
+}
