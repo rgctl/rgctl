@@ -2,5 +2,8 @@
 
 package main
 
-type Left struct{ Leaf }
+type Left struct {
+	Leaf
+	A
+}
 type Right struct{}

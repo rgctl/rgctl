@@ -1,5 +1,9 @@
 package main
 
-type W struct{ A }
+type B struct{}
+type W struct {
+	A
+	B
+}
 
 func (W) Tag() {}

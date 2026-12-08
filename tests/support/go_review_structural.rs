@@ -21,10 +21,42 @@ structure! {
     instantiated_interface => ("generic_iface", "W", "W.M"),
     channel_of_type_parameter => ("generic_chan", "W", "W.M"),
     function_of_type_parameter => ("generic_mixed", "W", "W.M"),
-    qualified_alias => ("importalias", "W", "W.M"),
     shadowed_local_receiver => ("localshadow", "main.main.W", "A.M"),
     alias_receiver_owner => ("alias_receiver", "W", "Alias.M"),
-    mutually_exclusive_embedding_paths => ("build-diamond", "W", "Leaf.M"),
+}
+
+#[test]
+fn qualified_alias() {
+    let repo = fixture("importalias");
+    let view = discover(repo.path());
+    contract(&view, "W", "I", "W.M", "I.M");
+    assert!(!view.implementation_check("Foreign", "Distinct").represented);
+    let foreign = view.endpoint("Foreign.Different", true).unwrap();
+    let local = view.endpoint("Distinct.Different", true).unwrap();
+    assert!(!view.edges.contains(&(foreign, local, EdgeType::Overrides)));
+}
+
+#[test]
+fn mutually_exclusive_embedding_paths() {
+    let repo = fixture("build-diamond");
+    let view = discover(repo.path());
+    assert!(view.implementation_check("W", "I").represented);
+    for (body, required) in [
+        ("Leaf.M", "I.M"),
+        ("A.N", "I.N"),
+        ("B.N", "I.N"),
+        ("A.P", "I.P"),
+        ("Deep.P", "I.P"),
+    ] {
+        let method = view.endpoint(body, true).unwrap();
+        let declaration = view.endpoint(required, true).unwrap();
+        assert!(
+            view.edges
+                .contains(&(method, declaration, EdgeType::Overrides)),
+            "{body} overrides {required}"
+        );
+        path(&view, required, body);
+    }
 }
 
 fn path(view: &View, from: &str, to: &str) {
@@ -92,5 +124,9 @@ fn included_interface_invocations_survive_omitted_type_evidence() {
         let view = discover(dir.path());
         path(&view, "I.M", target);
         path(&view, "Invoke", target);
+        if case == "boundary-emb-owner" {
+            path(&view, "I.N", "B.N");
+            path(&view, "Invoke", "B.N");
+        }
     }
 }

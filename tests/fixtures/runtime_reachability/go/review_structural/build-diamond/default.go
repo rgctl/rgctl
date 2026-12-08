@@ -3,4 +3,7 @@
 package main
 
 type Left struct{}
-type Right struct{ Leaf }
+type Right struct {
+	Leaf
+	B
+}
