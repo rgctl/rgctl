@@ -119,6 +119,14 @@ pub(crate) fn lower_operand_roots(
     if function.has_error() {
         lowerer.diagnostic(function, OperandDiagnosticKind::MalformedSyntax)?;
     }
+    let named_go_results = language == OperandLanguage::Go
+        && function
+            .child_by_field_name("result")
+            .is_some_and(|results| {
+                results
+                    .named_children(&mut results.walk())
+                    .any(|p| p.child_by_field_name("name").is_some())
+            });
     lowerer.parameters(function)?;
     let mut stack: Vec<_> = roots.iter().rev().copied().collect();
     while let Some(node) = stack.pop() {
@@ -216,6 +224,27 @@ pub(crate) fn lower_operand_roots(
         {
             let iter = lowerer.expression(right, 0)?;
             lowerer.facts.go_ranges.push(iter);
+        }
+        if named_go_results && node.kind() == "defer_statement" {
+            lowerer.facts.go_deferred_results = true;
+        }
+        if language == OperandLanguage::Go
+            && node.kind() == "unary_expression"
+            && node
+                .child_by_field_name("operator")
+                .is_some_and(|op| op.kind() == "&")
+            && let Some(mut target) = node.child_by_field_name("operand")
+        {
+            while target.kind() == "parenthesized_expression" {
+                let Some(inner) = target.named_child(0) else {
+                    break;
+                };
+                target = inner;
+            }
+            if target.kind() == "identifier" {
+                let name = lowerer.node_name(target)?;
+                lowerer.facts.go_address_taken.push(name);
+            }
         }
         if go_indexed_invocation(node, language) {
             lowerer.expression(node, 0)?;

@@ -260,15 +260,40 @@ impl GraphBuilder {
         }
         let aliases =
             Self::go_signature_aliases(&self.go_aliases, &self.dispatch_type_names, &packages);
-        for (package, names) in &aliases {
+        let mut imported = FxHashMap::default();
+        let mut nominal_type = |builder: &Self, file: u32, package: u32, name: &str| {
+            let id = if name.contains('.') {
+                *imported
+                    .entry((file, name.to_owned()))
+                    .or_insert_with(|| builder.go_alias_target(file, name))
+            } else {
+                go_owners
+                    .get(&(package, name))
+                    .and_then(|ids| ids.iter().min().copied())
+            };
+            id.map(|id| format!("0goType_{}", id.simple()))
+        };
+        for (&package, names) in &aliases {
             for (name, options) in names.iter().filter(|(_, options)| options.len() > 1) {
-                self.override_resolver.add_go_build_alias(
-                    format!("0goAlias_{package}_{name}").into(),
-                    options.iter().map(|s| Box::from(*s)).collect(),
-                );
+                let normalized = options
+                    .iter()
+                    .map(|&(file, rhs)| {
+                        super::go_values::expand_signature_aliases(
+                            rhs,
+                            Some(names),
+                            |f, n| nominal_type(self, f, package, n),
+                            file,
+                            package,
+                            &[],
+                        )
+                        .map(String::into_boxed_str)
+                        .unwrap_or_else(|| rhs.into())
+                    })
+                    .collect();
+                self.override_resolver
+                    .add_go_build_alias(format!("0goAlias_{package}_{name}").into(), normalized);
             }
         }
-        let mut imported = FxHashMap::default();
         for method in pending {
             let file = self.file_str(method.file);
             let package = packages.get(&method.file).copied();
@@ -327,18 +352,8 @@ impl GraphBuilder {
                 if let Some(expanded) = super::go_values::expand_signature_aliases(
                     identity,
                     aliases.get(&package),
-                    |name| {
-                        let id = if name.contains('.') {
-                            *imported
-                                .entry((method.file, name.to_owned()))
-                                .or_insert_with(|| self.go_alias_target(method.file, name))
-                        } else {
-                            go_owners
-                                .get(&(package, name))
-                                .and_then(|ids| ids.iter().min().copied())
-                        };
-                        id.map(|id| format!("0goType_{}", id.simple()))
-                    },
+                    |file, name| nominal_type(self, file, package, name),
+                    method.file,
                     package,
                     parameters,
                 ) {

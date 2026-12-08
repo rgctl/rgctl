@@ -26,6 +26,7 @@ impl OverrideResolver {
         let mut result = MethodSet::default();
         let mut frontier = HashMap::from_iter([(root, 1u8)]);
         let mut visited = HashSet::default();
+        let mut conditional_selectors = HashSet::default();
         while !frontier.is_empty() {
             let mut layer = HashMap::<Selector, Vec<(u8, &[Uuid])>>::default();
             let mut next = HashMap::<Uuid, u8>::default();
@@ -43,7 +44,10 @@ impl OverrideResolver {
                             package(owner)
                         },
                     };
-                    if !interface && result.members.contains_key(&selector) {
+                    if !interface
+                        && result.members.contains_key(&selector)
+                        && !conditional_selectors.contains(&selector)
+                    {
                         continue;
                     }
                     layer.entry(selector).or_default().push((paths, methods));
@@ -62,6 +66,19 @@ impl OverrideResolver {
                 }
             }
             for (name, families) in layer {
+                // A nearer selector shadows deeper declarations only in builds
+                // which actually admit its declaration.
+                if !interface {
+                    if families.iter().all(|(_, methods)| {
+                        methods
+                            .iter()
+                            .all(|id| self.go_conditional_methods.contains_key(id))
+                    }) {
+                        conditional_selectors.insert(name.clone());
+                    } else {
+                        conditional_selectors.remove(&name);
+                    }
+                }
                 let methods = result.members.entry(name).or_default();
                 if interface || families.len() == 1 {
                     for (paths, family) in families {
@@ -241,7 +258,13 @@ impl GoMethodSets {
 // Compare a union signature at the point of each alias use. Do not form
 // the Cartesian product of alias choices for an entire method signature.
 fn build_alias_match(left: &str, right: &str, choices: &HashMap<Box<str>, Vec<Box<str>>>) -> bool {
-    if choices.is_empty() || !(left.contains("0goAlias_") || right.contains("0goAlias_")) {
+    if left == "0goUnknownContract" || right == "0goUnknownContract" {
+        return true;
+    }
+    if !(left.contains("0goArrayLen")
+        || right.contains("0goArrayLen")
+        || (!choices.is_empty() && (left.contains("0goAlias_") || right.contains("0goAlias_"))))
+    {
         return false;
     }
     fn token(s: &str) -> &str {
@@ -280,7 +303,13 @@ fn build_alias_match(left: &str, right: &str, choices: &HashMap<Box<str>, Vec<Bo
                         a.strip_prefix(v.as_ref()).map(|rest| (rest, &b[y.len()..]))
                     }));
                 }
-                (None, None) if !x.is_empty() && x == y => {
+                (None, None)
+                    if !x.is_empty()
+                        && !y.is_empty()
+                        && (x == y
+                            || x == "0goArrayLen" && y.bytes().all(|b| b.is_ascii_digit())
+                            || y == "0goArrayLen" && x.bytes().all(|b| b.is_ascii_digit())) =>
+                {
                     a = &a[x.len()..];
                     b = &b[y.len()..];
                     continue;

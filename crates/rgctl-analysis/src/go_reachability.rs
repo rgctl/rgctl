@@ -27,6 +27,14 @@ enum Origin {
     Opaque,
 }
 
+#[derive(Default)]
+struct Resolution {
+    opaque: bool,
+    may_receive_yield: bool,
+    reflect_call: bool,
+    make_func: bool,
+}
+
 #[derive(Debug)]
 struct Site {
     offset: u32,
@@ -64,6 +72,8 @@ pub struct GoReachability {
     arities: Map<u32, Vec<Uuid>>,
     flexible: Vec<Uuid>,
     adapters: Vec<Origin>,
+    // Second arguments of indirect calls, indexed by their potential callee.
+    adapter_actuals: Map<Origin, Set<Origin>>,
     opaque_ranges: Vec<Uuid>,
 }
 
@@ -257,14 +267,21 @@ impl GoReachability {
                 result.flexible.push(id);
             }
         }
+        let mut supplied_make_func = false;
         for value in result
             .supplies
             .values()
             .flatten()
             .chain(result.indirect_arguments.values().flatten())
         {
+            supplied_make_func |= *value == Origin::MakeFunc;
             if let Origin::Body(id) = value {
                 result.function_values.insert(*id);
+            }
+        }
+        for (callee, actuals) in std::mem::take(&mut result.adapter_actuals) {
+            if supplied_make_func && result.resolve(&[callee], &mut Set::default()).make_func {
+                result.adapters.extend(actuals);
             }
         }
         result
@@ -281,7 +298,7 @@ impl GoReachability {
         for (&owner, sites) in &result.sites {
             for site in sites.iter().filter(|s| s.range) {
                 let mut iterators = Set::default();
-                if result.resolve(&site.origins, &mut iterators).0 {
+                if result.resolve(&site.origins, &mut iterators).opaque {
                     result.opaque_ranges.push(owner);
                 }
                 yields.extend(iterators.into_iter().map(|iter| (iter, owner)));
@@ -329,11 +346,12 @@ impl GoReachability {
             ops,
             decl,
             inputs,
+            address_taken: ops.go_address_taken.iter().copied().collect(),
         };
         for ret in &ops.returns {
             // A bare Go return reads its named result slots. Their final values
             // may differ from operands on other, explicit return paths.
-            if ret.values.len == 0 {
+            if ret.values.len == 0 || ops.go_deferred_results {
                 self.supplies
                     .entry(Origin::Returned(id))
                     .or_default()
@@ -402,12 +420,21 @@ impl GoReachability {
                 && let Some(arg) = args.get(1)
             {
                 self.adapters.extend(proc.origins(arg.value));
+            } else if let Some(arg) = args.get(1) {
+                for &origin in &value_targets {
+                    if matches!(origin, Origin::Formal(..) | Origin::Returned(_)) {
+                        self.adapter_actuals
+                            .entry(origin)
+                            .or_default()
+                            .extend(proc.origins(arg.value));
+                    }
+                }
             }
             let reflect = (member && matches!(name, Some("Call" | "CallSlice")))
                 || value_targets.contains(&Origin::ReflectCall);
             let package_variable =
                 package.is_some() && name.is_some_and(|n| decl.package_variables.contains(n));
-            if !reflect && !package_variable && (static_targets.is_some() || package.is_some()) {
+            if !reflect && !package_variable && static_targets.is_some() {
                 continue;
             }
             // A returned or supplied callee can resolve after its caller's archive
@@ -458,30 +485,38 @@ impl GoReachability {
 
     // Follow only value-supplying transfers. A cycle without a known origin
     // leaves the invocation open and therefore requires the fallback.
-    fn resolve(&self, origins: &[Origin], out: &mut Set<Uuid>) -> (bool, bool) {
+    fn resolve(&self, origins: &[Origin], out: &mut Set<Uuid>) -> Resolution {
         let mut pending = origins.to_vec();
         let mut seen = Set::default();
-        let mut opaque = false;
+        let mut resolved = Resolution::default();
         let mut found = false;
-        let mut may_receive_yield = false;
         while let Some(origin) = pending.pop() {
             if !seen.insert(origin) {
                 continue;
             }
-            may_receive_yield |= matches!(origin, Origin::Formal(_, 0));
+            resolved.may_receive_yield |= matches!(origin, Origin::Formal(_, 0));
             match origin {
                 Origin::Body(id) | Origin::MethodExpression(id) => {
                     out.insert(id);
                     found = true;
                 }
-                Origin::Opaque | Origin::ReflectCall | Origin::MakeFunc => opaque = true,
+                Origin::Opaque => resolved.opaque = true,
+                Origin::ReflectCall => {
+                    resolved.opaque = true;
+                    resolved.reflect_call = true;
+                }
+                Origin::MakeFunc => {
+                    resolved.opaque = true;
+                    resolved.make_func = true;
+                }
                 Origin::IndirectArgument(index) => {
                     if let Some(actuals) = self.indirect_arguments.get(&index) {
                         pending.extend(actuals);
                     }
                 }
                 Origin::Formal(body, position) | Origin::ContractArgument(body, position) => {
-                    opaque |= !self.complete_callers && matches!(origin, Origin::Formal(..));
+                    resolved.opaque |=
+                        !self.complete_callers && matches!(origin, Origin::Formal(..));
                     if let Some(contracts) = self.implemented_contracts.get(&body) {
                         pending.extend(
                             contracts
@@ -495,16 +530,17 @@ impl GoReachability {
                     if let Some(actuals) = self.supplies.get(&Origin::Formal(body, position)) {
                         pending.extend(actuals);
                     } else if matches!(origin, Origin::Formal(..)) {
-                        opaque = true;
+                        resolved.opaque = true;
                     }
                 }
                 Origin::Returned(_) => match self.supplies.get(&origin) {
                     Some(next) => pending.extend(next),
-                    None => opaque = true,
+                    None => resolved.opaque = true,
                 },
             }
         }
-        (opaque || !found, may_receive_yield)
+        resolved.opaque |= !found;
+        resolved
     }
 
     fn expand_site(
@@ -514,21 +550,26 @@ impl GoReachability {
         groups: &mut Set<Option<u32>>,
         yields_expanded: &mut bool,
     ) {
-        let (opaque, may_receive_yield) = self.resolve(&site.origins, out);
-        if may_receive_yield && !*yields_expanded && site.arity.is_none_or(|n| n <= 2) {
+        let resolved = self.resolve(&site.origins, out);
+        let arity = if resolved.reflect_call {
+            None
+        } else {
+            site.arity
+        };
+        if resolved.may_receive_yield && !*yields_expanded && arity.is_none_or(|n| n <= 2) {
             out.extend(&self.opaque_ranges);
             *yields_expanded = true;
         }
-        if !opaque || !groups.insert(site.arity) {
+        if !resolved.opaque || !groups.insert(arity) {
             return;
         }
-        if let Some(n) = site.arity {
+        if let Some(n) = arity {
             out.extend(self.arities.get(&n).into_iter().flatten());
         } else {
             out.extend(self.arities.values().flatten());
         }
         out.extend(&self.flexible);
-        if !self.adapters.is_empty() && self.resolve(&self.adapters, out).0 {
+        if !self.adapters.is_empty() && self.resolve(&self.adapters, out).opaque {
             out.extend(self.arities.get(&1).into_iter().flatten());
         }
     }
@@ -600,6 +641,7 @@ struct Procedure<'a> {
     ops: &'a FunctionOperands,
     decl: &'a Declarations<'a>,
     inputs: Map<ExpressionId, Vec<ExpressionId>>,
+    address_taken: Set<OperandNameId>,
 }
 
 impl Procedure<'_> {
@@ -628,6 +670,11 @@ impl Procedure<'_> {
         while let Some(value) = pending.pop() {
             if !seen.insert(value) {
                 continue;
+            }
+            if let ExpressionKind::Name(name) = self.ops.expressions[value.0 as usize].kind
+                && self.address_taken.contains(&name)
+            {
+                out.insert(Origin::Opaque);
             }
             if let Some(inputs) = self.inputs.get(&value) {
                 pending.extend(inputs);
@@ -733,7 +780,9 @@ mod tests {
         }
 
         let mut targets = Set::default();
-        let (opaque, _) = index.resolve(&[Origin::Formal(method, 1)], &mut targets);
+        let opaque = index
+            .resolve(&[Origin::Formal(method, 1)], &mut targets)
+            .opaque;
         assert!(!opaque, "an unused contract introduces no unknown argument");
         assert_eq!(targets, [direct, inherited].into_iter().collect());
 
@@ -742,6 +791,10 @@ mod tests {
             .get_mut(&Origin::Formal(second, 1))
             .unwrap()
             .insert(Origin::Opaque);
-        assert!(index.resolve(&[Origin::Formal(method, 1)], &mut targets).0);
+        assert!(
+            index
+                .resolve(&[Origin::Formal(method, 1)], &mut targets)
+                .opaque
+        );
     }
 }

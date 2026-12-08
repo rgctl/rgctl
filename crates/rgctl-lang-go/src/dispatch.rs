@@ -21,6 +21,7 @@ fn type_text(root: Node<'_>, source: &[u8]) -> String {
         StartList,
         EndParameter(usize),
         EndList,
+        EndMembers,
     }
     let mut work = vec![Part::Node(root)];
     let mut out = String::new();
@@ -49,6 +50,16 @@ fn type_text(root: Node<'_>, source: &[u8]) -> String {
                 }
                 continue;
             }
+            Part::EndMembers => {
+                if let Some((_, mut members)) = lists.pop() {
+                    members.sort_unstable();
+                    for (member, _) in members {
+                        out.push_str(&member);
+                        out.push(';');
+                    }
+                }
+                continue;
+            }
             Part::EndList => {
                 if let Some((_, runs)) = lists.pop() {
                     for (i, (ty, n)) in runs.into_iter().enumerate() {
@@ -68,6 +79,59 @@ fn type_text(root: Node<'_>, source: &[u8]) -> String {
             Part::Node(n) => n,
         };
         match node.kind() {
+            "parenthesized_type" => {
+                if let Some(inner) = node.named_child(0) {
+                    work.push(Part::Node(inner));
+                }
+            }
+            "array_type" => {
+                if let Some(element) = node.child_by_field_name("element") {
+                    work.push(Part::Node(element));
+                }
+                out.push('[');
+                if let Some(length) = node.child_by_field_name("length") {
+                    let literal = length.utf8_text(source).unwrap_or_default();
+                    if length.kind() == "int_literal"
+                        && literal.bytes().all(|b| b.is_ascii_digit())
+                        && (literal == "0" || !literal.starts_with('0'))
+                    {
+                        out.push_str(literal);
+                    } else {
+                        // Constant expressions can depend on imported declarations or
+                        // target word size. Keep the dimension open for matching.
+                        out.push_str("0goArrayLen");
+                    }
+                }
+                out.push(']');
+            }
+            "interface_type" => {
+                out.push_str("interface{");
+                let mut parts = vec![Part::StartList];
+                for member in node
+                    .named_children(&mut node.walk())
+                    .filter(|n| n.kind() != "comment")
+                {
+                    parts.push(Part::Node(member));
+                    parts.push(Part::EndParameter(1));
+                }
+                parts.push(Part::EndMembers);
+                parts.push(Part::Text("}"));
+                work.extend(parts.into_iter().rev());
+            }
+            "method_elem" => {
+                work.push(Part::Text(")"));
+                if let Some(result) = node.child_by_field_name("result") {
+                    work.push(Part::Node(result));
+                }
+                work.push(Part::Text(")("));
+                if let Some(params) = node.child_by_field_name("parameters") {
+                    work.push(Part::Node(params));
+                }
+                work.push(Part::Text("("));
+                if let Some(name) = node.child_by_field_name("name") {
+                    work.push(Part::Node(name));
+                }
+            }
             "function_type" => {
                 work.push(Part::Text(")"));
                 if let Some(result) = node.child_by_field_name("result") {
@@ -795,7 +859,7 @@ impl<'a> Dispatch<'a> {
 }
 
 // Go's internal/syslist also recognizes retired ports for filename selection.
-fn go_build_constraint(path: &Path, header: &[u8]) -> Option<Box<str>> {
+fn go_build_constraint(path: &Path, header: &[u8], imports_c: bool) -> Option<Box<str>> {
     const OS: &[&str] = &[
         "aix",
         "android",
@@ -844,6 +908,9 @@ fn go_build_constraint(path: &Path, header: &[u8]) -> Option<Box<str>> {
     ];
     let stem = path.file_stem()?.to_str()?;
     let mut conditions = Vec::new();
+    if imports_c {
+        conditions.push("cgo");
+    }
     let stem = if let Some(stem) = stem.strip_suffix("_test") {
         conditions.push("_test");
         stem
@@ -879,7 +946,11 @@ pub(crate) fn finalize_symbols(symbols: &mut [Symbol], path: &Path, source: &[u8
         .named_children(&mut root.walk())
         .find(|n| n.kind() == "package_clause")
         .map_or(0, |n| n.start_byte());
-    let constraint = go_build_constraint(path, &source[..header_end]);
+    let imports_c = symbols.iter().any(|s| {
+        s.symbol_type == SymbolType::Import
+            && matches!(s.qualified_name.as_deref(), Some("C" | "`C`"))
+    });
+    let constraint = go_build_constraint(path, &source[..header_end], imports_c);
     for symbol in symbols {
         if symbol.symbol_type == SymbolType::Function
             && symbol.dispatch_owner.is_some()

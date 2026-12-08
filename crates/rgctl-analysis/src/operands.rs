@@ -376,6 +376,10 @@ pub struct FunctionOperands {
     pub go_simple_calls: Option<u32>,
     /// Go range operands that can select an iterator at runtime.
     pub go_ranges: Vec<ExpressionId>,
+    /// Local variables whose values can change through an indirect write.
+    pub go_address_taken: Vec<OperandNameId>,
+    /// A deferred invocation can modify named results after return evaluation.
+    pub go_deferred_results: bool,
     /// Explicit yielded values, separate from terminal return values.
     pub yields: Vec<ExpressionId>,
     /// Scoped native local keys, indexed by LocalSlotId.
@@ -412,6 +416,7 @@ impl FunctionOperands {
                     _ => true,
                 }
         }) && (self.yields.is_empty() || self.generator)
+            && self.go_address_taken.iter().all(|&id| name(id))
             && self.go_ranges.iter().all(|&value| expr(value))
             && self.yields.iter().all(|&value| expr(value))
             && self
