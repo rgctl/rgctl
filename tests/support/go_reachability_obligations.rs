@@ -520,6 +520,23 @@ mod witnesses {
         fn reviewed_programs_execute_the_required_bodies() {
             let mut cases = std::collections::BTreeSet::new();
             for (case, tag, output) in [
+                ("ptrwrite", "", "true"),
+                ("deferresult", "", "true"),
+                ("reflectformal", "", "true"),
+                ("reflectreturn", "", "true"),
+                ("arraylen", "", "true"),
+                ("parens", "", "true"),
+                ("iforder", "", "true"),
+                ("nestedalias", "", "true"),
+                ("provider-full", "", "true"),
+                ("alternating-alias", "", "true"),
+                ("adapter", "", "true"),
+                ("sigalias", "", "W.M"),
+                ("alternating-alias", "alpha", "true"),
+                ("depth2", "", "1"),
+                ("depth2", "alpha", "2"),
+                ("cgo", "", "2"),
+                ("cgo", "with_cgo", "1"),
                 ("importvar", "", "true"),
                 ("bareret", "", "true"),
                 ("builtin", "", "true"),
@@ -555,6 +572,14 @@ mod witnesses {
                 let run = super::super::super::command_output(
                     super::super::super::go_command()
                         .current_dir(dir)
+                        .env(
+                            "CGO_ENABLED",
+                            if case == "cgo" && tag == "with_cgo" {
+                                "1"
+                            } else {
+                                "0"
+                            },
+                        )
                         .env("GO111MODULE", if module { "on" } else { "off" })
                         .args(["run", "-tags", tag, "."]),
                 );
@@ -670,6 +695,120 @@ mod witnesses {
             "Writer.Save",
             "Store.Save"
         );
+
+        callback!(correctness_pointer_write, "ptrwrite", "Invoke", "f()", "B");
+        callback!(
+            correctness_deferred_result,
+            "deferresult",
+            "Invoke",
+            "f()",
+            "B"
+        );
+        callback!(
+            correctness_reflect_formal,
+            "reflectformal",
+            "Dispatch",
+            "call(nil)",
+            "B"
+        );
+        callback!(
+            correctness_reflect_return,
+            "reflectreturn",
+            "Dispatch",
+            "call(nil)",
+            "B"
+        );
+        callback!(
+            correctness_supplied_makefunc,
+            "adapter",
+            "Invoke",
+            "f(1, 2, 3)",
+            "Bridge"
+        );
+        signature!(
+            correctness_array_constant,
+            "arraylen",
+            "W",
+            "I",
+            "W.M",
+            "I.M"
+        );
+        signature!(
+            correctness_parenthesized_type,
+            "parens",
+            "W",
+            "I",
+            "W.M",
+            "I.M"
+        );
+        signature!(
+            correctness_interface_order,
+            "iforder",
+            "W",
+            "I",
+            "W.M",
+            "I.M"
+        );
+        signature!(
+            correctness_composite_alias,
+            "nestedalias",
+            "W",
+            "I",
+            "W.M",
+            "I.M"
+        );
+        signature!(
+            correctness_nested_parameter_alias,
+            "sigalias",
+            "W",
+            "I",
+            "W.M",
+            "I.M"
+        );
+
+        #[test]
+        fn correctness_partial_imported_variable() {
+            let repo = reviewed("provider-full");
+            let src = fs::read_to_string(repo.path().join("main.go")).unwrap();
+            require_candidate(&discover(repo.path()), "Invoke", "B", &src, "foreign.F()");
+            let partial = tempfile::tempdir().unwrap();
+            fs::write(partial.path().join("main.go"), &src).unwrap();
+            fs::copy(repo.path().join("go.mod"), partial.path().join("go.mod")).unwrap();
+            require_candidate(
+                &discover(partial.path()),
+                "Invoke",
+                "B",
+                &src,
+                "foreign.F()",
+            );
+        }
+
+        #[test]
+        fn correctness_tagged_alias_chains() {
+            let repo = reviewed("alternating-alias");
+            let view = discover(repo.path());
+            for owner in ["W", "V"] {
+                contract(&view, owner, "I", &format!("{owner}.M"), "I.M");
+            }
+        }
+
+        #[test]
+        fn correctness_conditional_promotion_depth() {
+            let repo = reviewed("depth2");
+            let view = discover(repo.path());
+            for body in ["Shallow.M", "DeepBody.M"] {
+                contract(&view, "W", "I", body, "I.M");
+            }
+        }
+
+        #[test]
+        fn correctness_implicit_cgo_constraint() {
+            let repo = reviewed("cgo");
+            let view = discover(repo.path());
+            for body in ["L.M", "R.M"] {
+                contract(&view, "W", "Contract", body, "Contract.M");
+            }
+        }
 
         #[test]
         fn co_admitted_promotions_remain_ambiguous() {
