@@ -581,3 +581,61 @@ fn go_signature_uses_the_imported_package_declaration_as_its_default_qualifier()
         ((true, true), (true, true))
     );
 }
+
+#[test]
+fn scoped_updates_follow_go_package_arrival_and_removal_on_a_fixed_search_path() {
+    use std::fs;
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    let import = "src/example.org/paint/v2";
+    let first = root.join("first");
+    let second = root.join("second");
+    // Keep both search roots present. Only the imported package directory changes.
+    fs::create_dir_all(first.join("src")).unwrap();
+    fs::create_dir_all(root.join("app")).unwrap();
+    fs::create_dir_all(second.join(import)).unwrap();
+    let package = "package paint\nfunc B(){}\n";
+    fs::write(second.join(import).join("b.go"), package).unwrap();
+    fs::write(root.join("app/main.go"), "package main\nimport \"example.org/paint/v2\"\nfunc Direct(){paint.B()}\nfunc main(){Direct()}\n").unwrap();
+    let visit = |flags: &[&str]| {
+        crate::command_output(
+            std::process::Command::new(env!("CARGO_BIN_EXE_rgctl"))
+                .current_dir(root)
+                .env("GO111MODULE", "off")
+                .env("GOPATH", std::env::join_paths([&first, &second]).unwrap())
+                .args(["discover", ".", "-l", "go"])
+                .args(flags),
+        );
+        let view = crate::View::load(&root.join(".rgctl").join(rgctl_graph::SNAPSHOT_FILE));
+        let caller = view.endpoint("Direct", true).unwrap();
+        view.edges
+            .iter()
+            .filter(|(from, to, edge)| {
+                *from == caller
+                    && view.nodes[to].name == "B"
+                    && *edge == rgctl_graph::schema::EdgeType::Calls
+            })
+            .map(|(_, to, _)| {
+                let path = std::path::Path::new(view.nodes[to].file_path.as_deref().unwrap());
+                if path.ends_with(format!("first/{import}/b.go")) {
+                    "first"
+                } else if path.ends_with(format!("second/{import}/b.go")) {
+                    "second"
+                } else {
+                    "other"
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = visit(&[]);
+    fs::create_dir_all(first.join(import)).unwrap();
+    fs::write(first.join(import).join("b.go"), package).unwrap();
+    let delta = format!("first/{import}/b.go");
+    let added = visit(&["--files", &delta]);
+    fs::remove_dir_all(first.join(import)).unwrap();
+    let removed = visit(&["--files", &delta]);
+    assert_eq!(
+        [before, added, removed],
+        [vec!["second"], vec!["first"], vec!["second"]]
+    );
+}
