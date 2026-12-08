@@ -11,7 +11,7 @@ use rgctl_graph::code_index::hash_code;
 use rgctl_graph::structural_sketch::{TokenBloom, build_token_bloom};
 use rgctl_plugin_api::{ConfigKey, Relation, Symbol, SymbolType};
 use rgctl_registry::LanguageRegistry;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -134,9 +134,18 @@ fn go_context_key(module: Option<&str>, search: Option<&GoPath>) -> String {
     digest.finalize().to_hex().to_string()
 }
 
-pub(crate) fn current_go_context_key(root: &Path) -> String {
-    let (module, path) = go_resolution_context(root);
-    go_context_key(module.as_deref(), path.as_deref())
+pub(crate) fn go_context_changed(
+    root: &Path,
+    key: &str,
+    selected: &BTreeMap<String, Option<PathBuf>>,
+) -> bool {
+    let (module, search) = go_resolution_context(root);
+    key != go_context_key(module.as_deref(), search.as_deref())
+        || search.is_some_and(|path| {
+            selected
+                .iter()
+                .any(|(name, expected)| path.directory(name).as_ref() != expected.as_ref())
+        })
 }
 
 /// Precomputed pass-1 work for one symbol (filled on extract workers).
@@ -264,6 +273,19 @@ impl Extractor {
     /// Search context captured for this extraction, independent of cached parser facts.
     pub fn go_context_key(&self) -> String {
         go_context_key(self.go_module.as_deref(), self.go_path.as_deref())
+    }
+
+    /// Distinct package lookups used by this extraction in explicit GOPATH mode.
+    /// An unresolved import may gain an admitted directory on a later update.
+    pub fn observed_go_imports(&self) -> BTreeMap<String, Option<PathBuf>> {
+        self.go_path.as_ref().map_or_else(BTreeMap::new, |path| {
+            path.packages
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .map(|(name, dir)| (name.clone(), dir.clone()))
+                .collect()
+        })
     }
 
     /// Whether lossless sidecars are requested.

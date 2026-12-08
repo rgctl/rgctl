@@ -767,6 +767,7 @@ impl IncrementalUpdater {
             pb.finish_with_message("done");
         }
 
+        rgctl_extraction::callable_resolution::record_go_delta(repo_root, &extractor)?;
         tracker.save()?;
         rgctl_graph::paths::ensure_rgctl_git_exclude(repo_root);
 

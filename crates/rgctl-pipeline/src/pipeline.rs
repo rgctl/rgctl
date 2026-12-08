@@ -284,7 +284,7 @@ impl ProcessingPipeline {
         let go_context = files
             .iter()
             .any(|path| path.extension().is_some_and(|ext| ext == "go"))
-            .then(|| extractor.go_context_key());
+            .then_some(&extractor);
         rgctl_extraction::callable_resolution::mark_current_with_go(store, repo_root, go_context)?;
         if !annotation_args.is_empty()
             && let Some(parent) = snapshot_path.parent()
