@@ -64,7 +64,10 @@ fn procedural_method_named_init_remains_a_callable() {
 
 #[test]
 fn procedural_bound_receiver_can_shadow_type_name() {
-    procedure_candidate("bound_receiver", "W.Run", "f()", "B", true);
+    for closed in [false, true] {
+        procedure_candidate("bound_receiver", "W.Run", "f()", "B", closed);
+        procedure_candidate("bound_receiver", "W.Run", "f()", "C", closed);
+    }
 }
 
 #[test]
@@ -159,6 +162,7 @@ fn procedural_programs_execute_the_required_targets() {
         "reflect_external",
         "makefunc_storage",
         "range_capture",
+        "receive_write",
     ];
     for case in cases {
         let repo = procedural(case);
@@ -202,5 +206,12 @@ fn procedural_known_nil_callable_keeps_its_empty_target_set_until_a_write() {
             let from = view.endpoint(caller, true).unwrap();
             assert_eq!(query.assess(&[from], b), Candidate, "{caller}");
         }
+    }
+}
+
+#[test]
+fn procedural_channel_receive_assignment_invalidates_previous_function_value() {
+    for closed in [false, true] {
+        procedure_candidate("receive_write", "Invoke", "f()", "B", closed);
     }
 }
