@@ -646,6 +646,41 @@ mod witnesses {
             "B"
         );
 
+        #[test]
+        fn version_44_snapshot_recovers_missing_override_on_normal_discovery() {
+            let repo = tempfile::tempdir().unwrap();
+            let root = repo.path();
+            let file = root.join("main.go");
+            let source =
+                "package demo\ntype I interface{ M(int) }\ntype W struct{}\nfunc (W) M(int) {}\n";
+            fs::write(
+                &file,
+                source.replace("func (W) M(int)", "func (W) M(string)"),
+            )
+            .unwrap();
+            let stale = discover(root);
+            assert!(!stale.implementation_check("W", "I").represented);
+            drop(stale);
+            let artifacts = root.join(".rgctl");
+            let snapshot = artifacts.join(SNAPSHOT_FILE);
+            let fields = artifacts.join("materialized_fields.digest");
+            let old_snapshot = fs::read(&snapshot).unwrap();
+            let old_fields = fs::read(&fields).unwrap();
+
+            // Keep the current source inventory and file hashes. Install an
+            // internally consistent older graph which lacks this typed edge.
+            fs::write(&file, source).unwrap();
+            contract(&discover(root), "W", "I", "W.M", "I.M");
+            fs::write(snapshot, old_snapshot).unwrap();
+            fs::write(fields, old_fields).unwrap();
+            fs::write(
+                artifacts.join("extraction_semantics.json"),
+                br#"{"version":44}"#,
+            )
+            .unwrap();
+            contract(&discover(root), "W", "I", "W.M", "I.M");
+        }
+
         fn contract(
             view: &View,
             owner: &str,
