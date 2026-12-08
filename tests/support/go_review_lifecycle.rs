@@ -369,10 +369,10 @@ fn go_signature_uses_the_imported_package_declaration_as_its_default_qualifier()
         "module example.org/project/dep/v2\n\ngo 1.23\n",
     )
     .unwrap();
-    std::fs::write(app.join("main.go"), "package main\nimport \"example.org/project/dep/v2\"\ntype I interface{ M(paint.Token) }\nfunc main(){ var i I=paint.W{}; i.M(paint.Token{}) }\n").unwrap();
+    std::fs::write(app.join("main.go"), "package main\nimport \"example.org/project/dep/v2\"\ntype I interface{ M(paint.Token) }\nfunc FromDirect(){paint.B()}\nfunc main(){ var i I=paint.W{}; i.M(paint.Token{}); FromDirect() }\n").unwrap();
     std::fs::write(
         dep.join("w.go"),
-        "package paint\ntype W struct{}\nfunc(W) M(Token){}\n",
+        "package paint\ntype W struct{}\nfunc(W) M(Token){}\nfunc B(){}\n",
     )
     .unwrap();
     std::fs::write(dep.join("token.go"), "package paint\ntype Token struct{}\n").unwrap();
@@ -388,6 +388,9 @@ fn go_signature_uses_the_imported_package_declaration_as_its_default_qualifier()
         std::fs::copy(dep.join(file), nested.join(file)).unwrap();
     }
     std::fs::copy(app.join("main.go"), joint.path().join("main.go")).unwrap();
+    let decoy = joint.path().join("decoy");
+    std::fs::create_dir(&decoy).unwrap();
+    std::fs::write(decoy.join("b.go"), "package decoy\nfunc B(){}\n").unwrap();
     for root in [joint.path(), &app, &dep] {
         discover_lifecycle(root, &["--with-cfg"]);
     }
@@ -402,6 +405,26 @@ fn go_signature_uses_the_imported_package_declaration_as_its_default_qualifier()
             .arg("--output-dir")
             .arg(merged.path()),
     );
+    let calls = |root: &std::path::Path| {
+        let view = crate::View::load(&root.join(".rgctl").join(rgctl_graph::SNAPSHOT_FILE));
+        let source = view.endpoint("FromDirect", true).unwrap();
+        let target = view.endpoint("paint.B", true).unwrap();
+        assert!(
+            view.edges
+                .contains(&(source, target, rgctl_graph::schema::EdgeType::Calls)),
+            "missing direct call to the imported package in {}",
+            root.display()
+        );
+        if let Some(decoy) = view.endpoint("decoy.B", true) {
+            assert!(
+                !view
+                    .edges
+                    .contains(&(source, decoy, rgctl_graph::schema::EdgeType::Calls))
+            );
+        }
+    };
+    calls(joint.path());
+    calls(merged.path());
     let memberships = |root: &std::path::Path| structural_witness(root, "W.M");
     assert_eq!(
         (memberships(joint.path()), memberships(merged.path())),
