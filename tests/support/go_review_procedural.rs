@@ -20,6 +20,7 @@ fn procedural_static_evidence_belongs_to_its_occurrence() {
     let view = discover(repo.path());
     require_candidate(&view, "Field", "B", &source, "a.F()");
     require_candidate(&view, "Qualified", "B", &source, "foreign.F()");
+    require_candidate(&view, "Result", "B", &source, "f()");
     // The imported declaration can be outside a source-only inventory.
     fs::remove_dir_all(repo.path().join("foreign")).unwrap();
     require_candidate(
@@ -169,5 +170,30 @@ fn procedural_programs_execute_the_required_targets() {
         );
         let actual = String::from_utf8(output.stderr).unwrap();
         assert!(actual.trim().ends_with("true"), "{case}: {actual}");
+    }
+}
+
+#[test]
+fn procedural_known_nil_callable_keeps_its_empty_target_set_until_a_write() {
+    let repo = tempfile::tempdir().unwrap();
+    let src = "package main\nfunc B(x int){}\nfunc Entry(){var f func(int);f(1)}\nfunc Reassign(){var f func(int);f=B;f(1)}\nfunc Set(p *func(int)){*p=B}\nfunc Escape(){var f func(int);Set(&f);f(1)}\nfunc Deferred(){var f func(int);defer func(){f(1)}();f=B}\n";
+    fs::write(repo.path().join("main.go"), src).unwrap();
+    let mut view = discover(repo.path());
+    for closed in [false, true] {
+        if closed {
+            view.combined = view.combined.take().map(|q| q.with_complete_callers());
+        }
+        let query = view.combined.as_ref().unwrap();
+        let b = view.endpoint("B", true).unwrap();
+        let entry = view.endpoint("Entry", true).unwrap();
+        assert!(
+            !query
+                .invocation_candidates(entry, src.find("f(1)").unwrap() as u32)
+                .contains(&b)
+        );
+        for caller in ["Reassign", "Escape", "Deferred"] {
+            let from = view.endpoint(caller, true).unwrap();
+            assert_eq!(query.assess(&[from], b), Candidate, "{caller}");
+        }
     }
 }
