@@ -550,6 +550,9 @@ fn go_review_structural_and_lifecycle_fixtures_execute_the_expected_body() {
     let lifecycle = fixture_root().join("review_lifecycle");
     execute(&lifecycle.join("cross_module/app"), "", "M\nExported");
     execute(&lifecycle.join("new_import"), "", "entered M");
+    let tagged = lifecycle.join("tagged_merge/app");
+    execute(&tagged, "", "B.M\nB.N");
+    execute(&tagged, "alpha", "A.M\nA.N");
 }
 
 fn audit() -> Vec<FixtureReport> {
