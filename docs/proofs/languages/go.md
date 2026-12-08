@@ -1,9 +1,9 @@
-# Go instance of conservative runtime reachability
+# Go runtime reachability in rgctl
 
-Status: **not certified**. The [generic theorem](../runtime-reachability.md) is
-conditional; the current Go adapter does not yet establish all of its premises.
-This document defines the obligations and the independent inclusion audit.
-A fixture pass is not promoted to a language-wide guarantee.
+The language-independent theorem and Go obligations are maintained in
+`ckg-correctness/spec/proofs/`. See the [pinned revision](../../../tests/conformance/README.md)
+and [rgctl graph interpretation](../runtime-reachability.md). The current Go adapter
+has fixture evidence and open premises for language-wide certification.
 
 ## Boundary and candidate interpretation
 
@@ -43,70 +43,17 @@ boundary contains every caller supplying these values can select
 `GoReachability::with_complete_callers()`. Other unknown value origins still
 widen the candidate set. Both modes use the same stored graph and CFG/PDG.
 
-## GO-I. Structural interface candidate lemma
+## Go obligations and implementation evidence
 
-For a fixed build, use (I,m) as the identity of a method contract. I is the
-static interface through which selection occurs, and m has its Go method
-identity and signature. Enumerate the concrete receiver types that can supply
-that interface in the admitted executions, including conforming types with no
-observed allocations as conservative candidates. Test value and pointer method sets separately.
-For an unknown external receiver the language rule still owes coverage for any
-included body it can select. A fallback may admit all included bodies.
-
-For each conformer, follow the selector's promoted field path. A selection
-ending in a concrete source implementation contributes its included body to
-`Direct(I,m)`. A selection dispatched through an embedded interface field of
-static type J contributes the contract (J,m) to `Delegate(I,m)`. Carry the
-field's static interface even when it inherited m from another interface.
-Compiler-generated wrappers need a justified mapping to these selection steps.
-[Go method sets](https://go.dev/ref/spec#Method_sets) and
-[selector rules](https://go.dev/ref/spec#Selectors).
-
-Define targets by the **least fixed point** of the following equations over sets
-of included bodies. Equivalently, follow zero or more delegation steps and take
-the union of the direct bodies at every contract reached.
-
-```text
-Targets(I,m) = Direct(I,m) ∪ ⋃ { Targets(J,m) | (J,m) ∈ Delegate(I,m) }
-```
-
-**Local argument.** Consider a dispatch that enters an included implementation.
-Its dynamic receiver implements the current interface. If selection ends at
-that implementation, its body is in Direct. Otherwise selection proceeds via
-the value stored in an embedded interface field. Its dynamic receiver implements
-the field's interface, so the corresponding delegation step is present. Induction
-on the number of delegations before entry puts the body in Targets(I,m).
-A contract may recur along a finite successful selection. The fixed point
-includes every exit to an implementation, even for such cycles. A panic before
-method entry contributes no entered method body for that selection.
-[Go interface implementation](https://go.dev/ref/spec#Implementing_an_interface).
-
-For example, `Wrapper` embeds `Runner` and defines `Close`, satisfying
-`type Service interface { Run(); Close() }`. Calling `Service.Run` can delegate through
-`Runner.Run` and enter `A.Run` or `B.Run`. Neither A nor B needs a Close
-method. A call to Run imposes no obligation for the caller to reach Close.
-
-The lemma requires coverage of concrete types, promotions, named and alias types,
-package-qualified methods, generic instantiations, generated wrappers and body
-identities for the admitted build. A missing selection case leaves GO-I open.
-The oracle checks package-scope named types, pointer method sets and concrete
-generic instances found in the checked syntax. Local imports share go/types
-package objects so private method identity includes the declaring package.
-Method selections for generic receivers map to their source declaration. The
-manifest pins instance-level receiver sets where distinct instantiations share
-that declaration. [Go type checker selections](https://pkg.go.dev/go/types#Selection.Index).
-
-## Go obligations and implementation map
-
-| ID | Generic obligation | Required inclusion rule | Current evidence / remaining work |
-| --- | --- | --- | --- |
-| GO-I | S1-S3 | Include every interface method body selected by a conforming concrete type, including T/*T and promotions. | `crates/rgctl-lang-go/src/dispatch.rs` derives per-file method sets and structural Implements; global, non-struct, and identity completeness remain unproved. The independent oracle audits basic, pointer, uninstantiated, promoted, named non-struct, and split-file examples. |
-| GO-F | S1-S3 | Include every function value reaching an invocation through parameters, returns, aliases, storage, channels, captures, and bound receivers. | Shared lexical callable helpers prove selected bindings; indirect calls are not a complete candidate graph. The audit checks parameters, returns, map and field storage, channel receipt, method values and rebinding of a captured function. |
-| GO-R | S2-S3 | ValueOf, method/index selection, Call/CallSlice, MakeFunc, reflected storage, and Interface conversions preserve all possible underlying callable bodies and bound receivers. | Reflection tags and source calls do not supply these rules. The audit checks name and index selection, an unobserved legal name, CallSlice, MakeFunc, and reflected field updates followed by Interface and invocation. |
-| GO-A | S1-S3 | Account for package initialization, go/defer, function iterators and their yield bodies, library callbacks, and runtime-registered activation. | Fixtures cover package variable initialization, distinct init declarations, go/defer, recovered reflection failure, iterator yield and a timer firing a local callback registry. |
-| GO-B | S4 | Apply the source inventory to invocation steps. Include local calls through callable values supplied by unavailable code. | The audit runs the same program with the supplying file included and omitted. Including it adds the dependency caller’s own callback obligation. A second omitted provider returns an interface containing a typed nil pointer whose method the application enters. |
-| GO-C | S1,T2 | Include every admitted build, with its versions, dependencies, filename constraints, tags, cgo mode, and package identity. | `go/types` validates the initial fixed fixture input. The audit compares two compiler-selected inventories under complementary build tags. A constrained generic call also exercises two concrete receiver types. The snapshot suite checks Linux and Windows file inventories and a direct imported-package fixture. The expanded audit checks CGO_ENABLED both ways and compiles two OS/architecture filename selections. General build coverage remains open. |
-| GO-P | S5 | Preserve interpreted candidates and coverage through commit, snapshots, caches, incremental edits, merge, and concurrency/spill modes. | The snapshot suite exercises spill, cache, incremental edits, merge and reload. The merge regression requires each caller to retain its implementation when input IDs collide. A Go-specific incremental edit adds an uninstantiated pointer receiver and checks old and new required paths in both revised graphs. |
+| Upstream obligation | rgctl evidence and remaining work |
+| --- | --- |
+| GO-I | `crates/rgctl-lang-go/src/dispatch.rs` derives per-file method sets and structural Implements; global, non-struct, and identity completeness remain unproved. The independent oracle audits basic, pointer, uninstantiated, promoted, named non-struct, and split-file examples. |
+| GO-F | Shared lexical callable helpers prove selected bindings; indirect calls are not a complete candidate graph. The audit checks parameters, returns, map and field storage, channel receipt, method values and rebinding of a captured function. |
+| GO-R | Reflection tags and source calls do not supply these rules. The audit checks name and index selection, an unobserved legal name, CallSlice, MakeFunc, and reflected field updates followed by Interface and invocation. |
+| GO-A | Fixtures cover package variable initialization, distinct init declarations, go/defer, recovered reflection failure, iterator yield and a timer firing a local callback registry. |
+| GO-B | The audit runs the same program with the supplying file included and omitted. Including it adds the dependency caller’s own callback obligation. A second omitted provider returns an interface containing a typed nil pointer whose method the application enters. |
+| GO-C | `go/types` validates the initial fixed fixture input. The audit compares two compiler-selected inventories under complementary build tags. A constrained generic call also exercises two concrete receiver types. The snapshot suite checks Linux and Windows file inventories and a direct imported-package fixture. The expanded audit checks CGO_ENABLED both ways and compiles two OS/architecture filename selections. General build coverage remains open. |
+| GO-P | The snapshot suite exercises spill, cache, incremental edits, merge and reload. The merge regression requires each caller to retain its implementation when input IDs collide. A Go-specific incremental edit adds an uninstantiated pointer receiver and checks old and new required paths in both revised graphs. |
 
 GO-F/R may conservatively include every compatible known callable instead of
 solving exact value flow. Unknown names/types widen candidates or leave coverage
@@ -117,7 +64,7 @@ unresolved. Candidate sets belong to combined analysis. Exact allocation filteri
 The conformance test compares three sources of evidence.
 
 1. The Go type checker enumerates conformers and method selections. A checked-in
-   [fixture manifest](../../../tests/fixtures/runtime_reachability/go/expectations.json)
+   [fixture manifest](../../../tests/conformance/cpg-conformance/corpora/go/expectations.json)
    pins the expected conformers and terminal bodies for every fixture contract,
    including uninstantiated conformers and contracts the fixture never invokes.
 2. The manifest names the invoking body and either its contract or its explicit
@@ -238,7 +185,7 @@ registrations, and extraction limits still need universal arguments. The
 reflection cases pin finite target sets for particular receivers and storage.
 A language rule must also cover other in-boundary receivers at the same site.
 [Go reflection operations](https://pkg.go.dev/reflect).
-[Graph transformation coverage](../runtime-reachability.md#5-conformance-evidence).
+[Graph transformation coverage](../runtime-reachability.md#conformance-evidence).
 
 These are unproved obligations, not silent exceptions to a certified Go language.
 The preservation fixes apply to repository merge and to source-root handling

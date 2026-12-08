@@ -1,5 +1,5 @@
 //! Proof-derived inclusion audit; no passing fixture certifies a language.
-#[path = "../support/reachability_contract.rs"]
+#[path = "../conformance/cpg-conformance/runner/reachability.rs"]
 mod contract;
 #[path = "../support/go_reachability_obligations.rs"]
 mod go_obligations;
@@ -338,7 +338,15 @@ impl View {
     }
 }
 
+fn conformance_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/conformance/cpg-conformance")
+}
+
 fn fixture_root() -> PathBuf {
+    conformance_root().join("corpora/go")
+}
+
+fn regression_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/runtime_reachability/go")
 }
 
@@ -382,14 +390,20 @@ fn configured_pipeline(threads: usize, cache: bool) -> ProcessingPipeline {
 
 fn fixture_expectations() -> BTreeMap<String, Fixture> {
     serde_json::from_str(include_str!(
-        "../fixtures/runtime_reachability/go/expectations.json"
+        "../conformance/cpg-conformance/corpora/go/expectations.json"
     ))
     .expect("Go fixture expectations")
 }
 
 fn copy_fixture(directory: &str) -> TempDir {
     let repo = TempDir::new().expect("fixture repository");
-    let source = fixture_root().join(directory);
+    let root = match directory.split('/').next() {
+        Some("witnesses" | "review_structural" | "review_procedural" | "review_lifecycle") => {
+            regression_root()
+        }
+        _ => fixture_root(),
+    };
+    let source = root.join(directory);
     for entry in walkdir::WalkDir::new(&source).min_depth(1) {
         let entry = entry.expect("fixture source entry");
         let to = repo
@@ -532,7 +546,7 @@ fn go_review_structural_and_lifecycle_fixtures_execute_the_expected_body() {
         );
     }
 
-    for entry in fs::read_dir(fixture_root().join("review_structural")).unwrap() {
+    for entry in fs::read_dir(regression_root().join("review_structural")).unwrap() {
         let entry = entry.unwrap();
         let path = entry.path();
         match entry.file_name().to_str().unwrap() {
@@ -547,7 +561,7 @@ fn go_review_structural_and_lifecycle_fixtures_execute_the_expected_body() {
             _ => execute(&path, "", "true"),
         }
     }
-    let lifecycle = fixture_root().join("review_lifecycle");
+    let lifecycle = regression_root().join("review_lifecycle");
     execute(&lifecycle.join("cross_module/app"), "", "M\nExported");
     execute(&lifecycle.join("new_import"), "", "entered M");
     let tagged = lifecycle.join("tagged_merge/app");
@@ -563,34 +577,45 @@ fn audit() -> Vec<FixtureReport> {
             .arg("build")
             .arg("-o")
             .arg(&oracle)
-            .arg(fixture_root().join("oracle/main.go")),
+            .arg(conformance_root().join("toolchains/go/oracle/main.go")),
     );
     let cases = fixture_expectations();
-    let fixture_dirs: BTreeSet<_> = fs::read_dir(fixture_root())
-        .unwrap()
-        .map(|entry| entry.expect("fixture entry"))
-        .filter(|e| e.path().is_dir() && e.file_name() != "oracle")
-        .map(|e| e.file_name().into_string().expect("fixture directory name"))
-        .collect();
+    let directories = |root: PathBuf| -> BTreeSet<String> {
+        fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.expect("fixture entry"))
+            .filter(|entry| entry.path().is_dir())
+            .map(|entry| {
+                entry
+                    .file_name()
+                    .into_string()
+                    .expect("fixture directory name")
+            })
+            .collect()
+    };
     assert_eq!(
-        fixture_dirs,
+        directories(fixture_root()),
         cases
             .iter()
-            .map(|(case, f)| f.directory.as_ref().unwrap_or(case).clone())
-            .chain(
-                [
-                    "witnesses",
-                    "review_structural",
-                    "review_procedural",
-                    "review_lifecycle"
-                ]
-                .map(str::to_owned)
-            )
+            .map(|(name, f)| f.directory.as_ref().unwrap_or(name).clone())
             .collect(),
-        "unaudited fixture directory"
+        "unaudited portable fixture directory"
+    );
+    assert_eq!(
+        directories(regression_root()),
+        [
+            "witnesses",
+            "review_structural",
+            "review_procedural",
+            "review_lifecycle"
+        ]
+        .map(str::to_owned)
+        .into_iter()
+        .collect(),
+        "unaudited rgctl regression directory"
     );
     // The call-site witness suite executes these independent programs directly.
-    let witness_dirs: BTreeSet<_> = fs::read_dir(fixture_root().join("witnesses"))
+    let witness_dirs: BTreeSet<_> = fs::read_dir(regression_root().join("witnesses"))
         .unwrap()
         .map(|e| e.unwrap().file_name().into_string().unwrap())
         .collect();

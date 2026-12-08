@@ -639,7 +639,7 @@ mod witnesses {
                     "{case}"
                 );
             }
-            let fixtures = super::super::super::fixture_root().join("witnesses/review");
+            let fixtures = super::super::super::regression_root().join("witnesses/review");
             assert_eq!(
                 cases,
                 fs::read_dir(fixtures)
