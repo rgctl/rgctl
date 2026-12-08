@@ -44,7 +44,9 @@ fn procedural_capture_keeps_lexical_binding_when_package_name_matches() {
 
 #[test]
 fn procedural_implicit_pointer_receiver_invalidates_function_cell() {
-    procedure_candidate("implicit_receiver", "Invoke", "f(1,2,3)", "B", true);
+    for closed in [false, true] {
+        procedure_candidate("implicit_receiver", "Invoke", "f(1,2,3)", "B", closed);
+    }
 }
 
 #[test]
