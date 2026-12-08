@@ -423,6 +423,33 @@ fn go_signature_uses_the_imported_package_declaration_as_its_default_qualifier()
             );
         }
     };
+    // GOPATH may contain several source roots. The second root in this list
+    // supplies both packages and contains no module manifest.
+    let roots = tempfile::tempdir().unwrap();
+    let gopath = roots.path().join("admitted");
+    let src = gopath.join("src");
+    let caller = src.join("example.org/project");
+    let package = caller.join("dep/v2");
+    std::fs::create_dir_all(&package).unwrap();
+    for file in ["w.go", "token.go"] {
+        std::fs::copy(nested.join(file), package.join(file)).unwrap();
+    }
+    std::fs::copy(joint.path().join("main.go"), caller.join("main.go")).unwrap();
+    crate::command_output(
+        std::process::Command::new(env!("CARGO_BIN_EXE_rgctl"))
+            .current_dir(&src)
+            .env("GO111MODULE", "off")
+            .env(
+                "GOPATH",
+                std::env::join_paths([roots.path().join("empty"), gopath]).unwrap(),
+            )
+            .args(["discover", ".", "-l", "go", "--with-cfg"]),
+    );
+    assert_eq!(
+        structural_witness(&src, "W.M"),
+        (true, true),
+        "Go path source roots"
+    );
     calls(joint.path());
     calls(merged.path());
     let memberships = |root: &std::path::Path| structural_witness(root, "W.M");
