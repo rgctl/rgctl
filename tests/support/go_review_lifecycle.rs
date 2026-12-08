@@ -297,7 +297,8 @@ fn incremental_go_marker_contract_and_new_concrete_type_match_cold_discovery() {
         let concrete = path.join("worker/worker.go");
         let marker = "package api\ntype I interface{}\ntype Numeric interface{~int}\n";
         let worker = "package worker\ntype W struct{}\n";
-        let method = "package api\ntype I interface{M()}\ntype Numeric interface{~int}\n";
+        let method =
+            "package api\ntype I interface{M /* selector */ ()}\ntype Numeric interface{~int}\n";
         std::fs::write(&contract, if change_contract { method } else { marker }).unwrap();
         std::fs::write(
             &concrete,
@@ -331,5 +332,27 @@ fn incremental_go_marker_contract_and_new_concrete_type_match_cold_discovery() {
         std::fs::write(&contract, method).unwrap();
         discover_lifecycle(path, &["--files", "api/api.go"]);
         assert_eq!(memberships(), (false, false));
+        if change_contract {
+            // A method declaration remains a method when the receiver starts on
+            // the next line. Move the same conformance into and out of scope
+            // from both ends, without a source import between these packages.
+            std::fs::write(
+                &concrete,
+                format!("{worker}func /* receiver */\n(W) M() {{}}\n"),
+            )
+            .unwrap();
+            discover_lifecycle(path, &["--files", "worker/worker.go"]);
+            let added_method = structural_witness(path, "W.M");
+            std::fs::write(&contract, method.replace("M /* selector */", "Missing")).unwrap();
+            discover_lifecycle(path, &["--files", "api/api.go"]);
+            std::fs::write(&contract, method).unwrap();
+            discover_lifecycle(path, &["--files", "api/api.go"]);
+            let added_contract = structural_witness(path, "W.M");
+            std::fs::remove_dir_all(path.join(".rgctl")).unwrap();
+            discover_lifecycle(path, &[]);
+            let cold = structural_witness(path, "W.M");
+            assert_eq!(cold, (true, true));
+            assert_eq!((added_method, added_contract), (cold, cold));
+        }
     }
 }
