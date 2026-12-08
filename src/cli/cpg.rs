@@ -6,6 +6,7 @@ use super::inspect::{self, InspectArgs, suggest_function_names};
 use super::markup::markup_context_unsupported;
 use super::slice::{self, SliceArgs, normalize_function_selector};
 use anyhow::Result;
+use rgctl_analysis::go_reachability::{GoReachability, GoReachabilityResult};
 use rgctl_analysis::{
     AstSkeletonArchive, CpgExportFormat, CpgExportScope, CpgFlowsArgs, MutationQuery,
     SliceDirection as AnalysisSliceDirection, cpg_calls, cpg_flows, cpg_function, cpg_mutations,
@@ -15,9 +16,14 @@ use rgctl_error::SymbolCandidate;
 use rgctl_graph::backend::MemoryBackend;
 use rgctl_graph::schema::Node;
 use std::path::Path;
+use uuid::Uuid;
 
 pub enum CpgAction {
     Status,
+    Reachability {
+        from: Uuid,
+        to: Uuid,
+    },
     Function {
         symbol: String,
         file: Option<String>,
@@ -219,7 +225,9 @@ fn cpg_action_to_service(action: &CpgAction) -> rgctl_service::CpgArgs {
             direction: dir(direction),
             with_alias: *with_alias,
         },
-        CpgAction::Export { .. } => unreachable!("export stays on CLI path"),
+        CpgAction::Export { .. } | CpgAction::Reachability { .. } => {
+            unreachable!("action stays on CLI path")
+        }
     }
 }
 
@@ -244,7 +252,10 @@ fn action_needs_cli_symbol_resolve(action: &CpgAction) -> bool {
 pub fn run(ctx: &CliContext, action: CpgAction) -> Result<()> {
     // Service JSON path has no --file/--class/--line filters; use CLI resolve when present.
     if ctx.format == OutputFormat::Json
-        && !matches!(&action, CpgAction::Export { .. })
+        && !matches!(
+            &action,
+            CpgAction::Export { .. } | CpgAction::Reachability { .. }
+        )
         && !action_needs_cli_symbol_resolve(&action)
     {
         let svc = cpg_action_to_service(&action);
@@ -254,6 +265,7 @@ pub fn run(ctx: &CliContext, action: CpgAction) -> Result<()> {
     }
     match action {
         CpgAction::Status => run_status(ctx),
+        CpgAction::Reachability { from, to } => run_reachability(ctx, from, to),
         CpgAction::Function {
             symbol,
             file,
@@ -348,6 +360,27 @@ pub fn run(ctx: &CliContext, action: CpgAction) -> Result<()> {
             },
         ),
     }
+}
+
+fn run_reachability(ctx: &CliContext, from: Uuid, to: Uuid) -> Result<()> {
+    let result = GoReachability::open(&ctx.repo)?.map_or(GoReachabilityResult::Unknown, |query| {
+        query.assess(&[from], to)
+    });
+    let assessment = match result {
+        GoReachabilityResult::Candidate => "candidate",
+        GoReachabilityResult::Excluded => "excluded",
+        GoReachabilityResult::Unknown => "unknown",
+    };
+    if ctx.format == OutputFormat::Json {
+        return ctx.emit_json_value(&serde_json::json!({
+            "schema_version": 1,
+            "from": from,
+            "to": to,
+            "assessment": assessment,
+        }));
+    }
+    println!("{assessment}");
+    Ok(())
 }
 
 fn run_status(ctx: &CliContext) -> Result<()> {

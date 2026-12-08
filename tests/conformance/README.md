@@ -13,6 +13,10 @@ upstream obligations to rgctl tests. The fixtures in
 [the regression directory](../fixtures/runtime_reachability/go) exercise rgctl
 implementation details and retain their own expected results.
 
+The standalone repository runs its black-box Go reachability test by invoking
+the public `discover`, `find`, and `cpg reachability` commands on a built rgctl
+binary.
+
 ## Verify or update the pin
 
 Run these commands from the rgctl repository root. Set `upstream` to a local
