@@ -491,6 +491,88 @@ fn go_signature_uses_the_imported_package_declaration_as_its_default_qualifier()
             .collect();
         assert_eq!(winners, [true], "GOPATH should select {expected}");
     }
+    // Discover each root independently, then merge after removing all source.
+    // This time the preferred package arrives after its same-named alternative.
+    let consumer = tempfile::tempdir().unwrap();
+    std::fs::copy(caller.join("main.go"), consumer.path().join("main.go")).unwrap();
+    for root in [consumer.path(), package.as_path(), alternative.as_path()] {
+        crate::command_output(
+            std::process::Command::new(env!("CARGO_BIN_EXE_rgctl"))
+                .current_dir(root)
+                .env("GO111MODULE", "off")
+                .env(
+                    "GOPATH",
+                    std::env::join_paths([&other_root, original_root]).unwrap(),
+                )
+                .args(["discover", ".", "-l", "go", "--with-cfg"]),
+        );
+    }
+    std::fs::remove_file(consumer.path().join("main.go")).unwrap();
+    for root in [&package, &alternative] {
+        for file in ["w.go", "token.go"] {
+            std::fs::remove_file(root.join(file)).unwrap();
+        }
+    }
+    let merge = |inputs: &[&std::path::Path]| {
+        let out = tempfile::tempdir().unwrap();
+        crate::command_output(
+            std::process::Command::new(env!("CARGO_BIN_EXE_rgctl"))
+                .arg("merge")
+                .args(inputs)
+                .arg("--output-dir")
+                .arg(out.path()),
+        );
+        out
+    };
+    let winners = |root: &std::path::Path| {
+        use rgctl_graph::schema::EdgeType;
+        let view = crate::View::load(&root.join(".rgctl").join(rgctl_graph::SNAPSHOT_FILE));
+        let caller = view.endpoint("FromDirect", true).unwrap();
+        let contract = view.endpoint("I.M", true).unwrap();
+        let mut calls = Vec::new();
+        let mut methods = Vec::new();
+        let mut membership = Vec::new();
+        let iface = view.endpoint("I", false).unwrap();
+        for &(from, to, kind) in &view.edges {
+            let preferred = |id| {
+                view.nodes[&id]
+                    .file_path
+                    .as_deref()
+                    .unwrap()
+                    .contains("/other/src/")
+            };
+            if kind == EdgeType::Calls && from == caller && view.nodes[&to].name.as_str() == "B" {
+                calls.push(preferred(to));
+            } else if kind == EdgeType::Overrides
+                && to == contract
+                && view.nodes[&from].name.as_str() == "M"
+            {
+                methods.push(preferred(from));
+            } else if kind == EdgeType::Implements
+                && to == iface
+                && view.nodes[&from].name.as_str() == "W"
+            {
+                membership.push(preferred(from));
+            }
+        }
+        calls.sort_unstable();
+        methods.sort_unstable();
+        membership.sort_unstable();
+        (calls, methods, membership)
+    };
+    let direct = merge(&[consumer.path(), &package, &alternative]);
+    let partial = merge(&[consumer.path(), &package]);
+    let staged = merge(&[partial.path(), &alternative]);
+    let selected = (vec![true], vec![true], vec![true]);
+    assert_eq!(
+        (
+            winners(direct.path()),
+            winners(partial.path()),
+            winners(staged.path())
+        ),
+        (selected.clone(), (vec![], vec![], vec![]), selected),
+        "source-free calls, overrides and membership must follow the caller's selected GOPATH root"
+    );
     calls(joint.path());
     calls(merged.path());
     let memberships = |root: &std::path::Path| structural_witness(root, "W.M");
