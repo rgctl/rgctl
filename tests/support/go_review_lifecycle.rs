@@ -356,3 +356,55 @@ fn incremental_go_marker_contract_and_new_concrete_type_match_cold_discovery() {
         }
     }
 }
+
+#[test]
+fn go_signature_uses_the_imported_package_declaration_as_its_default_qualifier() {
+    let repos = crate::copy_fixture("review_lifecycle/cross_module");
+    let app = repos.path().join("app");
+    let dep = repos.path().join("dep");
+    std::fs::write(app.join("go.mod"),
+        "module example.org/project\n\ngo 1.23\nrequire example.org/project/dep/v2 v2.0.0\nreplace example.org/project/dep/v2 => ../dep\n").unwrap();
+    std::fs::write(
+        dep.join("go.mod"),
+        "module example.org/project/dep/v2\n\ngo 1.23\n",
+    )
+    .unwrap();
+    std::fs::write(app.join("main.go"), "package main\nimport \"example.org/project/dep/v2\"\ntype I interface{ M(paint.Token) }\nfunc main(){ var i I=paint.W{}; i.M(paint.Token{}) }\n").unwrap();
+    std::fs::write(
+        dep.join("w.go"),
+        "package paint\ntype W struct{}\nfunc(W) M(Token){}\n",
+    )
+    .unwrap();
+    std::fs::write(dep.join("token.go"), "package paint\ntype Token struct{}\n").unwrap();
+    let joint = tempfile::tempdir().unwrap();
+    let nested = joint.path().join("dep/v2");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(
+        joint.path().join("go.mod"),
+        "module example.org/project\n\ngo 1.23\n",
+    )
+    .unwrap();
+    for file in ["w.go", "token.go"] {
+        std::fs::copy(dep.join(file), nested.join(file)).unwrap();
+    }
+    std::fs::copy(app.join("main.go"), joint.path().join("main.go")).unwrap();
+    for root in [joint.path(), &app, &dep] {
+        discover_lifecycle(root, &["--with-cfg"]);
+    }
+    for (root, file) in [(&app, "main.go"), (&dep, "w.go"), (&dep, "token.go")] {
+        std::fs::remove_file(root.join(file)).unwrap();
+    }
+    let merged = tempfile::tempdir().unwrap();
+    crate::command_output(
+        std::process::Command::new(env!("CARGO_BIN_EXE_rgctl"))
+            .arg("merge")
+            .args([&app, &dep])
+            .arg("--output-dir")
+            .arg(merged.path()),
+    );
+    let memberships = |root: &std::path::Path| structural_witness(root, "W.M");
+    assert_eq!(
+        (memberships(joint.path()), memberships(merged.path())),
+        ((true, true), (true, true))
+    );
+}
