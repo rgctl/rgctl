@@ -1100,40 +1100,67 @@ impl GraphBuilder {
     }
 
     pub(super) fn go_alias_target(&self, file: u32, raw: &str) -> Option<Uuid> {
-        let anchor = self.file_str(file)?;
-        let ty = raw.trim_start_matches('*').split('[').next()?.trim();
-        let (files, name) = if let Some((alias, name)) = ty.split_once('.') {
-            let binding =
-                self.source_imports.get(&file)?.values().find(|b| {
-                    b.language.as_deref() == Some("go") && b.fact.local.as_ref() == alias
-                })?;
-            (self.import_target_files(anchor, binding), name)
-        } else {
-            let directory = Path::new(anchor).parent()?;
-            let files = self
-                .import_paths
-                .get(&format!("{}/", directory.display()))?;
-            (files.iter().copied().collect(), ty)
-        };
         let mut found = None;
-        for file in files {
+        for id in self.go_type_targets(file, raw, false) {
+            if found.is_some_and(|other| other != id) {
+                return None;
+            }
+            found = Some(id);
+        }
+        found
+    }
+
+    /// Keep all admitted build declarations of an import. A dot import exposes
+    /// only exported names in its declaring file.
+    pub(super) fn go_type_targets(&self, file: u32, raw: &str, dot: bool) -> SmallVec<[Uuid; 1]> {
+        let mut result = SmallVec::new();
+        let Some(anchor) = self.file_str(file) else {
+            return result;
+        };
+        let ty = raw
+            .trim_start_matches('*')
+            .split('[')
+            .next()
+            .unwrap_or(raw)
+            .trim();
+        let mut add = |file, name: &str| {
             if let Some(ids) = self
                 .import_callable_names
                 .get(&file)
                 .and_then(|m| m.get(name))
             {
-                for &id in ids
-                    .iter()
-                    .filter(|id| self.dispatch_type_kinds.contains_key(id))
-                {
-                    if found.is_some_and(|other| other != id) {
-                        return None;
+                for &id in ids {
+                    if self.dispatch_type_kinds.contains_key(&id) && !result.contains(&id) {
+                        result.push(id);
                     }
-                    found = Some(id);
                 }
             }
+        };
+        if dot || ty.contains('.') {
+            let (alias, name) = ty.split_once('.').unwrap_or((".", ty));
+            if dot && !name.starts_with(char::is_uppercase) {
+                return result;
+            }
+            for binding in self
+                .source_imports
+                .get(&file)
+                .into_iter()
+                .flat_map(|m| m.values())
+                .filter(|b| b.language.as_deref() == Some("go") && b.fact.local.as_ref() == alias)
+            {
+                for target in self.import_target_files(anchor, binding) {
+                    add(target, name);
+                }
+            }
+        } else if let Some(files) = Path::new(anchor)
+            .parent()
+            .and_then(|dir| self.import_paths.get(&format!("{}/", dir.display())))
+        {
+            for &target in files {
+                add(target, ty);
+            }
         }
-        found
+        result
     }
 
     fn import_target_files(&self, anchor: &str, binding: &RegisteredImport) -> SmallVec<[u32; 2]> {

@@ -35,6 +35,8 @@ pub struct ExportCandidate {
 /// Export indexes built across all input repositories.
 #[derive(Debug, Default)]
 pub struct CrossRepoExportIndex {
+    /// Portable Go module/package of each input source file, when known.
+    go_packages: FxHashMap<String, Box<str>>,
     /// Exact qualified-name → candidates.
     pub by_qualified: FxHashMap<String, Vec<(usize, Uuid)>>,
     /// Route qualified names (`route::METHOD /path`) → candidates.
@@ -224,6 +226,19 @@ fn namespace_node(mut node: Node, repo_name: &str) -> (Uuid, Node) {
     let old_id = node.id;
     node.properties
         .insert("repo_name".to_string(), repo_name.to_string());
+    if is_external_stub(&node) {
+        // External stubs have a reserved file sentinel. Namespace the input
+        // identity (including any prior merge) without inventing a source file.
+        node.file_path = Some("<external>".into());
+        node.id = deterministic_node_id_with_discriminator(
+            node.file_path.as_deref(),
+            node.name.as_str(),
+            node.node_type,
+            node.qualified_name.as_deref(),
+            Some(&format!("{repo_name}/{old_id}")),
+        );
+        return (old_id, node);
+    }
     if let Some(fp) = node.file_path.as_deref() {
         let namespaced = format!("{repo_name}/{fp}");
         node.file_path = Some(namespaced.clone().into());
@@ -260,7 +275,15 @@ impl CrossRepoExportIndex {
     pub fn build(nodes: &[Node], node_repo: &HashMap<Uuid, usize>, repo_names: &[String]) -> Self {
         let mut index = Self::default();
         for node in nodes {
-            if is_external_stub(node) || node.node_type == NodeType::File {
+            if node.node_type == NodeType::File {
+                if let Some(path) = node.file_path.as_deref()
+                    && let Some(package) = node.get_property("go_import_path")
+                {
+                    index.go_packages.insert(path.to_owned(), package.into());
+                }
+                continue;
+            }
+            if is_external_stub(node) {
                 continue;
             }
             let Some(&repo_idx) = node_repo.get(&node.id) else {
@@ -325,6 +348,39 @@ impl CrossRepoExportIndex {
     }
 
     fn resolve_parked(&self, rec: &ParkedRelationRecord, src_repo: usize) -> ResolveOutcome {
+        // A Go import identifies a package independent of clone basenames.
+        // Two modules can export the exact same package, type and file names.
+        if rec.from_file.ends_with(".go")
+            && matches!(
+                rec.relation_type,
+                RelationType::Extends | RelationType::Implements
+            )
+            && let Some(module) = rec.import_module_hint.as_deref()
+            && let Some(candidates) = self.by_name.get(simple_name(&rec.to_name))
+        {
+            let mut exact = smallvec::SmallVec::<[Uuid; 1]>::new();
+            let mut all_known = true;
+            for candidate in candidates.iter().filter(|c| {
+                c.repo_idx != src_repo
+                    && (node_type_compatible(rec.relation_type, c.node_type)
+                        || c.node_type == NodeType::TypeAlias)
+            }) {
+                match self.go_packages.get(&candidate.file_path) {
+                    Some(package) if package.as_ref() == module => exact.push(candidate.node_id),
+                    None => all_known = false,
+                    _ => {}
+                }
+            }
+            match exact.as_slice() {
+                [id] => return ResolveOutcome::Resolved(*id),
+                [] => {}
+                // Build-constrained source files may each declare the imported type.
+                _ => return ResolveOutcome::GoBuildAlternatives(exact),
+            }
+            if all_known {
+                return ResolveOutcome::Unresolved;
+            }
+        }
         // Tier 1 — exact cross-repo qualified hint.
         if let Some(hint) = rec.to_qualified_hint.as_deref()
             && let Some(cands) = self.by_qualified.get(hint)
@@ -478,9 +534,10 @@ impl ExportCandidate {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ResolveOutcome {
     Resolved(Uuid),
+    GoBuildAlternatives(smallvec::SmallVec<[Uuid; 1]>),
     Ambiguous,
     Unresolved,
 }
@@ -614,48 +671,61 @@ pub fn merge_repositories_with_remap(
         }
     }
 
-    for (src_repo, rec) in &parked_with_repo {
-        match export_index.resolve_parked(rec, *src_repo) {
-            ResolveOutcome::Resolved(target) => {
-                let edge_type = relation_type_to_edge_type(rec.relation_type);
-                if let Some(stub) = rec.stub_node_id {
-                    // Remove any existing `from -> stub` edges before inserting `from -> target`
-                    // so we never create duplicate `(from, target, edge_type)` edges.
-                    let before_len = merged_edges.len();
-                    merged_edges.retain(|e| {
-                        let drop_it = e.from == rec.from_node_id && e.to == stub;
-                        if drop_it {
-                            seen_edges.remove(&(e.from, e.to, e.edge_type));
-                        }
-                        !drop_it
-                    });
-                    let removed = before_len - merged_edges.len();
-                    if removed > 0 {
-                        stubs_rewired += 1;
-                        if let Some(deg) = stub_remaining_degree.get_mut(&stub) {
-                            *deg = deg.saturating_sub(removed);
-                            if *deg == 0 {
-                                stubs_to_prune.insert(stub);
-                            }
-                        } else {
-                            stubs_to_prune.insert(stub);
-                        }
-                    } else if stub_remaining_degree.get(&stub).copied().unwrap_or(0) == 0 {
+    let mut pending_go = Vec::new();
+    for (src_repo, mut rec) in parked_with_repo {
+        let targets = match export_index.resolve_parked(&rec, src_repo) {
+            ResolveOutcome::Resolved(target) => smallvec::smallvec![target],
+            ResolveOutcome::GoBuildAlternatives(targets) => targets,
+            ResolveOutcome::Ambiguous => {
+                ambiguous_skipped += 1;
+                continue;
+            }
+            ResolveOutcome::Unresolved => {
+                if rec.from_file.ends_with(".go") {
+                    // UUIDs were translated into this output snapshot's namespace.
+                    rec.from_file = format!("{}/{}", repo_names[src_repo], rec.from_file);
+                    pending_go.push(rec);
+                }
+                continue;
+            }
+        };
+        let edge_type = relation_type_to_edge_type(rec.relation_type);
+        if let Some(stub) = rec.stub_node_id {
+            // Remove any existing `from -> stub` edges before inserting `from -> target`
+            // so we never create duplicate `(from, target, edge_type)` edges.
+            let before_len = merged_edges.len();
+            merged_edges.retain(|e| {
+                let drop_it = e.from == rec.from_node_id && e.to == stub;
+                if drop_it {
+                    seen_edges.remove(&(e.from, e.to, e.edge_type));
+                }
+                !drop_it
+            });
+            let removed = before_len - merged_edges.len();
+            if removed > 0 {
+                stubs_rewired += 1;
+                if let Some(deg) = stub_remaining_degree.get_mut(&stub) {
+                    *deg = deg.saturating_sub(removed);
+                    if *deg == 0 {
                         stubs_to_prune.insert(stub);
                     }
+                } else {
+                    stubs_to_prune.insert(stub);
                 }
-
-                let edge = Edge::new(rec.from_node_id, target, edge_type)
-                    .with_property("cross_repo".into(), "true".into())
-                    .with_property("call_site_line".into(), rec.call_site_line.to_string());
-                let key = (edge.from, edge.to, edge.edge_type);
-                if seen_edges.insert(key) {
-                    merged_edges.push(edge);
-                    cross_repo_edges_resolved += 1;
-                }
+            } else if stub_remaining_degree.get(&stub).copied().unwrap_or(0) == 0 {
+                stubs_to_prune.insert(stub);
             }
-            ResolveOutcome::Ambiguous => ambiguous_skipped += 1,
-            ResolveOutcome::Unresolved => {}
+        }
+
+        for target in targets {
+            let edge = Edge::new(rec.from_node_id, target, edge_type)
+                .with_property("cross_repo".into(), "true".into())
+                .with_property("call_site_line".into(), rec.call_site_line.to_string());
+            let key = (edge.from, edge.to, edge.edge_type);
+            if seen_edges.insert(key) {
+                merged_edges.push(edge);
+                cross_repo_edges_resolved += 1;
+            }
         }
     }
 
@@ -673,6 +743,13 @@ pub fn merge_repositories_with_remap(
         }
     }
 
+    if repos.len() > 1 {
+        crate::GraphBuilder::compose_go_method_sets(
+            &merged_nodes,
+            &mut merged_edges,
+            &mut seen_edges,
+        );
+    }
     let mut backend = MemoryBackend::new();
     backend.insert_nodes_batch(merged_nodes)?;
     backend.insert_edges_batch(merged_edges)?;
@@ -681,6 +758,11 @@ pub fn merge_repositories_with_remap(
     std::fs::create_dir_all(&out_rgctl)?;
     let out_snap = out_rgctl.join(SNAPSHOT_FILE);
     write_columnar_from_backend(&backend, &out_snap)?;
+    let parked_path = out_rgctl.join(PARKED_RELATIONS_FILE);
+    if !pending_go.is_empty() || parked_path.exists() {
+        // Refresh the output sidecar even when the last outstanding import resolved.
+        crate::parked_relations::save_parked_relations(&parked_path, &pending_go)?;
+    }
 
     let total_nodes = backend.all_nodes()?.len();
     let total_edges = backend.all_edges()?.len();

@@ -39,6 +39,14 @@ impl GraphBuilder {
         node: SymbolNodeParts<'_>,
         file: u32,
     ) {
+        if node.node_type == NodeType::Interface
+            && let Some(n) = symbol
+                .override_identity_str()
+                .and_then(|s| s.strip_prefix("0goBasicEmbeds_"))
+                .and_then(|n| n.parse().ok())
+        {
+            self.override_resolver.add_go_empty_interface(node.id, n);
+        }
         let is_type = matches!(
             node.node_type,
             NodeType::Class
@@ -260,18 +268,84 @@ impl GraphBuilder {
         }
         let aliases =
             Self::go_signature_aliases(&self.go_aliases, &self.dispatch_type_names, &packages);
-        let mut imported = FxHashMap::default();
-        let mut nominal_type = |builder: &Self, file: u32, package: u32, name: &str| {
-            let id = if name.contains('.') {
-                *imported
-                    .entry((file, name.to_owned()))
-                    .or_insert_with(|| builder.go_alias_target(file, name))
+        let alias_by_id: FxHashMap<_, _> = self
+            .go_aliases
+            .iter()
+            .map(|(id, file, rhs)| (*id, (*file, rhs.as_ref())))
+            .collect();
+        for list in go_owners.values().filter(|ids| ids.len() > 1) {
+            if list
+                .iter()
+                .map(|id| self.symbol_files.get(id))
+                .any(|f| f != self.symbol_files.get(&list[0]))
+            {
+                for &id in list {
+                    self.override_resolver.add_go_conditional_type(id);
+                }
+            }
+        }
+        // The field belongs to this particular source declaration, including a local
+        // type shadowing a package type. Do not resolve its owner by simple name.
+        for (owner, file, ty) in std::mem::take(&mut self.go_embedded_fields) {
+            let name = ty
+                .trim_start_matches('*')
+                .split('[')
+                .next()
+                .unwrap_or(&ty)
+                .trim();
+            if let Some(ids) = packages.get(&file).and_then(|p| go_owners.get(&(*p, name))) {
+                for &base in ids {
+                    self.override_resolver.add_base(
+                        owner,
+                        base,
+                        rgctl_plugin_api::HeritageKind::Embedding,
+                    );
+                }
             } else {
-                go_owners
-                    .get(&(package, name))
-                    .and_then(|ids| ids.iter().min().copied())
+                for base in self.go_type_targets(file, name, !name.contains('.')) {
+                    self.override_resolver.add_base(
+                        owner,
+                        base,
+                        rgctl_plugin_api::HeritageKind::Embedding,
+                    );
+                }
+            }
+        }
+        let mut imported = FxHashMap::default();
+        let mut lookup = |builder: &Self, file: u32, name: &str| {
+            use super::go_values::TypeTarget;
+            let local_package = *packages.get(&file)?;
+            let leaf = name.rsplit('.').next()?;
+            let local = (!name.contains('.'))
+                .then(|| go_owners.get(&(local_package, name)))
+                .flatten();
+            let (package, defined) = if let Some(ids) = local {
+                (local_package, ids.iter().min().copied())
+            } else {
+                // A builtin or local predeclared name cannot be supplied by a dot import.
+                if !name.contains('.') && !name.starts_with(char::is_uppercase) {
+                    return None;
+                }
+                let id = (*imported.entry((file, name.to_owned())).or_insert_with(|| {
+                    builder
+                        .go_type_targets(file, name, !name.contains('.'))
+                        .into_iter()
+                        .min()
+                }))?;
+                let package = *packages.get(builder.symbol_files.get(&id)?)?;
+                (package, Some(id))
             };
-            id.map(|id| format!("0goType_{}", id.simple()))
+            match aliases
+                .get(&package)
+                .and_then(|a| a.get(leaf))
+                .map(Vec::as_slice)
+            {
+                Some([(decl_file, rhs)]) => Some(TypeTarget::Alias(*decl_file, rhs)),
+                Some(_) => Some(TypeTarget::Alternatives(format!(
+                    "0goAlias_{package}_{leaf}"
+                ))),
+                None => defined.map(TypeTarget::Defined),
+            }
         };
         for (&package, names) in &aliases {
             for (name, options) in names.iter().filter(|(_, options)| options.len() > 1) {
@@ -280,10 +354,8 @@ impl GraphBuilder {
                     .map(|&(file, rhs)| {
                         super::go_values::expand_signature_aliases(
                             rhs,
-                            Some(names),
-                            |f, n| nominal_type(self, f, package, n),
+                            |f, n| lookup(self, f, n),
                             file,
-                            package,
                             &[],
                         )
                         .map(String::into_boxed_str)
@@ -321,6 +393,19 @@ impl GraphBuilder {
                         .unwrap_or(OverrideConstraint::None)
                 }
             };
+            let mut alias_owner = owner;
+            let mut seen = FxHashSet::default();
+            while let Some(&(decl_file, rhs)) = alias_by_id.get(&alias_owner) {
+                if !seen.insert(alias_owner) {
+                    break;
+                }
+                let Some(base) = self.go_alias_target(decl_file, rhs) else {
+                    break;
+                };
+                self.override_resolver
+                    .add_go_alternative_owner(base, method.id);
+                alias_owner = base;
+            }
             if matches!(
                 self.node_types.get(&owner),
                 Some(
@@ -341,7 +426,7 @@ impl GraphBuilder {
                         .add_go_alternative_owner(alternative, method.id);
                 }
             }
-            if let Some(package) = package
+            if package.is_some()
                 && let Some(identity) = method.identity.as_ref()
             {
                 let parameters = self
@@ -351,10 +436,8 @@ impl GraphBuilder {
                     .unwrap_or_default();
                 if let Some(expanded) = super::go_values::expand_signature_aliases(
                     identity,
-                    aliases.get(&package),
-                    |file, name| nominal_type(self, file, package, name),
+                    |f, n| lookup(self, f, n),
                     method.file,
-                    package,
                     parameters,
                 ) {
                     self.override_resolver

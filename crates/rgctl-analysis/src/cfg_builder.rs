@@ -1382,7 +1382,10 @@ impl<'a> CfgBuilder<'a> {
             defined_vars,
             used_vars,
             is_decl,
-            self.language == "go" && node.kind() == "short_var_declaration",
+            self.language == "go"
+                && (node.kind() == "short_var_declaration"
+                    || (node.kind() == "receive_statement"
+                        && node.children(&mut node.walk()).any(|n| n.kind() == ":="))),
         );
         self.capture_local_writes(node, source, &defined_vars)?;
         let stmt = Statement {
@@ -5123,6 +5126,25 @@ impl<'a> CfgBuilder<'a> {
 
     /// Lower switch/select case bodies.
     fn visit_case_body(&mut self, case: Node, source: &[u8]) -> Result<()> {
+        if self.language == "go"
+            && case.kind() == "communication_case"
+            && let Some(communication) = case.child_by_field_name("communication")
+        {
+            // The selected send/receive is an executed statement before the
+            // case body. A receive can replace an existing local callable.
+            let declaration = communication
+                .children(&mut communication.walk())
+                .any(|n| n.kind() == ":=");
+            self.add_statement(
+                communication,
+                source,
+                if declaration {
+                    StatementKind::Declaration
+                } else {
+                    StatementKind::Expression
+                },
+            )?;
+        }
         if is_block_like(case.kind()) {
             self.visit_block(case, source)?;
             return Ok(());

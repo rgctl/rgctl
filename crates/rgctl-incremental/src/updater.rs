@@ -365,16 +365,17 @@ impl IncrementalUpdater {
         };
 
         let base = open_columnar_mmap(base_snapshot)?;
-        let extract_paths = self.expand_extract_paths_with_col(repo_root, &base, &changes)?;
+        let facts = Arc::new(FactsCache::load(repo_root));
+        let extractor = Extractor::new(Arc::clone(&self.registry))
+            .with_repo_root(repo_root)
+            .with_facts_cache(Arc::clone(&facts));
+        let extract_paths =
+            self.expand_extract_paths_with_col(repo_root, &base, &changes, &extractor)?;
         let paths_to_update: Vec<PathBuf> = extract_paths
             .iter()
             .map(|rel| resolve_path(repo_root, rel))
             .collect();
 
-        let facts = Arc::new(FactsCache::load(repo_root));
-        let extractor = Extractor::new(Arc::clone(&self.registry))
-            .with_repo_root(repo_root)
-            .with_facts_cache(Arc::clone(&facts));
         let spill_dir = work_root.join("spill_delta");
         if spill_dir.exists() {
             std::fs::remove_dir_all(&spill_dir)?;
@@ -572,7 +573,12 @@ impl IncrementalUpdater {
                 }
             };
         }
-        let extract_paths = self.expand_extract_paths_with_col(repo_root, &base, &changes)?;
+        let facts = Arc::new(FactsCache::load(repo_root));
+        let extractor = Extractor::new(Arc::clone(&self.registry))
+            .with_repo_root(repo_root)
+            .with_facts_cache(Arc::clone(&facts));
+        let extract_paths =
+            self.expand_extract_paths_with_col(repo_root, &base, &changes, &extractor)?;
 
         if let Some(files) = all_files
             && should_fallback_to_full_rebuild(extract_paths.len(), files.len())
@@ -606,10 +612,6 @@ impl IncrementalUpdater {
             .map(|rel| resolve_path(repo_root, rel))
             .collect();
 
-        let facts = Arc::new(FactsCache::load(repo_root));
-        let extractor = Extractor::new(Arc::clone(&self.registry))
-            .with_repo_root(repo_root)
-            .with_facts_cache(Arc::clone(&facts));
         let spill_dir = repo_root.join(".rgctl").join("spill_delta");
         if spill_dir.exists() {
             std::fs::remove_dir_all(&spill_dir)?;
@@ -731,8 +733,17 @@ impl IncrementalUpdater {
         };
 
         let edges_before = graph.edge_count();
-        let (context_paths, mut preserved_incoming) =
-            source_import_context_paths_in_memory(repo_root, graph, &changes)?;
+        let facts = Arc::new(FactsCache::load(repo_root));
+        let extractor = Extractor::new(Arc::clone(&self.registry))
+            .with_repo_root(repo_root)
+            .with_facts_cache(Arc::clone(&facts));
+        let (context_paths, mut preserved_incoming) = source_import_context_paths_in_memory(
+            repo_root,
+            graph,
+            &changes,
+            &extractor,
+            self.config.thread_count,
+        )?;
         let mut extract_paths = changes.extract_paths();
         extract_paths.extend(context_paths);
         extract_paths.sort();
@@ -765,10 +776,6 @@ impl IncrementalUpdater {
             pb.finish_with_message("rebuilding relations");
         }
 
-        let facts = Arc::new(FactsCache::load(repo_root));
-        let extractor = Extractor::new(Arc::clone(&self.registry))
-            .with_repo_root(repo_root)
-            .with_facts_cache(Arc::clone(&facts));
         let mut builder = GraphBuilder::new();
         builder.set_materialize_fields(Self::fields_enabled(repo_root));
         let (stream_stats, tails, _lossless_sidecars) = stream_into_graph(
@@ -839,6 +846,7 @@ impl IncrementalUpdater {
         repo_root: &Path,
         col: &ColumnarGraphMmap,
         changes: &ChangeSet,
+        extractor: &Extractor,
     ) -> Result<Vec<String>> {
         let mut paths = changes.extract_paths();
         let cascaded = if self.config.cascade_depth == 0 {
@@ -866,6 +874,8 @@ impl IncrementalUpdater {
             col,
             &paths,
             &removed_go_paths(changes),
+            extractor,
+            self.config.thread_count,
         )?);
         paths.sort();
         paths.dedup();
@@ -1067,6 +1077,8 @@ fn removed_go_paths(changes: &ChangeSet) -> Vec<&str> {
 #[derive(Default)]
 struct GoContext {
     packages: FxHashMap<PathBuf, usize>,
+    concrete_files: FxHashSet<usize>,
+    basic_interface_files: FxHashSet<usize>,
     selectors: FxHashMap<String, (bool, FxHashSet<usize>)>,
 }
 impl GoContext {
@@ -1096,31 +1108,107 @@ impl GoContext {
         }
     }
 
-    fn finish(mut self, context: &mut ImportContextFiles, seeds: &[String]) -> Result<()> {
+    fn finish(
+        mut self,
+        context: &mut ImportContextFiles,
+        seeds: &[String],
+        extractor: &Extractor,
+        thread_count: Option<usize>,
+    ) -> Result<()> {
+        let mut files = Vec::new();
         for seed in seeds.iter().filter(|s| s.ends_with(".go")) {
             let Some(file) = context.intern(seed) else {
                 continue;
             };
             self.package(context, file);
             let path = context.root.join(&context.files[file]);
-            if !path.is_file() {
-                continue;
+            if path.is_file() {
+                let physical = path.canonicalize()?;
+                if physical.starts_with(&context.root) {
+                    files.push((file, physical));
+                }
             }
-            let physical = path.canonicalize()?;
-            if !physical.starts_with(&context.root) {
-                continue;
+        }
+        // An added import has no Uses edge in the prior snapshot. Reuse the
+        // normal, cached extraction and resolve only admitted package directories.
+        // Drop per-file source and symbols on the worker before returning.
+        let updated = par_map(thread_count, &files, |(file, path)| -> Result<_> {
+            let extracted = extractor.extract_file(path)?;
+            let imports: FxHashSet<_> = extracted
+                .symbols
+                .iter()
+                .filter_map(|s| s.import_binding.as_ref()?.target_file.as_deref())
+                .filter_map(|path| {
+                    let dir = Path::new(path);
+                    let relative = dir
+                        .strip_prefix(&context.root)
+                        .or_else(|_| dir.strip_prefix(&context.logical_root))
+                        .ok()?;
+                    self.packages.get(relative).copied()
+                })
+                .collect();
+            let text = String::from_utf8_lossy(&extracted.source);
+            let mut declares_interface = false;
+            let mut selectors = FxHashSet::default();
+            for token in text.split(|c: char| c != '_' && !c.is_alphanumeric()) {
+                declares_interface |= token == "interface";
+                if self.selectors.contains_key(token) {
+                    selectors.insert(token.to_owned());
+                }
             }
-            let source = std::fs::read(physical)?;
-            let text = String::from_utf8_lossy(&source);
-            let tokens = || text.split(|c: char| c != '_' && !c.is_alphanumeric());
-            let may_declare_contract = tokens().any(|name| name == "interface");
-            for name in tokens() {
-                if let Some((contract, files)) = self.selectors.get_mut(name)
-                    && (*contract || may_declare_contract)
-                {
-                    *contract = true;
+            use rgctl_plugin_api::SymbolType;
+            let concrete = extracted.symbols.iter().any(|s| {
+                matches!(
+                    s.symbol_type,
+                    SymbolType::Struct | SymbolType::Class | SymbolType::TypeAlias
+                )
+            });
+            let basic = extracted.symbols.iter().any(|s| {
+                s.symbol_type == SymbolType::Interface
+                    && s.override_identity_str()
+                        .is_some_and(|s| s.starts_with("0goBasicEmbeds_"))
+            });
+            Ok((
+                *file,
+                imports,
+                declares_interface,
+                selectors,
+                concrete,
+                basic,
+            ))
+        });
+        let mut changed_concrete = None;
+        let mut changed_basic = None;
+        for changed in updated {
+            let (file, imports, declares_interface, names, concrete, basic) = changed?;
+            if concrete {
+                changed_concrete = Some(file);
+            }
+            if basic || self.basic_interface_files.contains(&file) {
+                changed_basic = Some(file);
+            }
+            for package in imports {
+                context.link(Some(file), Some(package));
+            }
+            for name in names {
+                if let Some((contract, files)) = self.selectors.get_mut(&name) {
+                    *contract |= declares_interface;
                     files.insert(file);
                 }
+            }
+        }
+        // A potentially methodless interface has no selector family. A changed
+        // concrete declaration needs the marker files; a changed marker needs
+        // the concrete declarations. All seeds participate in this same update,
+        // so connect one seed per direction rather than their Cartesian product.
+        if let Some(seed) = changed_basic {
+            for file in self.concrete_files {
+                context.link(Some(seed), Some(file));
+            }
+        }
+        if let Some(seed) = changed_concrete {
+            for file in self.basic_interface_files {
+                context.link(Some(seed), Some(file));
             }
         }
         for (contract, files) in self.selectors.into_values() {
@@ -1145,6 +1233,8 @@ fn source_import_context_paths(
     base: &ColumnarGraphMmap,
     seeds: &[String],
     removed_go: &[&str],
+    extractor: &Extractor,
+    thread_count: Option<usize>,
 ) -> Result<Vec<String>> {
     if seeds.is_empty() && removed_go.is_empty() {
         return Ok(Vec::new());
@@ -1221,6 +1311,18 @@ fn source_import_context_paths(
             {
                 match kind {
                     NodeType::File => index.package(&mut context, file),
+                    NodeType::Struct | NodeType::Class | NodeType::TypeAlias => {
+                        index.concrete_files.insert(file);
+                    }
+                    NodeType::Interface
+                        if base.node_property_starts_with(
+                            row,
+                            "override_identity",
+                            "0goBasicEmbeds_",
+                        )? =>
+                    {
+                        index.basic_interface_files.insert(file);
+                    }
                     NodeType::Function => index.method(
                         file,
                         base.node_name_str(row)?,
@@ -1233,6 +1335,15 @@ fn source_import_context_paths(
     }
     if let Some(csr) = base.csr() {
         for (row, is_import) in imports.into_iter().enumerate() {
+            // Changing an embedded type changes its downstream wrappers' method sets.
+            if go.is_some()
+                && let Some(owner) = owners[row]
+                && context.files[owner].ends_with(".go")
+            {
+                for &base in csr.out_neighbors_of_type(row as u32, EdgeType::Extends) {
+                    context.link(owners[base as usize], Some(owner));
+                }
+            }
             if is_import {
                 for &target in csr.out_neighbors_of_type(row as u32, EdgeType::Uses) {
                     context.link(owners[row], owners[target as usize]);
@@ -1241,6 +1352,13 @@ fn source_import_context_paths(
         }
     } else {
         base.for_each_edge_indexed(|from, to, kind| {
+            if kind == EdgeType::Extends
+                && go.is_some()
+                && let Some(owner) = owners[from as usize]
+                && context.files[owner].ends_with(".go")
+            {
+                context.link(owners[to as usize], Some(owner));
+            }
             if kind == EdgeType::Uses && imports[from as usize] {
                 context.link(owners[from as usize], owners[to as usize]);
             }
@@ -1248,7 +1366,7 @@ fn source_import_context_paths(
         })?;
     }
     if let Some(index) = go {
-        index.finish(&mut context, seeds)?;
+        index.finish(&mut context, seeds, extractor, thread_count)?;
     }
     Ok(context.reachable_paths(seeds, removed_go))
 }
@@ -1258,6 +1376,8 @@ fn source_import_context_paths_in_memory(
     repo_root: &Path,
     graph: &CodeGraph,
     changes: &ChangeSet,
+    extractor: &Extractor,
+    thread_count: Option<usize>,
 ) -> Result<(Vec<String>, Vec<Edge>)> {
     let mut context = ImportContextFiles::new(repo_root);
     let seeds = changes.extract_paths();
@@ -1273,6 +1393,16 @@ fn source_import_context_paths_in_memory(
             {
                 match node.node_type {
                     NodeType::File => index.package(&mut context, file),
+                    NodeType::Struct | NodeType::Class | NodeType::TypeAlias => {
+                        index.concrete_files.insert(file);
+                    }
+                    NodeType::Interface
+                        if node
+                            .get_property("override_identity")
+                            .is_some_and(|s| s.starts_with("0goBasicEmbeds_")) =>
+                    {
+                        index.basic_interface_files.insert(file);
+                    }
                     NodeType::Function => {
                         index.method(file, node.name.as_str(), node.signature.as_deref())
                     }
@@ -1286,6 +1416,13 @@ fn source_import_context_paths_in_memory(
         }
     })?;
     graph.backend().for_each_edge(|edge| {
+        if edge.edge_type == EdgeType::Extends
+            && go.is_some()
+            && let Some(&(Some(file), _)) = owners.get(&edge.from)
+            && context.files[file].ends_with(".go")
+        {
+            context.link(owners.get(&edge.to).and_then(|&(f, _)| f), Some(file));
+        }
         if edge.edge_type == EdgeType::Uses
             && let Some(&(source, true)) = owners.get(&edge.from)
         {
@@ -1293,7 +1430,7 @@ fn source_import_context_paths_in_memory(
         }
     })?;
     if let Some(index) = go {
-        index.finish(&mut context, &seeds)?;
+        index.finish(&mut context, &seeds, extractor, thread_count)?;
     }
     let paths = context.reachable_paths(&seeds, &removed_go);
     let selected: FxHashSet<_> = paths

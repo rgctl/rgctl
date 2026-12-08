@@ -9,15 +9,66 @@ use std::{
 };
 use tree_sitter::Node;
 
+// Go compares struct tags by their unquoted byte sequence.
+fn tag_bytes(literal: &str) -> Option<Vec<u8>> {
+    if let Some(raw) = literal.strip_prefix('`').and_then(|s| s.strip_suffix('`')) {
+        return Some(raw.bytes().filter(|&b| b != b'\r').collect());
+    }
+    let mut chars = literal.strip_prefix('"')?.strip_suffix('"')?.chars();
+    let mut bytes = Vec::new();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            bytes.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+            continue;
+        }
+        let escape = chars.next()?;
+        let byte = match escape {
+            'a' => 7,
+            'b' => 8,
+            'f' => 12,
+            'n' => 10,
+            'r' => 13,
+            't' => 9,
+            'v' => 11,
+            '\\' => b'\\',
+            '"' => b'"',
+            'x' | 'u' | 'U' | '0'..='7' => {
+                let (base, digits, mut value) = match escape {
+                    'x' => (16, 2, 0u32),
+                    'u' => (16, 4, 0),
+                    'U' => (16, 8, 0),
+                    _ => (8, 2, escape.to_digit(8)?),
+                };
+                for _ in 0..digits {
+                    value = value
+                        .checked_mul(base)?
+                        .checked_add(chars.next()?.to_digit(base)?)?;
+                }
+                if matches!(escape, 'u' | 'U') {
+                    bytes.extend_from_slice(
+                        char::from_u32(value)?.encode_utf8(&mut [0; 4]).as_bytes(),
+                    );
+                    continue;
+                }
+                u8::try_from(value).ok()?
+            }
+            _ => return None,
+        };
+        bytes.push(byte);
+    }
+    Some(bytes)
+}
+
 // Emit nested function types iteratively. Go function type identity ignores
 // parameter/result names and treats one result with or without parentheses alike.
-fn type_text(root: Node<'_>, source: &[u8]) -> String {
+pub(crate) fn type_text(root: Node<'_>, source: &[u8]) -> String {
     if root.child_count() == 0 {
         return root.utf8_text(source).unwrap_or_default().to_owned();
     }
     enum Part<'a> {
         Node(Node<'a>),
         Text(&'a str),
+        Tag(Node<'a>),
         StartList,
         EndParameter(usize),
         EndList,
@@ -27,8 +78,33 @@ fn type_text(root: Node<'_>, source: &[u8]) -> String {
     let mut out = String::new();
     // Render each parameter type once, even in func(a,b func(c,d ...)).
     let mut lists: Vec<(usize, Vec<(String, usize)>)> = Vec::new();
+    let budget = root
+        .end_byte()
+        .saturating_sub(root.start_byte())
+        .saturating_mul(8)
+        .max(65536);
+    let mut steps = 0usize;
     while let Some(part) = work.pop() {
+        steps += 1;
+        if steps > budget || out.len() > budget {
+            return "0goUnknownType".into();
+        }
         let node = match part {
+            Part::Tag(tag) => {
+                if let Some(bytes) = tag.utf8_text(source).ok().and_then(tag_bytes) {
+                    if !bytes.is_empty() {
+                        use std::fmt::Write;
+                        out.push('"');
+                        for byte in bytes {
+                            let _ = write!(out, "{byte:02x}");
+                        }
+                        out.push('"');
+                    }
+                } else {
+                    return "0goUnknownType".into();
+                }
+                continue;
+            }
             Part::Text(s) => {
                 out.push_str(s);
                 continue;
@@ -79,6 +155,57 @@ fn type_text(root: Node<'_>, source: &[u8]) -> String {
             Part::Node(n) => n,
         };
         match node.kind() {
+            "channel_type" => {
+                let direction = if node.child(0).is_some_and(|n| n.kind() == "<-") {
+                    "<-chan("
+                } else if node.child(1).is_some_and(|n| n.kind() == "<-") {
+                    "chan<-("
+                } else {
+                    "chan("
+                };
+                out.push_str(direction);
+                work.push(Part::Text(")"));
+                if let Some(ty) = node.child_by_field_name("value") {
+                    work.push(Part::Node(ty));
+                }
+            }
+            "struct_type" => {
+                out.push_str("struct{");
+                let mut fields = Vec::new();
+                if let Some(list) = node.named_child(0) {
+                    for field in list.named_children(&mut list.walk()) {
+                        let Some(ty) = field.child_by_field_name("type") else {
+                            continue;
+                        };
+                        let names: Vec<_> = field
+                            .children_by_field_name("name", &mut field.walk())
+                            .collect();
+                        let pointer = field.child(0).is_some_and(|c| c.kind() == "*");
+                        for name in names
+                            .iter()
+                            .copied()
+                            .map(Some)
+                            .chain(names.is_empty().then_some(None))
+                        {
+                            if let Some(name) = name {
+                                // A quoted field name is not a reference to a package type.
+                                fields.push(Part::Text("'"));
+                                fields.push(Part::Node(name));
+                                fields.push(Part::Text("':"));
+                            } else if pointer {
+                                fields.push(Part::Text("*"));
+                            }
+                            fields.push(Part::Node(ty));
+                            if let Some(tag) = field.child_by_field_name("tag") {
+                                fields.push(Part::Tag(tag));
+                            }
+                            fields.push(Part::Text(";"));
+                        }
+                    }
+                }
+                fields.push(Part::Text("}"));
+                work.extend(fields.into_iter().rev());
+            }
             "parenthesized_type" => {
                 if let Some(inner) = node.named_child(0) {
                     work.push(Part::Node(inner));
@@ -105,6 +232,14 @@ fn type_text(root: Node<'_>, source: &[u8]) -> String {
                 out.push(']');
             }
             "interface_type" => {
+                if node
+                    .named_children(&mut node.walk())
+                    .any(|m| !matches!(m.kind(), "method_elem" | "method_spec" | "comment"))
+                {
+                    // The embedded method set can come from a different file or module.
+                    out.push_str("0goEmbeddedInterface");
+                    continue;
+                }
                 out.push_str("interface{");
                 let mut parts = vec![Part::StartList];
                 for member in node

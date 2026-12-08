@@ -32,6 +32,8 @@ mod go_values;
 mod import_identity;
 #[path = "graph_builder_includes.rs"]
 mod includes;
+#[path = "graph_builder_merge_go.rs"]
+mod merge_go;
 
 fn is_puppet_class_relation(relation: &Relation) -> bool {
     matches!(
@@ -189,6 +191,7 @@ type GoBodiesAtOffset = SmallVec<[(Box<str>, Uuid); 1]>;
 #[derive(Default)]
 pub struct GraphBuilder {
     has_go_types: bool,
+    go_embedded_fields: Vec<(Uuid, u32, Box<str>)>,
     go_aliases: Vec<(Uuid, u32, Box<str>)>,
     go_body_offsets: FxHashMap<(u32, u32), GoBodiesAtOffset>,
     symbol_index: FxHashMap<(u32, Box<str>, NodeType), Uuid>,
@@ -742,6 +745,15 @@ impl GraphBuilder {
 
     /// Ensure a file node exists, optionally recording full-file content hash / blob ref.
     pub fn ensure_file_node_with_source(&mut self, path: &Path, source: Option<&[u8]>) -> Uuid {
+        self.ensure_source_file(path, source, None)
+    }
+
+    pub(crate) fn ensure_source_file(
+        &mut self,
+        path: &Path,
+        source: Option<&[u8]>,
+        go_import_path: Option<String>,
+    ) -> Uuid {
         let file_path = path.to_string_lossy().to_string();
         if let Some(id) = self.file_nodes.get(&file_path) {
             return *id;
@@ -749,6 +761,19 @@ impl GraphBuilder {
 
         let mut node =
             Node::new(NodeType::File, file_path.clone()).with_file_path(file_path.clone());
+        if file_path.ends_with(".go") {
+            if let Some(package) = self
+                .file_intern_map
+                .get(&file_path)
+                .and_then(|f| self.import_file_modules.get(f))
+            {
+                node.properties
+                    .insert("go_package".into(), package.to_string());
+            }
+            if let Some(import) = go_import_path {
+                node.properties.insert("go_import_path".into(), import);
+            }
+        }
         if let Some(bytes) = source {
             let content_hash = hash_bytes(bytes);
             node = node
@@ -1020,6 +1045,11 @@ impl GraphBuilder {
             prep,
             metrics.as_ref(),
         );
+        if symbol.language_str() == Some("go")
+            && let Some(sig) = owned_signature.as_deref()
+        {
+            merge_go::persist_go_signature(&mut node, sig);
+        }
         if self.spill.is_none() {
             let capability = dispatch::capability(symbol);
             if capability != rgctl_plugin_api::OverrideCapability::ALL {
@@ -1137,10 +1167,17 @@ impl GraphBuilder {
         file_intern: u32,
         owned_signature: Option<Box<rgctl_plugin_api::CallableSignature>>,
     ) {
+        if node_type == NodeType::Struct && symbol.location.file.ends_with(".go") {
+            self.go_embedded_fields.extend(
+                merge_go::embedded_selectors(symbol).map(|ty| (id, file_intern, ty.into())),
+            );
+        }
         if node_type == NodeType::TypeAlias
             && symbol.language_str() == Some("go")
             && symbol.dispatch_kind.is_none()
-            && let Some(rhs) = symbol.return_type.as_deref()
+            && let Some(rhs) = symbol
+                .override_identity_str()
+                .or(symbol.return_type.as_deref())
         {
             self.go_aliases.push((id, file_intern, rhs.into()));
         }
@@ -2936,6 +2973,14 @@ impl GraphBuilder {
     ///
     /// Call after inheritance relations are committed (end of pass 2).
     pub fn emit_mro_overrides(&mut self) {
+        self.visit_go_method_sets(Self::add_edge);
+        for (child, parent) in self.override_resolver.override_pairs() {
+            self.commit_edge(Edge::new(child, parent, EdgeType::Overrides));
+        }
+    }
+
+    // The visitor writes each match directly to the extraction or merge sink.
+    fn visit_go_method_sets(&mut self, mut emit: impl FnMut(&mut Self, Uuid, Uuid, EdgeType)) {
         self.resolve_go_aliases();
         self.prepare_dispatch();
         if self.has_go_types {
@@ -2955,16 +3000,13 @@ impl GraphBuilder {
                             .unwrap_or_default()
                     });
                     if let Some(methods) = matches {
-                        self.add_edge(owner, interface, EdgeType::Implements);
+                        emit(self, owner, interface, EdgeType::Implements);
                         for (implementation, contract) in methods {
-                            self.add_edge(implementation, contract, EdgeType::Overrides);
+                            emit(self, implementation, contract, EdgeType::Overrides);
                         }
                     }
                 }
             }
-        }
-        for (child, parent) in self.override_resolver.override_pairs() {
-            self.commit_edge(Edge::new(child, parent, EdgeType::Overrides));
         }
     }
 
@@ -4104,6 +4146,28 @@ pub(crate) fn build_node_from_symbol(
         node.labels.push("go_package_initializer".into());
     }
 
+    if node_type == NodeType::Struct && symbol.location.file.ends_with(".go") {
+        let mut fields = String::new();
+        for selector in merge_go::embedded_selectors(symbol) {
+            if !fields.is_empty() {
+                fields.push('\u{1f}');
+            }
+            fields.push_str(selector);
+        }
+        if !fields.is_empty() {
+            node.properties
+                .insert("go_embedded_selectors".into(), fields);
+        }
+    }
+    if symbol.language_str() == Some("go") {
+        if let Some(sig) = symbol.callable_signature.as_deref() {
+            merge_go::persist_go_signature(&mut node, sig);
+        }
+        if symbol.symbol_type == SymbolType::TypeAlias && symbol.dispatch_kind.is_some() {
+            node.properties
+                .insert("dispatch_kind".into(), "class".into());
+        }
+    }
     if let Some(qn) = canonical_symbol_qualified_name(symbol, qn_override) {
         node = node.with_qualified_name(qn);
     }

@@ -488,9 +488,24 @@ impl Extractor {
         }
         drop(path_lossy);
 
-        let file_id = builder.ensure_file_node_with_source(
+        let go_import_path = self
+            .go_module
+            .as_ref()
+            .zip(self.repo_root.as_ref())
+            .filter(|_| extraction.path.extension().is_some_and(|ext| ext == "go"))
+            .and_then(|(module, root)| {
+                let package = extraction.path.strip_prefix(root).ok()?.parent()?;
+                let relative = package.to_string_lossy().replace('\\', "/");
+                Some(if relative.is_empty() {
+                    module.to_string()
+                } else {
+                    format!("{module}/{relative}")
+                })
+            });
+        let file_id = builder.ensure_source_file(
             &extraction.path,
             (!extraction.source.is_empty()).then_some(extraction.source.as_slice()),
+            go_import_path,
         );
         builder.merge_content_blobs(&extraction.content_blobs);
 

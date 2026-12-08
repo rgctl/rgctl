@@ -73,6 +73,8 @@ pub struct OverrideResolver {
     // One Go method declaration can belong to several build-alternative receiver types.
     go_alternative_owners: Vec<(Uuid, Uuid)>,
     go_alias_contracts: HashMap<Uuid, Box<str>>,
+    go_empty_embeddings: HashMap<Uuid, usize>,
+    go_conditional_types: HashSet<Uuid>,
     go_build_aliases: HashMap<Box<str>, Vec<Box<str>>>,
     go_conditional_methods: HashMap<Uuid, usize>,
     go_conditions: HashMap<Box<str>, usize>,
@@ -124,6 +126,16 @@ impl OverrideResolver {
     /// Additional structural signature when the declaring package resolves a Go alias.
     pub fn add_go_alias_contract(&mut self, id: Uuid, identity: Box<str>) {
         self.go_alias_contracts.insert(id, identity);
+    }
+
+    /// Number of named interface embeddings to resolve before treating this basic interface as universal.
+    pub fn add_go_empty_interface(&mut self, id: Uuid, embeddings: usize) {
+        self.go_empty_embeddings.insert(id, embeddings);
+    }
+
+    /// This source declaration is one of several build alternatives for a package type.
+    pub fn add_go_conditional_type(&mut self, id: Uuid) {
+        self.go_conditional_types.insert(id);
     }
 
     /// Alternative underlying types for a package alias in a source union.

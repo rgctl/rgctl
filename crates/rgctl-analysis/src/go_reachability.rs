@@ -2,7 +2,7 @@
 //! Operand transfers select targets only when the receiving value is invoked.
 //! Build this index on demand. Arity groups stay shared throughout a traversal.
 use crate::cfg_pdg_archive::{CfgPdgArchiveMmap, CfgPdgRecord};
-use crate::local_value_flow::LocalValueFlow;
+use crate::local_value_flow::{LocalFlowDiagnostic, LocalValueFlow};
 use crate::operands::*;
 use rgctl_error::{Error, Result};
 use rgctl_graph::{
@@ -11,7 +11,20 @@ use rgctl_graph::{
 };
 use rustc_hash::{FxHashMap as Map, FxHashSet as Set};
 use std::path::Path;
+
 use uuid::Uuid;
+
+#[path = "go_contract_candidates.rs"]
+mod go_contract_candidates;
+
+// Local slot suffixes are CFG scope identities, not part of a Go identifier.
+// Exact string interning keeps mutation ownership independent of hash collisions.
+fn cell_name(name: &str, decl: &Declarations<'_>) -> u64 {
+    decl.cell_names
+        .get(name.split('#').next().unwrap_or(name))
+        .copied()
+        .unwrap_or(0)
+}
 
 #[derive(Clone, Copy, Debug, Hash, Eq, PartialEq)]
 enum Origin {
@@ -21,10 +34,14 @@ enum Origin {
     ContractArgument(Uuid, u32),
     Returned(Uuid),
     IndirectArgument(u32),
+    AllArguments(Uuid),
+    Captured(Uuid, u64),
+    Cell(Uuid, u64),
     ReflectCall,
     MakeFunc,
     MethodExpression(Uuid),
     Opaque,
+    NonCallable,
 }
 
 #[derive(Default)]
@@ -32,7 +49,6 @@ struct Resolution {
     opaque: bool,
     may_receive_yield: bool,
     reflect_call: bool,
-    make_func: bool,
 }
 
 #[derive(Debug)]
@@ -67,14 +83,16 @@ pub struct GoReachability {
     implemented_contracts: Map<Uuid, Vec<Uuid>>,
     supplies: Map<Origin, Set<Origin>>,
     indirect_arguments: Map<u32, Set<Origin>>,
-    function_values: Set<Uuid>,
+    receiver_methods: Set<Uuid>,
     sites: Map<Uuid, Vec<Site>>,
     arities: Map<u32, Vec<Uuid>>,
     flexible: Vec<Uuid>,
-    adapters: Vec<Origin>,
-    // Second arguments of indirect calls, indexed by their potential callee.
-    adapter_actuals: Map<Origin, Set<Origin>>,
-    opaque_ranges: Vec<Uuid>,
+    parents: Map<Uuid, Uuid>,
+    declared_cells: Set<(Uuid, u64)>,
+    mutated_cells: Set<(Uuid, u64)>,
+    escaped_cells: Vec<(Uuid, u64)>,
+    range_owners: Vec<Uuid>,
+    contract_candidates: go_contract_candidates::GoContractCandidates,
 }
 
 #[derive(Default)]
@@ -88,6 +106,9 @@ struct Declarations<'a> {
     package_variables: Set<&'a str>,
     methods: Map<(&'a str, &'a str), Vec<Uuid>>,
     initializers: Set<Uuid>,
+    parents: Map<Uuid, Uuid>,
+    with_children: Set<Uuid>,
+    cell_names: Map<String, u64>,
     references: Map<(Uuid, &'a str), Vec<Uuid>>,
     direct: Map<(Uuid, &'a str), Vec<Uuid>>,
 }
@@ -117,8 +138,12 @@ impl GoReachability {
         let col = base.columnar().ok_or_else(|| {
             Error::GraphError("Go reachability requires a columnar snapshot".into())
         })?;
-        let mut result = Self::default();
+        let mut result = Self {
+            contract_candidates: go_contract_candidates::GoContractCandidates::from_snapshot(col)?,
+            ..Self::default()
+        };
         let mut decl = Declarations::default();
+        let mut spans = Vec::new();
         for row in 0..col.node_count() {
             let kind = col.node_type_at(row)?;
             if kind == NodeType::CallableSet {
@@ -147,6 +172,9 @@ impl GoReachability {
             }
             let id = col.node_id_at(row)?;
             result.bodies.insert(id);
+            if let Some((start, end)) = col.node_byte_span(id)?.0 {
+                spans.push((file, start, std::cmp::Reverse(end), id));
+            }
             if kind == NodeType::Variable {
                 decl.package_variables.insert(name);
             }
@@ -180,6 +208,24 @@ impl GoReachability {
                 }
             }
         }
+        // Source nesting, rather than generated lambda labels, determines a
+        // captured cell's owner. Sort once and retain only the active interval stack.
+        spans.sort_unstable();
+        let mut parents: Vec<(&str, u32, Uuid)> = Vec::new();
+        for (file, start, std::cmp::Reverse(end), id) in spans {
+            while parents
+                .last()
+                .is_some_and(|&(f, e, _)| f != file || start >= e || end > e)
+            {
+                parents.pop();
+            }
+            if let Some(&(_, _, parent)) = parents.last() {
+                decl.parents.insert(id, parent);
+                decl.with_children.insert(parent);
+            }
+            parents.push((file, end, id));
+        }
+        result.parents.clone_from(&decl.parents);
         base.for_each_edge(|src, dst, ty| {
             if result.bodies.contains(&src) && result.bodies.contains(&dst) {
                 match ty {
@@ -195,7 +241,6 @@ impl GoReachability {
                         if let Some(&name) = decl.names.get(&dst)
                             && !decl.initializers.contains(&dst)
                         {
-                            result.function_values.insert(dst);
                             decl.references.entry((src, name)).or_default().push(dst);
                         }
                     }
@@ -261,27 +306,29 @@ impl GoReachability {
                         simple.insert(id, callees);
                     }
                 }
+                for name in &ops.names {
+                    let name = name.split('#').next().unwrap_or(name);
+                    let next = decl.cell_names.len() as u64 + 1;
+                    decl.cell_names.entry(name.to_owned()).or_insert(next);
+                }
                 result.add_record(id, &record, &decl);
-            } else if decl.names[&id] != "init" && !decl.initializers.contains(&id) {
+            } else if !decl.initializers.contains(&id) {
                 // Missing declaration arity may fit any unknown invocation.
                 result.flexible.push(id);
             }
         }
-        let mut supplied_make_func = false;
-        for value in result
-            .supplies
-            .values()
-            .flatten()
-            .chain(result.indirect_arguments.values().flatten())
-        {
-            supplied_make_func |= *value == Origin::MakeFunc;
-            if let Origin::Body(id) = value {
-                result.function_values.insert(*id);
-            }
-        }
-        for (callee, actuals) in std::mem::take(&mut result.adapter_actuals) {
-            if supplied_make_func && result.resolve(&[callee], &mut Set::default()).make_func {
-                result.adapters.extend(actuals);
+        // An escape in a closure changes the nearest declared captured cell,
+        // even though that closure has its own procedural operand record.
+        for (mut owner, name) in std::mem::take(&mut result.escaped_cells) {
+            loop {
+                if result.declared_cells.contains(&(owner, name)) {
+                    result.mutated_cells.insert((owner, name));
+                    break;
+                }
+                let Some(&parent) = result.parents.get(&owner) else {
+                    break;
+                };
+                owner = parent;
             }
         }
         result
@@ -293,14 +340,13 @@ impl GoReachability {
                     .then_some(id)
             }));
         // A range invocation supplies the enclosing loop body as the iterator's
-        // first (yield) argument. Unknown iterators share one continuation list.
+        // first (yield) argument. Opaque invocations share the continuation list.
         let mut yields = Vec::new();
         for (&owner, sites) in &result.sites {
             for site in sites.iter().filter(|s| s.range) {
+                result.range_owners.push(owner);
                 let mut iterators = Set::default();
-                if result.resolve(&site.origins, &mut iterators).opaque {
-                    result.opaque_ranges.push(owner);
-                }
+                result.resolve(&site.origins, &mut iterators);
                 yields.extend(iterators.into_iter().map(|iter| (iter, owner)));
             }
         }
@@ -316,7 +362,12 @@ impl GoReachability {
 
     fn add_record(&mut self, id: Uuid, record: &CfgPdgRecord, decl: &Declarations<'_>) {
         let ops = &record.cfg.operands;
-        if decl.names[&id] != "init" && !decl.initializers.contains(&id) {
+        if ops.receiver_convention == ReceiverConvention::Explicit {
+            self.receiver_methods.insert(id);
+        }
+        if !(ops.go_package_function && decl.names[&id] == "init")
+            && !decl.initializers.contains(&id)
+        {
             let n = ops
                 .formals
                 .iter()
@@ -335,18 +386,75 @@ impl GoReachability {
                 }
             }
         }
+        let flow = LocalValueFlow::build(&record.cfg, &record.pdg, Default::default());
         let mut inputs: Map<ExpressionId, Vec<ExpressionId>> = Map::default();
-        for transfer in
-            LocalValueFlow::build(&record.cfg, &record.pdg, Default::default()).transfers
-        {
+        for transfer in flow.transfers {
             inputs.entry(transfer.to).or_default().push(transfer.from);
+        }
+        let mut uncertain = Set::default();
+        let mut partial = false;
+        for diagnostic in flow.diagnostics {
+            match diagnostic {
+                LocalFlowDiagnostic::UnmodeledWrite(value)
+                | LocalFlowDiagnostic::AmbiguousOccurrence(value)
+                | LocalFlowDiagnostic::IntraStatementWrites(value) => {
+                    uncertain.insert(value);
+                }
+                LocalFlowDiagnostic::InvalidReference
+                | LocalFlowDiagnostic::IncompatiblePdg
+                | LocalFlowDiagnostic::LimitReached => partial = true,
+                // Ordinary references to declarations are not local definitions.
+                LocalFlowDiagnostic::UnboundRead(_) | LocalFlowDiagnostic::PartialOperands => {}
+            }
+        }
+        let mut locals = Set::default();
+        for write in &ops.local_writes {
+            let Some(name) = ops
+                .local_slots
+                .get(write.slot.0 as usize)
+                .and_then(|&n| ops.operand_name(n))
+            else {
+                continue;
+            };
+            let name = cell_name(name, decl);
+            locals.insert(name);
+            self.declared_cells.insert((id, name));
+            if decl.with_children.contains(&id) {
+                // Captured cells can change between creation and invocation.
+                // Preserve parameter identity for iterator continuations; other
+                // cells conservatively retain unknown values until a cell solver
+                // can prove their complete lifetime value set.
+                let origin = write
+                    .value
+                    .and_then(|v| ops.expressions.get(v.0 as usize))
+                    .and_then(|v| match v.kind {
+                        ExpressionKind::Formal(f) => ops.formals.get(f.0 as usize),
+                        _ => None,
+                    })
+                    .and_then(|f| match f.kind {
+                        FormalKind::Positional(n) => Some(Origin::Formal(id, n)),
+                        _ => None,
+                    })
+                    .unwrap_or(Origin::Opaque);
+                self.supplies
+                    .entry(Origin::Captured(id, name))
+                    .or_default()
+                    .insert(origin);
+            }
+        }
+        for &name in &ops.go_address_taken {
+            if let Some(name) = ops.operand_name(name) {
+                self.escaped_cells.push((id, cell_name(name, decl)));
+            }
         }
         let proc = Procedure {
             id,
             ops,
             decl,
             inputs,
-            address_taken: ops.go_address_taken.iter().copied().collect(),
+            locals,
+            uncertain,
+            partial,
         };
         for ret in &ops.returns {
             // A bare Go return reads its named result slots. Their final values
@@ -367,8 +475,18 @@ impl GoReachability {
         for call in &ops.calls {
             let args = call.arguments.slice(&ops.arguments).unwrap_or_default();
             let name = proc.name(call.callee);
+            let member = matches!(
+                ops.expressions[call.callee.0 as usize].kind,
+                ExpressionKind::Member(_)
+            );
             let static_targets = name
-                .filter(|_| !proc.inputs.contains_key(&call.callee))
+                .filter(|_| {
+                    !member
+                        && !proc.inputs.contains_key(&call.callee)
+                        && !proc
+                            .locals
+                            .contains(&cell_name(name.unwrap_or_default(), decl))
+                })
                 .and_then(|n| decl.direct.get(&(id, n)));
             // A local function value can supply arguments to the same formal
             // as a direct call. Keep both incoming value flows.
@@ -377,13 +495,30 @@ impl GoReachability {
             } else {
                 Vec::new()
             };
-            let targets = static_targets.into_iter().flatten().copied().chain(
-                value_targets.iter().filter_map(|origin| match origin {
+            let member_targets = member
+                .then(|| name.and_then(|n| decl.direct.get(&(id, n))))
+                .flatten();
+            let targets = static_targets
+                .into_iter()
+                .chain(member_targets)
+                .flatten()
+                .copied()
+                .chain(value_targets.iter().filter_map(|origin| match origin {
                     Origin::Body(target) => Some(*target),
                     _ => None,
-                }),
-            );
+                }));
+            let tuple = args.len() == 1
+                && matches!(
+                    ops.expressions[args[0].value.0 as usize].kind,
+                    ExpressionKind::CallResult(_)
+                );
             for target in targets {
+                if tuple {
+                    self.supplies
+                        .entry(Origin::AllArguments(target))
+                        .or_default()
+                        .extend(proc.origins(args[0].value));
+                }
                 for (index, arg) in args.iter().enumerate() {
                     self.supplies
                         .entry(Origin::Formal(target, index as u32))
@@ -393,6 +528,12 @@ impl GoReachability {
             }
             for origin in &value_targets {
                 if let Origin::MethodExpression(target) = origin {
+                    if tuple {
+                        self.supplies
+                            .entry(Origin::AllArguments(*target))
+                            .or_default()
+                            .extend(proc.origins(args[0].value));
+                    }
                     for (index, arg) in args.iter().skip(1).enumerate() {
                         self.supplies
                             .entry(Origin::Formal(*target, index as u32))
@@ -401,10 +542,6 @@ impl GoReachability {
                     }
                 }
             }
-            let member = matches!(
-                ops.expressions[call.callee.0 as usize].kind,
-                ExpressionKind::Member(_)
-            );
             let package = call
                 .receiver
                 .filter(|_| !proc.local_receiver(call))
@@ -412,24 +549,6 @@ impl GoReachability {
                     proc.name(r)
                         .and_then(|alias| decl.imports.get(&(decl.files[&id], alias)).copied())
                 });
-            let dot_reflect = call.receiver.is_none()
-                && decl.dot_reflect.contains(decl.files[&id])
-                && !proc.inputs.contains_key(&call.callee);
-            if ((package == Some("reflect") || dot_reflect) && name == Some("MakeFunc")
-                || value_targets.contains(&Origin::MakeFunc))
-                && let Some(arg) = args.get(1)
-            {
-                self.adapters.extend(proc.origins(arg.value));
-            } else if let Some(arg) = args.get(1) {
-                for &origin in &value_targets {
-                    if matches!(origin, Origin::Formal(..) | Origin::Returned(_)) {
-                        self.adapter_actuals
-                            .entry(origin)
-                            .or_default()
-                            .extend(proc.origins(arg.value));
-                    }
-                }
-            }
             let reflect = (member && matches!(name, Some("Call" | "CallSlice")))
                 || value_targets.contains(&Origin::ReflectCall);
             let package_variable =
@@ -439,10 +558,17 @@ impl GoReachability {
             }
             // A returned or supplied callee can resolve after its caller's archive
             // record. Share actuals by position across such indirect calls.
-            // Only procedures observed as function values consult these supplies.
+            // Apply these shared supplies lazily: an opaque callable can select
+            // an included body even when no References edge names that body.
             if value_targets.is_empty()
                 || value_targets.iter().any(|o| !matches!(o, Origin::Body(_)))
             {
+                if tuple {
+                    self.indirect_arguments
+                        .entry(u32::MAX)
+                        .or_default()
+                        .extend(proc.origins(args[0].value));
+                }
                 for (index, arg) in args.iter().enumerate() {
                     self.indirect_arguments
                         .entry(index as u32)
@@ -501,15 +627,35 @@ impl GoReachability {
                     found = true;
                 }
                 Origin::Opaque => resolved.opaque = true,
+                Origin::NonCallable => found = true,
                 Origin::ReflectCall => {
                     resolved.opaque = true;
                     resolved.reflect_call = true;
                 }
                 Origin::MakeFunc => {
                     resolved.opaque = true;
-                    resolved.make_func = true;
+                }
+                Origin::Cell(body, name) => {
+                    resolved.opaque |= self.mutated_cells.contains(&(body, name))
+                }
+                Origin::Captured(body, name) => {
+                    if let Some(values) = self.supplies.get(&origin) {
+                        pending.extend(values);
+                    } else if let Some(&parent) = self.parents.get(&body) {
+                        pending.push(Origin::Captured(parent, name));
+                    } else {
+                        resolved.opaque = true;
+                    }
+                }
+                Origin::AllArguments(_) => {
+                    if let Some(actuals) = self.supplies.get(&origin) {
+                        pending.extend(actuals);
+                    }
                 }
                 Origin::IndirectArgument(index) => {
+                    if let Some(actuals) = self.indirect_arguments.get(&u32::MAX) {
+                        pending.extend(actuals);
+                    }
                     if let Some(actuals) = self.indirect_arguments.get(&index) {
                         pending.extend(actuals);
                     }
@@ -524,9 +670,21 @@ impl GoReachability {
                                 .map(|&id| Origin::ContractArgument(id, position)),
                         );
                     }
-                    if self.function_values.contains(&body) {
-                        pending.push(Origin::IndirectArgument(position));
+                    pending.extend(
+                        self.contract_candidates
+                            .contracts_for(body)
+                            .iter()
+                            .map(|&id| Origin::ContractArgument(id, position)),
+                    );
+                    pending.push(Origin::IndirectArgument(position));
+                    if self.receiver_methods.contains(&body) {
+                        // Unknown selections can be bound method values or
+                        // method expressions carrying an explicit receiver.
+                        if let Some(index) = position.checked_add(1) {
+                            pending.push(Origin::IndirectArgument(index));
+                        }
                     }
+                    pending.push(Origin::AllArguments(body));
                     if let Some(actuals) = self.supplies.get(&Origin::Formal(body, position)) {
                         pending.extend(actuals);
                     } else if matches!(origin, Origin::Formal(..)) {
@@ -551,13 +709,22 @@ impl GoReachability {
         yields_expanded: &mut bool,
     ) {
         let resolved = self.resolve(&site.origins, out);
-        let arity = if resolved.reflect_call {
+        // Bound Value.Call/CallSlice take one native argument and their method
+        // expressions take two. Unknown values with either convention may enter
+        // a body of any source arity. Storage and omitted suppliers need this
+        // rule even when no source selector named Call remains visible.
+        let arity = if resolved.reflect_call
+            || (resolved.opaque && site.arity.is_some_and(|n| n == 1 || n == 2))
+        {
             None
         } else {
             site.arity
         };
-        if resolved.may_receive_yield && !*yields_expanded && arity.is_none_or(|n| n <= 2) {
-            out.extend(&self.opaque_ranges);
+        if (resolved.may_receive_yield || resolved.opaque)
+            && !*yields_expanded
+            && arity.is_none_or(|n| n <= 2)
+        {
+            out.extend(&self.range_owners);
             *yields_expanded = true;
         }
         if !resolved.opaque || !groups.insert(arity) {
@@ -569,9 +736,10 @@ impl GoReachability {
             out.extend(self.arities.values().flatten());
         }
         out.extend(&self.flexible);
-        if !self.adapters.is_empty() && self.resolve(&self.adapters, out).opaque {
-            out.extend(self.arities.get(&1).into_iter().flatten());
-        }
+        // A MakeFunc wrapper can arrive through storage or omitted package
+        // declarations in either caller mode. Its bridge has one native slice
+        // parameter, independently of the wrapper's visible arity.
+        out.extend(self.arities.get(&1).into_iter().flatten());
     }
 
     /// Select a boundary that includes every supplier of callable arguments.
@@ -607,6 +775,7 @@ impl GoReachability {
         let mut pending = roots.to_vec();
         let mut visited = Set::default();
         let mut groups = Set::default();
+        let mut contract_groups = Set::default();
         let mut yields_expanded = false;
         // Repeated invocations with identical value sources and arity make the
         // same contribution to the transitive candidate set.
@@ -620,6 +789,13 @@ impl GoReachability {
             }
             complete &= self.covered.contains(&id);
             pending.extend(self.steps.get(&id).into_iter().flatten());
+            if self
+                .contract_candidates
+                .group(id)
+                .is_some_and(|g| contract_groups.insert(g))
+            {
+                pending.extend(self.contract_candidates.targets(id));
+            }
             let mut next = Set::default();
             for site in self.sites.get(&id).into_iter().flatten() {
                 if expanded_sites.insert((site.origins.as_slice(), site.arity)) {
@@ -641,7 +817,9 @@ struct Procedure<'a> {
     ops: &'a FunctionOperands,
     decl: &'a Declarations<'a>,
     inputs: Map<ExpressionId, Vec<ExpressionId>>,
-    address_taken: Set<OperandNameId>,
+    locals: Set<u64>,
+    uncertain: Set<ExpressionId>,
+    partial: bool,
 }
 
 impl Procedure<'_> {
@@ -671,10 +849,13 @@ impl Procedure<'_> {
             if !seen.insert(value) {
                 continue;
             }
-            if let ExpressionKind::Name(name) = self.ops.expressions[value.0 as usize].kind
-                && self.address_taken.contains(&name)
-            {
+            if self.partial || self.uncertain.contains(&value) {
                 out.insert(Origin::Opaque);
+            }
+            if let ExpressionKind::Name(name) = self.ops.expressions[value.0 as usize].kind
+                && let Some(name) = self.ops.operand_name(name)
+            {
+                out.insert(Origin::Cell(self.id, cell_name(name, self.decl)));
             }
             if let Some(inputs) = self.inputs.get(&value) {
                 pending.extend(inputs);
@@ -717,10 +898,37 @@ impl Procedure<'_> {
                         .zip(member)
                         .and_then(|key| self.decl.methods.get(&key))
                     {
-                        out.extend(methods.iter().copied().map(Origin::MethodExpression));
+                        let bound = expr
+                            .inputs
+                            .slice(&self.ops.inputs)
+                            .and_then(|i| i.first())
+                            .is_some_and(|r| {
+                                self.inputs.contains_key(r)
+                                    || self.name(*r).is_some_and(|n| {
+                                        self.locals.contains(&cell_name(n, self.decl))
+                                    })
+                            });
+                        if bound {
+                            out.extend(methods.iter().copied().map(Origin::Body));
+                            // A value binding can have a field with the same name;
+                            // spelling alone cannot establish its receiver type.
+                            out.insert(Origin::Opaque);
+                        } else {
+                            out.extend(methods.iter().copied().map(Origin::MethodExpression));
+                        }
                     }
                 }
                 ExpressionKind::Name(name) => {
+                    if let Some(name) = self.ops.operand_name(name) {
+                        if self.locals.contains(&cell_name(name, self.decl)) {
+                            out.insert(Origin::Opaque);
+                            continue;
+                        }
+                        if let Some(&parent) = self.decl.parents.get(&self.id) {
+                            out.insert(Origin::Captured(parent, cell_name(name, self.decl)));
+                            continue;
+                        }
+                    }
                     if self.ops.operand_name(name) == Some("MakeFunc")
                         && self.decl.dot_reflect.contains(file)
                     {
@@ -738,9 +946,24 @@ impl Procedure<'_> {
                         continue;
                     }
                 }
+                ExpressionKind::Literal => {
+                    // A literal (in particular nil or a local's zero value) is
+                    // not a source callable. Mutation uncertainty was retained
+                    // separately above; a scalar return can coexist with a
+                    // callable return without making their union opaque.
+                    out.insert(Origin::NonCallable);
+                    continue;
+                }
                 ExpressionKind::CallResult(site) => {
                     if let Some(call) = self.ops.calls.get(site.0 as usize)
+                        && matches!(
+                            self.ops.expressions[call.callee.0 as usize].kind,
+                            ExpressionKind::Name(_)
+                        )
+                        && !self.inputs.contains_key(&call.callee)
+                        && !self.decl.parents.contains_key(&self.id)
                         && let Some(name) = self.name(call.callee)
+                        && !self.locals.contains(&cell_name(name, self.decl))
                         && let Some(ids) = self.decl.direct.get(&(self.id, name))
                     {
                         out.extend(ids.iter().copied().map(Origin::Returned));

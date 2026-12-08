@@ -35,22 +35,53 @@ fn token_len(s: &str) -> usize {
     end
 }
 
-pub(super) fn expand_signature_aliases(
-    identity: &str,
-    aliases: Option<&PackageAliases<'_>>,
-    mut type_id: impl FnMut(u32, &str) -> Option<String>,
+// Split an instantiated alias's type arguments without splitting nested function,
+// struct, array, or generic type syntax. Quoted field names/tags are atomic.
+fn alias_arguments(input: &str) -> Option<(Vec<&str>, &str)> {
+    let mut rest = input.strip_prefix('[')?;
+    let mut start = rest;
+    let mut depth = 0usize;
+    let mut arguments = Vec::new();
+    while !rest.is_empty() {
+        let (token, tail) = rest.split_at(token_len(rest));
+        match token {
+            "]" | "," if depth == 0 => {
+                arguments.push(&start[..start.len() - rest.len()]);
+                if token == "]" {
+                    return Some((arguments, tail));
+                }
+                start = tail;
+            }
+            "[" | "(" | "{" => depth += 1,
+            "]" | ")" | "}" => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
+        rest = tail;
+    }
+    None
+}
+
+pub(super) enum TypeTarget<'a> {
+    Alias(u32, &'a str),
+    Alternatives(String),
+    Defined(Uuid),
+}
+
+pub(super) fn expand_signature_aliases<'a>(
+    identity: &'a str,
+    mut lookup: impl FnMut(u32, &str) -> Option<TypeTarget<'a>>,
     file: u32,
-    package: u32,
     params: &[SignatureTypeParameter],
 ) -> Option<String> {
     let mut out = String::with_capacity(identity.len());
     let mut active = FxHashSet::default();
-    let mut pending = vec![(file, identity, None)];
+    let mut scopes: Vec<Vec<(&str, u32, &str, usize)>> = vec![Vec::new()];
+    let mut pending = vec![(file, identity, None, 0usize)];
     // A chain of composite aliases can denote exponentially large text. If
     // expansion exceeds this budget, keep the selector eligible for matching.
     let budget = identity.len().saturating_mul(4).max(64 * 1024);
     let mut work = 0usize;
-    'frames: while let Some((file, mut rest, alias)) = pending.pop() {
+    'frames: while let Some((file, mut rest, alias, scope)) = pending.pop() {
         while !rest.is_empty() {
             let (token, tail) = rest.split_at(token_len(rest));
             rest = tail;
@@ -65,18 +96,43 @@ pub(super) fn expand_signature_aliases(
                 || (alias.is_none() && params.iter().any(|p| p.name.as_ref() == token))
             {
                 out.push_str(token);
-            } else if let Some(options) = aliases.and_then(|a| a.get(token)) {
-                if let [(decl_file, rhs)] = options.as_slice() {
-                    if !active.insert(token) {
-                        return Some("0goUnknownContract".into());
+            } else if let Some(&(_, use_file, value, use_scope)) =
+                scopes[scope].iter().find(|(param, ..)| *param == token)
+            {
+                pending.push((file, rest, alias, scope));
+                pending.push((use_file, value, None, use_scope));
+                continue 'frames;
+            } else if let Some(target) = lookup(file, token) {
+                match target {
+                    TypeTarget::Alternatives(marker) => out.push_str(&marker),
+                    TypeTarget::Defined(id) => out.push_str(&format!("0goType_{}", id.simple())),
+                    TypeTarget::Alias(decl_file, rhs) => {
+                        let key = (decl_file, rhs);
+                        if !active.insert(key) {
+                            return Some("0goUnknownContract".into());
+                        }
+                        if let Some((parameters, body)) = rhs
+                            .strip_prefix("0goGenericAlias(")
+                            .and_then(|s| s.split_once(')'))
+                        {
+                            let Some((args, tail)) = alias_arguments(rest) else {
+                                return Some("0goUnknownContract".into());
+                            };
+                            let binding: Vec<_> = parameters
+                                .split(',')
+                                .zip(args)
+                                .map(|(p, a)| (p, file, a, scope))
+                                .collect();
+                            pending.push((file, tail, alias, scope));
+                            pending.push((decl_file, body, Some(key), scopes.len()));
+                            scopes.push(binding);
+                        } else {
+                            pending.push((file, rest, alias, scope));
+                            pending.push((decl_file, rhs, Some(key), 0));
+                        }
+                        continue 'frames;
                     }
-                    pending.push((file, rest, alias));
-                    pending.push((*decl_file, *rhs, Some(token)));
-                    continue 'frames;
                 }
-                out.push_str(&format!("0goAlias_{package}_{token}"));
-            } else if let Some(id) = type_id(file, token) {
-                out.push_str(&id);
             } else {
                 out.push_str(match token {
                     "any" => "interface{}",
@@ -87,7 +143,7 @@ pub(super) fn expand_signature_aliases(
             }
         }
         if let Some(name) = alias {
-            active.remove(name);
+            active.remove(&name);
         }
     }
     if out == identity {
