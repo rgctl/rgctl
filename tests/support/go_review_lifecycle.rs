@@ -109,3 +109,49 @@ fn merging_go_snapshots_composes_cross_module_method_sets() {
         rgctl_graph::schema::EdgeType::Overrides
     )));
 }
+
+#[test]
+fn staged_merge_retries_the_go_embedding_whose_module_arrives_last() {
+    use rgctl_analysis::go_reachability::GoReachabilityResult::Candidate;
+
+    let inputs = crate::copy_fixture("review_lifecycle/cross_module");
+    let app = inputs.path().join("app");
+    let dep = inputs.path().join("dep");
+    let other = inputs.path().join("unrelated");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::write(other.join("other.go"), "package other\nfunc Other() {}\n").unwrap();
+    std::fs::write(app.join("main.go"), "package main\nimport \"example.org/project/dep\"\ntype I interface{ M(); Mark() }\ntype Outer struct{ dep.W }\nfunc(Outer) Mark() {}\nfunc main(){ var i I = Outer{}; i.M() }\n").unwrap();
+    for root in [&app, &other, &dep] {
+        discover_lifecycle(root, &["--with-cfg"]);
+    }
+    let merge = |repos: &[&std::path::Path]| {
+        let output = tempfile::tempdir().unwrap();
+        crate::command_output(
+            std::process::Command::new(env!("CARGO_BIN_EXE_rgctl"))
+                .arg("merge")
+                .args(repos)
+                .arg("--output-dir")
+                .arg(output.path()),
+        );
+        output
+    };
+    let joint = merge(&[&app, &other, &dep]);
+    let partial = merge(&[&app, &other]);
+    let staged = merge(&[partial.path(), &dep]);
+    for graph in [joint.path(), staged.path()] {
+        let view = crate::View::load(&graph.join(".rgctl").join(rgctl_graph::SNAPSHOT_FILE));
+        let body = view.endpoint("W.M", true).unwrap();
+        let method = view.endpoint("I.M", true).unwrap();
+        assert_eq!(
+            (
+                view.implementation_check("Outer", "I").represented,
+                view.edges
+                    .contains(&(body, method, rgctl_graph::schema::EdgeType::Overrides)),
+                contract_candidate(graph, "W.M")
+            ),
+            (true, true, Candidate),
+            "Go embedding in {}",
+            graph.display()
+        );
+    }
+}
