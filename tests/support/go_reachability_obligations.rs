@@ -380,11 +380,14 @@ fn procedural_candidates_survive_refresh_and_merge_and_drop_removed_adapters() {
         let snapshot = rgctl_graph::SnapshotNodeStore::open_from_repo(root).unwrap();
         let view = GoReachability::open(root).unwrap().unwrap();
         let id = |name| snapshot.find_nodes_by_name(name).unwrap()[0].id;
-        assert_eq!(
-            view.invocation_candidates(id("Invoke"), offset)
-                .contains(&id("Bridge")),
-            expected
-        );
+        let includes_bridge = |q: &GoReachability| {
+            q.invocation_candidates(id("Invoke"), offset)
+                .contains(&id("Bridge"))
+        };
+        // A caller outside this inventory can supply a generated function
+        // backed by the included Bridge, even after the local factory is removed.
+        assert!(includes_bridge(&view));
+        assert_eq!(includes_bridge(&view.with_complete_callers()), expected);
     };
     discover(repo.path(), &[]);
     assert!(GoReachability::open(repo.path()).unwrap().is_none());
