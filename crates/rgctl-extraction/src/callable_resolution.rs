@@ -25,8 +25,8 @@ struct GoContextStamp {
     selected: BTreeMap<String, Option<PathBuf>>,
 }
 
-fn stamp(directory: &Path) -> Option<SemanticsStamp> {
-    let bytes = std::fs::read(directory.join(SEMANTICS_FILE)).ok()?;
+fn stamp(path: &Path) -> Option<SemanticsStamp> {
+    let bytes = std::fs::read(path).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
 
@@ -39,11 +39,12 @@ impl GoContextStamp {
 /// A scoped update can re-resolve changed Go package ownership inside its
 /// admitted inventory, provided the stored extractor schema is current.
 pub fn semantics_version_current(root: &Path) -> bool {
-    stamp(&rgctl_graph::paths::artifact_dir(root)).is_some_and(|s| s.version == SEMANTICS_VERSION)
+    stamp(&rgctl_graph::paths::artifact_path(root, SEMANTICS_FILE))
+        .is_some_and(|s| s.version == SEMANTICS_VERSION)
 }
 
 pub fn semantics_current(root: &Path) -> bool {
-    stamp(&rgctl_graph::paths::artifact_dir(root)).is_some_and(|s| {
+    stamp(&rgctl_graph::paths::artifact_path(root, SEMANTICS_FILE)).is_some_and(|s| {
         s.version == SEMANTICS_VERSION
             && s.go
                 .is_none_or(|g| !g.changed(g.source_root.as_deref().unwrap_or(root)))
@@ -53,7 +54,7 @@ pub fn semantics_current(root: &Path) -> bool {
 /// Invalidate existing Go bindings after a change to the module or ordered
 /// search roots. A non-Go graph starts recording context when it admits Go.
 pub fn go_context_requires_rebuild(snapshot: &Path, source: &Path, admitting_go: bool) -> bool {
-    snapshot.parent().and_then(stamp).is_some_and(|s| {
+    stamp(&snapshot_stamp_path(snapshot)).is_some_and(|s| {
         s.go.map_or(admitting_go, |g| {
             s.version != SEMANTICS_VERSION || g.changed(source)
         })
@@ -97,7 +98,7 @@ pub fn mark_current_with_go(
         selected: go.observed_go_imports(),
     });
     write_stamp(
-        &rgctl_graph::paths::artifact_dir(store),
+        &rgctl_graph::paths::artifact_path(store, SEMANTICS_FILE),
         &SemanticsStamp {
             version: SEMANTICS_VERSION,
             go,
@@ -112,20 +113,66 @@ pub fn record_go_delta(store: &Path, extractor: &crate::Extractor) -> Result<()>
     if observed.is_empty() {
         return Ok(());
     }
-    let dir = rgctl_graph::paths::artifact_dir(store);
-    if let Some(mut stamp) = stamp(&dir)
+    let path = rgctl_graph::paths::artifact_path(store, SEMANTICS_FILE);
+    if let Some(mut stamp) = stamp(&path)
         && let Some(go) = stamp.go.as_mut()
         && observed.keys().any(|name| !go.selected.contains_key(name))
     {
         go.selected.extend(observed);
-        write_stamp(&dir, &stamp)?;
+        write_stamp(&path, &stamp)?;
     }
     Ok(())
 }
 
-fn write_stamp(dir: &Path, value: &SemanticsStamp) -> Result<()> {
+/// The conventional graph uses the session marker. Named synthesized graphs
+/// may share a directory and must keep independently reusable evidence.
+fn snapshot_stamp_path(snapshot: &Path) -> PathBuf {
+    if snapshot
+        .file_name()
+        .is_some_and(|name| name == rgctl_graph::SNAPSHOT_FILE)
+    {
+        snapshot.with_file_name(SEMANTICS_FILE)
+    } else {
+        let mut path = snapshot.as_os_str().to_os_string();
+        path.push(".");
+        path.push(SEMANTICS_FILE);
+        path.into()
+    }
+}
+
+/// Preserve an input's extraction evidence beside the detached output. Delta
+/// synthesis also records GOPATH imports first encountered in changed files.
+pub fn carry_snapshot_context(
+    base: &Path,
+    output: &Path,
+    delta: Option<&crate::Extractor>,
+) -> Result<()> {
+    let from = snapshot_stamp_path(base);
+    let to = snapshot_stamp_path(output);
+    if from == to {
+        return Ok(());
+    }
+    if let Some(mut value) = stamp(&from) {
+        if let (Some(go), Some(extractor)) = (&mut value.go, delta) {
+            go.selected.extend(extractor.observed_go_imports());
+        }
+        return write_stamp(&to, &value);
+    }
+    // A legacy bare input supplies no context. Reusing an output filename
+    // must not associate an earlier graph's evidence with the new bytes.
+    if stamp(&to).is_none() {
+        return Ok(());
+    }
+    match std::fs::remove_file(to) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn write_stamp(path: &Path, value: &SemanticsStamp) -> Result<()> {
     std::fs::write(
-        dir.join(SEMANTICS_FILE),
+        path,
         serde_json::to_vec(value).map_err(|e| Error::SerdeError(e.to_string()))?,
     )?;
     Ok(())

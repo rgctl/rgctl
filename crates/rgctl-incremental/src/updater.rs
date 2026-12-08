@@ -406,6 +406,11 @@ impl IncrementalUpdater {
                 output_snapshot,
                 Some(work_root),
             )?;
+            rgctl_extraction::callable_resolution::carry_snapshot_context(
+                &MmappedGraphSnapshot::default_path(work_root),
+                output_snapshot,
+                None,
+            )?;
             return Ok(UpdateResult {
                 files_changed: stats.files_processed,
                 nodes_removed: previous.node_count(),
@@ -419,6 +424,11 @@ impl IncrementalUpdater {
 
         if changes.is_empty() {
             std::fs::copy(base_snapshot, output_snapshot)?;
+            rgctl_extraction::callable_resolution::carry_snapshot_context(
+                base_snapshot,
+                output_snapshot,
+                None,
+            )?;
             return Ok(UpdateResult {
                 duration: start.elapsed(),
                 ..Default::default()
@@ -490,7 +500,11 @@ impl IncrementalUpdater {
         result.nodes_removed = stats.nodes_dropped;
         result.edges_removed = stats.edges_dropped;
 
-        let _ = facts.save(repo_root);
+        rgctl_extraction::callable_resolution::carry_snapshot_context(
+            base_snapshot,
+            output_snapshot,
+            Some(&extractor),
+        )?;
 
         result.duration = start.elapsed();
         Ok(result)
