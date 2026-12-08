@@ -280,3 +280,56 @@ fn source_free_merge_retains_each_build_selected_embedding() {
         );
     }
 }
+
+#[test]
+fn incremental_go_marker_contract_and_new_concrete_type_match_cold_discovery() {
+    for change_contract in [true, false] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path();
+        std::fs::create_dir(path.join("api")).unwrap();
+        std::fs::create_dir(path.join("worker")).unwrap();
+        std::fs::write(
+            path.join("go.mod"),
+            "module example.org/marker\n\ngo 1.23\n",
+        )
+        .unwrap();
+        let contract = path.join("api/api.go");
+        let concrete = path.join("worker/worker.go");
+        let marker = "package api\ntype I interface{}\ntype Numeric interface{~int}\n";
+        let worker = "package worker\ntype W struct{}\n";
+        let method = "package api\ntype I interface{M()}\ntype Numeric interface{~int}\n";
+        std::fs::write(&contract, if change_contract { method } else { marker }).unwrap();
+        std::fs::write(
+            &concrete,
+            if change_contract {
+                worker
+            } else {
+                "package worker\n"
+            },
+        )
+        .unwrap();
+        discover_lifecycle(path, &[]);
+        let (changed, source) = if change_contract {
+            ("api/api.go", marker)
+        } else {
+            ("worker/worker.go", worker)
+        };
+        std::fs::write(path.join(changed), source).unwrap();
+        discover_lifecycle(path, &["--files", changed]);
+        let memberships = || {
+            let view = crate::View::load(&path.join(".rgctl").join(rgctl_graph::SNAPSHOT_FILE));
+            (
+                view.implementation_check("W", "I").represented,
+                view.implementation_check("W", "Numeric").represented,
+            )
+        };
+        let incremental = memberships();
+        std::fs::remove_dir_all(path.join(".rgctl")).unwrap();
+        discover_lifecycle(path, &[]);
+        assert_eq!(memberships(), (true, false));
+        assert_eq!(incremental, (true, false), "changed {changed}");
+        std::fs::write(&contract, method).unwrap();
+        discover_lifecycle(path, &["--files", "api/api.go"]);
+        assert_eq!(memberships(), (false, false));
+    }
+}
