@@ -951,6 +951,8 @@ pub(crate) fn finalize_symbols(symbols: &mut [Symbol], path: &Path, source: &[u8
             && matches!(s.qualified_name.as_deref(), Some("C" | "`C`"))
     });
     let constraint = go_build_constraint(path, &source[..header_end], imports_c);
+    let mut blank_initializers = Vec::new();
+    let mut init_functions = Vec::new();
     for symbol in symbols {
         if symbol.symbol_type == SymbolType::Function
             && symbol.dispatch_owner.is_some()
@@ -964,5 +966,23 @@ pub(crate) fn finalize_symbols(symbols: &mut [Symbol], path: &Path, source: &[u8
                 signature.go_build_constraint.clone_from(&constraint);
             }
         }
+        if symbol.go_package_initializer && symbol.name == "_" {
+            blank_initializers.push(symbol);
+        } else if symbol.symbol_type == SymbolType::Function
+            && symbol.dispatch_owner.is_none()
+            && symbol.name == "init"
+        {
+            init_functions.push(symbol);
+        }
+    }
+    // Package initialization enters each declaration, even when its name and
+    // body repeat. Use declaration order so unrelated line edits preserve IDs.
+    blank_initializers.sort_unstable_by_key(|symbol| symbol.start_byte);
+    for (index, symbol) in blank_initializers.into_iter().enumerate() {
+        symbol.identity_discriminator = Some(format!("blank-init-{index}").into());
+    }
+    init_functions.sort_unstable_by_key(|symbol| symbol.start_byte);
+    for (index, symbol) in init_functions.into_iter().enumerate().skip(1) {
+        symbol.identity_discriminator = Some(format!("init-{index}").into());
     }
 }

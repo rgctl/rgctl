@@ -1066,7 +1066,7 @@ impl LanguagePlugin for GoPlugin {
     }
 
     fn cache_fingerprint(&self) -> Option<&[u8]> {
-        Some(b"go-reachability-structural-builds-v4")
+        Some(b"go-reachability-structural-builds-v5")
     }
 
     fn grammar(&self) -> Option<tree_sitter::Language> {
