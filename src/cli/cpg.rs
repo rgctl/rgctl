@@ -1,6 +1,8 @@
 //! `rgctl cpg` — hybrid CPG façade (L_repo ⟷ L_proc).
 
-use super::args::{InspectLayer, OutputFormat, PdgEdgeLayer, SliceDirection, SliceView};
+use super::args::{
+    CpgExportFormatArg, InspectLayer, OutputFormat, PdgEdgeLayer, SliceDirection, SliceView,
+};
 use super::context::CliContext;
 use super::inspect::{self, InspectArgs, suggest_function_names};
 use super::markup::markup_context_unsupported;
@@ -52,8 +54,8 @@ pub enum CpgAction {
         line: Option<usize>,
     },
     Export {
-        format: String,
-        output: String,
+        export_format: CpgExportFormatArg,
+        export_output: String,
         path_contains: Option<String>,
         include_l_proc: bool,
         include_field_writes: bool,
@@ -290,15 +292,15 @@ pub fn run(ctx: &CliContext, action: CpgAction) -> Result<()> {
             line,
         } => run_ast(ctx, &symbol, file.as_deref(), class.as_deref(), line),
         CpgAction::Export {
-            format,
-            output,
+            export_format,
+            export_output,
             path_contains,
             include_l_proc,
             include_field_writes,
         } => run_export(
             ctx,
-            &format,
-            &output,
+            export_format,
+            &export_output,
             path_contains,
             include_l_proc,
             include_field_writes,
@@ -583,16 +585,15 @@ fn run_ast(
 
 fn run_export(
     ctx: &CliContext,
-    format: &str,
-    output: &str,
+    export_format: CpgExportFormatArg,
+    export_output: &str,
     path_contains: Option<String>,
     include_l_proc: bool,
     include_field_writes: bool,
 ) -> Result<()> {
-    let format = match format.to_ascii_lowercase().as_str() {
-        "graphml" => CpgExportFormat::GraphMl,
-        "graphson" | "json" => CpgExportFormat::GraphSon,
-        other => anyhow::bail!("unsupported export format '{other}' (graphml|graphson)"),
+    let format = match export_format {
+        CpgExportFormatArg::Graphml => CpgExportFormat::GraphMl,
+        CpgExportFormatArg::Graphson => CpgExportFormat::GraphSon,
     };
     let graph = ctx.load_graph()?;
     let content = export_cpg(
@@ -605,13 +606,18 @@ fn run_export(
             include_field_writes,
         },
     )?;
-    std::fs::write(output, content)?;
+    if let Some(parent) = Path::new(export_output).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::write(export_output, content)?;
     if ctx.format != OutputFormat::Json {
-        println!("Wrote CPG export to {output}");
+        println!("Wrote CPG export to {export_output}");
     } else {
         ctx.emit_json_value(&serde_json::json!({
             "schema_version": 1,
-            "output": output,
+            "output": export_output,
         }))?;
     }
     Ok(())

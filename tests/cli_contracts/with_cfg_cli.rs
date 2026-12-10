@@ -231,3 +231,99 @@ fn cfg_cache_distinguishes_owners_and_rebuilds_identity_changes() {
     );
     check_coverage();
 }
+
+#[test]
+fn cpg_export_writes_valid_graphson_and_graphml_in_text_and_json_modes() {
+    let (_tmp, repo) = materialize();
+    let discover = run_discover(&repo, &["--with-cfg"]);
+    assert_ok(&discover, "discover --with-cfg for cpg export");
+
+    // 1. Default text mode + default --export-format (graphson).
+    let default_out = repo.join("exports/default_cpg.json");
+    let out_text = Command::new(rgctl_bin())
+        .current_dir(&repo)
+        .args([
+            "-r",
+            repo.to_str().unwrap(),
+            "cpg",
+            "export",
+            "--export-output",
+            default_out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn rgctl cpg export (default)");
+    assert_ok(&out_text, "cpg export default mode");
+    let graphson_text: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&default_out).expect("read default export"))
+            .expect("default export must be valid GraphSON JSON");
+    assert_eq!(graphson_text["schema_version"], 1);
+    assert!(
+        !graphson_text["nodes"].as_array().unwrap().is_empty(),
+        "GraphSON export should contain nodes"
+    );
+
+    // 2. Global -f json + --export-format graphson: stdout gets status JSON, file keeps GraphSON.
+    let json_mode_out = repo.join("exports/json_mode_cpg.json");
+    let out_json = Command::new(rgctl_bin())
+        .current_dir(&repo)
+        .args([
+            "-r",
+            repo.to_str().unwrap(),
+            "-f",
+            "json",
+            "cpg",
+            "export",
+            "--export-format",
+            "graphson",
+            "--export-output",
+            json_mode_out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn rgctl -f json cpg export graphson");
+    assert_ok(&out_json, "cpg export -f json graphson");
+    let envelope: serde_json::Value =
+        serde_json::from_slice(&out_json.stdout).expect("stdout must be valid JSON envelope");
+    assert_eq!(envelope["schema_version"], 1);
+    assert_eq!(envelope["output"], json_mode_out.to_str().unwrap());
+    let graphson_file: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&json_mode_out).expect("read json export"))
+            .expect("json-mode export file must remain valid GraphSON JSON");
+    assert_eq!(graphson_file["schema_version"], 1);
+    assert!(!graphson_file["nodes"].as_array().unwrap().is_empty());
+
+    // 3. Global -f json + global -o <status.json> + --export-format graphml + --export-output.
+    let graphml_out = repo.join("exports/out.graphml");
+    let status_out = repo.join("exports/status.json");
+    let out_graphml = Command::new(rgctl_bin())
+        .current_dir(&repo)
+        .args([
+            "-r",
+            repo.to_str().unwrap(),
+            "-f",
+            "json",
+            "-o",
+            status_out.to_str().unwrap(),
+            "cpg",
+            "export",
+            "--export-format",
+            "graphml",
+            "--export-output",
+            graphml_out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("spawn rgctl -f json -o cpg export graphml");
+    assert_ok(&out_graphml, "cpg export -f json -o graphml");
+    let status_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&status_out).expect("read status file"))
+            .expect("global -o file must contain valid status JSON");
+    assert_eq!(status_json["schema_version"], 1);
+    assert_eq!(status_json["output"], graphml_out.to_str().unwrap());
+    let graphml = std::fs::read_to_string(&graphml_out).expect("read graphml export");
+    assert!(
+        graphml.starts_with("<?xml"),
+        "GraphML must start with XML prolog"
+    );
+    assert!(graphml.contains("<graphml "));
+    assert!(graphml.contains("<graph id=\"cpg\""));
+    assert!(graphml.contains("<node "));
+}
