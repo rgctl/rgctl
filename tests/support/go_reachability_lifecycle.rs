@@ -397,11 +397,8 @@ fn require_candidate(view: &View, caller: &str, target: &str, source: &str, call
 fn reachability_cli_reports_exact_assessments_in_both_formats() {
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();
-    fs::write(
-        root.join("sole.go"),
-        "package demo\nfunc Entry() { Leaf() }\nfunc Leaf() {}\nfunc Other() {}\n",
-    )
-    .unwrap();
+    let source = "package demo\nfunc Entry() { Leaf() }\nfunc Leaf() {}\nfunc Other() {}\n";
+    fs::write(root.join("sole.go"), source).unwrap();
     let view = discover(root);
     let entry = view.endpoint("Entry", true).unwrap().to_string();
     let leaf = view.endpoint("Leaf", true).unwrap().to_string();
@@ -427,10 +424,123 @@ fn reachability_cli_reports_exact_assessments_in_both_formats() {
             })
         );
     };
+    let offset = source.find("Leaf()").unwrap();
+    let check_site = |at: usize, available: bool, targets: &[&str]| {
+        let output = super::command_output(
+            Command::new(env!("CARGO_BIN_EXE_rgctl"))
+                .current_dir(root)
+                .args([
+                    "-f",
+                    "json",
+                    "cpg",
+                    "reachability",
+                    "--from",
+                    &entry,
+                    "--at",
+                    &at.to_string(),
+                ]),
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
+            serde_json::json!({
+                "schema_version": 1, "from": entry, "at": at,
+                "available": available, "targets": targets
+            })
+        );
+    };
     check(&leaf, "candidate");
     check(&other, "excluded");
+    check_site(offset, true, &[&leaf]);
+    check_site(offset + 1, false, &[]);
     fs::remove_file(rgctl_analysis::CfgPdgArchive::default_path(root)).unwrap();
     check(&other, "unknown");
+    check_site(offset, false, &[]);
+}
+
+#[test]
+fn reachability_site_uses_verified_interface_implementations() {
+    let repo = tempfile::tempdir().unwrap();
+    let source = r#"package demo
+type Store interface { Save() int }
+type Mem struct{}
+type SQL struct{}
+type Wrong struct{}
+func (Mem) Save() int { return 1 }
+func (SQL) Save() int { return 2 }
+func (Wrong) Save(x int) int { return x }
+func Invoke(s Store) int { return s.Save() }
+func Mixed(s Store, w Wrong) int { return s.Save() + w.Save(3) }
+"#;
+    fs::write(repo.path().join("main.go"), source).unwrap();
+    let view = discover(repo.path());
+    let endpoint = |name| view.endpoint(name, true).unwrap().to_string();
+    let query = |caller: &str, at: usize| {
+        let output = super::command_output(
+            Command::new(env!("CARGO_BIN_EXE_rgctl"))
+                .current_dir(repo.path())
+                .args([
+                    "-f",
+                    "json",
+                    "cpg",
+                    "reachability",
+                    "--from",
+                    caller,
+                    "--at",
+                    &at.to_string(),
+                ]),
+        );
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let caller = endpoint("Invoke");
+    let at = source.find("s.Save()").unwrap();
+    let mut targets = [endpoint("Mem.Save"), endpoint("SQL.Save")];
+    targets.sort_unstable();
+    assert_eq!(
+        query(&caller, at),
+        serde_json::json!({
+            "schema_version": 1, "from": caller, "at": at, "available": true,
+            "structural_dispatch": true, "targets": targets
+        })
+    );
+
+    let mixed = endpoint("Mixed");
+    for at in [
+        source.rfind("s.Save()").unwrap(),
+        source.find("w.Save(3)").unwrap(),
+    ] {
+        let reply = query(&mixed, at);
+        assert_eq!(reply["available"], true);
+        assert!(reply.get("structural_dispatch").is_none(), "{reply}");
+    }
+}
+
+#[test]
+fn reachability_site_distinguishes_local_closure_origins_from_opaque_callbacks() {
+    let repo = tempfile::tempdir().unwrap();
+    let source = r#"package demo
+func Decoy() int { return 0 }
+func Invoke(base int) int {
+    local := func() int { return base + 1 }
+    return local()
+}
+func Callback(supplied func() int) int { return supplied() }
+"#;
+    fs::write(repo.path().join("main.go"), source).unwrap();
+    let view = discover(repo.path());
+    let runtime = view.combined.as_ref().unwrap();
+    let endpoint = |name| view.endpoint(name, true).unwrap();
+    let invoke = runtime
+        .invocation_at(endpoint("Invoke"), source.find("local()").unwrap() as u32)
+        .expect("the local invocation is indexed");
+    assert!(invoke.resolved_bindings);
+    assert_eq!(invoke.targets, [endpoint("$lambda$0")]);
+    let callback = runtime
+        .invocation_at(
+            endpoint("Callback"),
+            source.find("supplied()").unwrap() as u32,
+        )
+        .expect("the callback is indexed");
+    assert!(!callback.resolved_bindings);
 }
 
 #[test]

@@ -1,7 +1,7 @@
 //! Candidate invocations over one Go source snapshot and its procedural archive.
 //! Operand transfers select targets only when the receiving value is invoked.
 //! Build this index on demand. Arity groups stay shared throughout a traversal.
-use super::{ReachabilityIndex, ReachabilityLanguage};
+use super::{InvocationCandidates, ReachabilityIndex, ReachabilityLanguage};
 use crate::cfg_pdg_archive::{CfgPdgArchiveMmap, CfgPdgRecord};
 use crate::local_value_flow::{LocalFlowDiagnostic, LocalValueFlow};
 use crate::operands::*;
@@ -72,6 +72,9 @@ pub(super) struct GoIndex {
     indirect_arguments: Map<u32, Set<Origin>>,
     receiver_methods: Set<Uuid>,
     sites: Map<Uuid, Vec<Site>>,
+    direct_sites: Map<Uuid, Vec<(u32, Uuid)>>,
+    dispatch_sites: Map<Uuid, Vec<(u32, Uuid)>>,
+    structural_implementations: Map<Uuid, Vec<Uuid>>,
     arities: Map<u32, Vec<Uuid>>,
     flexible: Vec<Uuid>,
     parents: Map<Uuid, Uuid>,
@@ -97,6 +100,7 @@ struct Declarations<'a> {
     cell_names: Map<String, u64>,
     references: Map<(Uuid, &'a str), Vec<Uuid>>,
     direct: Map<(Uuid, &'a str), Vec<Uuid>>,
+    contract_callers: Set<Uuid>,
 }
 
 impl GoIndex {
@@ -206,6 +210,9 @@ impl GoIndex {
                         {
                             decl.direct.entry((src, name)).or_default().push(dst);
                         }
+                        if result.contract_candidates.group(dst).is_some() {
+                            decl.contract_callers.insert(src);
+                        }
                     }
                     EdgeType::References => {
                         if let Some(&name) = decl.names.get(&dst)
@@ -220,6 +227,15 @@ impl GoIndex {
                             .entry(src)
                             .or_default()
                             .push(dst);
+                        if result.contract_candidates.group(dst).is_some()
+                            && result.contract_candidates.group(src).is_none()
+                        {
+                            result
+                                .structural_implementations
+                                .entry(dst)
+                                .or_default()
+                                .push(src);
+                        }
                     }
                     _ => {}
                 }
@@ -450,6 +466,12 @@ impl GoIndex {
                     .extend(proc.origins(value));
             }
         }
+        let mut selector_counts = Map::default();
+        if decl.contract_callers.contains(&id) {
+            for name in ops.calls.iter().filter_map(|call| proc.name(call.callee)) {
+                *selector_counts.entry(name).or_insert(0usize) += 1;
+            }
+        }
         for call in &ops.calls {
             let args = call.arguments.slice(&ops.arguments).unwrap_or_default();
             let name = proc.name(call.callee);
@@ -477,6 +499,19 @@ impl GoIndex {
             let member_targets = member
                 .then(|| name.and_then(|n| decl.direct.get(&(id, n))))
                 .flatten();
+            // Snapshot Calls edges are procedure-level. A single occurrence of
+            // this selector and a single declaration let us bind the edge to
+            // this operand without borrowing a sibling call's receiver.
+            if let Some(name) = name
+                && selector_counts.get(name) == Some(&1)
+                && let Some([contract]) = member_targets.map(Vec::as_slice)
+                && self.structural_implementations.contains_key(contract)
+            {
+                self.dispatch_sites
+                    .entry(id)
+                    .or_default()
+                    .push((call.span.start, *contract));
+            }
             let targets = static_targets
                 .into_iter()
                 .chain(member_targets)
@@ -523,7 +558,11 @@ impl GoIndex {
             }
             let reflect = (member && matches!(name, Some("Call" | "CallSlice")))
                 || value_targets.contains(&Origin::ReflectCall);
-            if !reflect && static_targets.is_some() {
+            if !reflect && let Some(direct) = static_targets {
+                self.direct_sites
+                    .entry(id)
+                    .or_default()
+                    .extend(direct.iter().map(|&target| (call.span.start, target)));
                 continue;
             }
             // A returned or supplied callee can resolve after its caller's archive
@@ -678,7 +717,7 @@ impl GoIndex {
         out: &mut Set<Uuid>,
         groups: &mut Set<Option<u32>>,
         yields_expanded: &mut bool,
-    ) {
+    ) -> bool {
         let resolved = self.resolve(&site.origins, out);
         // Bound Value.Call/CallSlice take one native argument and their method
         // expressions take two. Unknown values with either convention may enter
@@ -699,7 +738,7 @@ impl GoIndex {
             *yields_expanded = true;
         }
         if !resolved.opaque || !groups.insert(arity) {
-            return;
+            return !resolved.opaque && !resolved.may_receive_yield && !site.range;
         }
         if let Some(n) = arity {
             out.extend(self.arities.get(&n).into_iter().flatten());
@@ -711,6 +750,7 @@ impl GoIndex {
         // declarations in either caller mode. Its bridge has one native slice
         // parameter, independently of the wrapper's visible arity.
         out.extend(self.arities.get(&1).into_iter().flatten());
+        false
     }
 
     /// Select a boundary that includes every supplier of callable arguments.
@@ -732,8 +772,33 @@ impl GoIndex {
     }
 
     /// Candidate bodies for a procedural invocation at its source byte offset.
-    pub(super) fn invocation_candidates(&self, caller: Uuid, offset: u32) -> Vec<Uuid> {
-        let mut targets = Set::default();
+    pub(super) fn invocation_at(&self, caller: Uuid, offset: u32) -> Option<InvocationCandidates> {
+        if let Some((_, contract)) = self
+            .dispatch_sites
+            .get(&caller)
+            .into_iter()
+            .flatten()
+            .find(|(at, _)| *at == offset)
+        {
+            let mut targets = self.structural_implementations[contract].clone();
+            targets.sort_unstable();
+            targets.dedup();
+            return Some(InvocationCandidates {
+                targets,
+                structural_dispatch: true,
+                resolved_bindings: false,
+            });
+        }
+        let mut targets: Set<Uuid> = self
+            .direct_sites
+            .get(&caller)
+            .into_iter()
+            .flatten()
+            .filter_map(|&(at, target)| (at == offset).then_some(target))
+            .collect();
+        let mut available = !targets.is_empty();
+        let mut has_binding_site = false;
+        let mut resolved_bindings = true;
         let mut groups = Set::default();
         let mut yields_expanded = false;
         for site in self
@@ -743,11 +808,21 @@ impl GoIndex {
             .flatten()
             .filter(|s| s.offset == offset)
         {
-            self.expand_site(site, &mut targets, &mut groups, &mut yields_expanded);
+            available = true;
+            has_binding_site = true;
+            resolved_bindings &=
+                self.expand_site(site, &mut targets, &mut groups, &mut yields_expanded);
+        }
+        if !available {
+            return None;
         }
         let mut targets: Vec<_> = targets.into_iter().collect();
         targets.sort_unstable();
-        targets
+        Some(InvocationCandidates {
+            resolved_bindings: has_binding_site && resolved_bindings && !targets.is_empty(),
+            targets,
+            structural_dispatch: false,
+        })
     }
 }
 

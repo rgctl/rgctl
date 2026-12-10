@@ -1697,8 +1697,16 @@ pub enum CpgCommands {
     Reachability {
         #[arg(long, value_name = "UUID")]
         from: uuid::Uuid,
-        #[arg(long, value_name = "UUID")]
-        to: uuid::Uuid,
+        #[arg(
+            long,
+            value_name = "UUID",
+            required_unless_present = "at",
+            conflicts_with = "at"
+        )]
+        to: Option<uuid::Uuid>,
+        /// List invocation candidates at this zero-based byte offset in the caller's file.
+        #[arg(long, value_name = "BYTE_OFFSET")]
+        at: Option<u32>,
     },
     /// Resolve a function in L_repo and whether L_proc exists
     Function {
@@ -2555,8 +2563,8 @@ impl Cli {
             Commands::Cpg { action } => {
                 let mapped = match action {
                     CpgCommands::Status => cpg::CpgAction::Status,
-                    CpgCommands::Reachability { from, to } => {
-                        cpg::CpgAction::Reachability { from, to }
+                    CpgCommands::Reachability { from, to, at } => {
+                        cpg::CpgAction::Reachability { from, to, at }
                     }
                     CpgCommands::Function { symbol, target } => cpg::CpgAction::Function {
                         symbol,

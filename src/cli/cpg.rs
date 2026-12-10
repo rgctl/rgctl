@@ -5,7 +5,7 @@ use super::context::CliContext;
 use super::inspect::{self, InspectArgs, suggest_function_names};
 use super::markup::markup_context_unsupported;
 use super::slice::{self, SliceArgs, normalize_function_selector};
-use anyhow::Result;
+use anyhow::{Context, Result};
 use rgctl_analysis::reachability::{ReachabilityAssessment, RuntimeReachability};
 use rgctl_analysis::{
     AstSkeletonArchive, CpgExportFormat, CpgExportScope, CpgFlowsArgs, MutationQuery,
@@ -22,7 +22,8 @@ pub enum CpgAction {
     Status,
     Reachability {
         from: Uuid,
-        to: Uuid,
+        to: Option<Uuid>,
+        at: Option<u32>,
     },
     Function {
         symbol: String,
@@ -265,7 +266,7 @@ pub fn run(ctx: &CliContext, action: CpgAction) -> Result<()> {
     }
     match action {
         CpgAction::Status => run_status(ctx),
-        CpgAction::Reachability { from, to } => run_reachability(ctx, from, to),
+        CpgAction::Reachability { from, to, at } => run_reachability(ctx, from, to, at),
         CpgAction::Function {
             symbol,
             file,
@@ -362,11 +363,40 @@ pub fn run(ctx: &CliContext, action: CpgAction) -> Result<()> {
     }
 }
 
-fn run_reachability(ctx: &CliContext, from: Uuid, to: Uuid) -> Result<()> {
-    let result = RuntimeReachability::open(&ctx.repo)?
-        .map_or(ReachabilityAssessment::Unknown, |query| {
-            query.assess(&[from], to)
-        });
+fn run_reachability(ctx: &CliContext, from: Uuid, to: Option<Uuid>, at: Option<u32>) -> Result<()> {
+    let query = RuntimeReachability::open(&ctx.repo)?;
+    if let Some(at) = at {
+        let site = query.and_then(|query| query.invocation_at(from, at));
+        if ctx.format == OutputFormat::Json {
+            let mut reply = serde_json::json!({
+                "schema_version": 1,
+                "from": from,
+                "at": at,
+                "available": site.is_some(),
+                "targets": site.as_ref().map_or(&[][..], |site| site.targets.as_slice()),
+            });
+            if site.as_ref().is_some_and(|site| site.structural_dispatch) {
+                reply["structural_dispatch"] = true.into();
+            }
+            if site.is_some_and(|site| site.resolved_bindings) {
+                reply["resolved_bindings"] = true.into();
+            }
+            return ctx.emit_json_value(&reply);
+        }
+        match site {
+            Some(site) => {
+                for target in site.targets {
+                    println!("{target}");
+                }
+            }
+            None => println!("unknown"),
+        }
+        return Ok(());
+    }
+    let to = to.context("reachability requires either --to or --at")?;
+    let result = query.map_or(ReachabilityAssessment::Unknown, |query| {
+        query.assess(&[from], to)
+    });
     let assessment = match result {
         ReachabilityAssessment::Candidate => "candidate",
         ReachabilityAssessment::Excluded => "excluded",

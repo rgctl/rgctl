@@ -23,6 +23,16 @@ pub enum ReachabilityAssessment {
     Unknown,
 }
 
+/// Candidate targets for one invocation and the structural evidence used to select them.
+pub struct InvocationCandidates {
+    /// Indexed target bodies sorted by ID.
+    pub targets: Vec<Uuid>,
+    /// The site was bound to an interface declaration with indexed implementations.
+    pub structural_dispatch: bool,
+    /// Callable-value origins supplied the targets without the opaque-call fallback.
+    pub resolved_bindings: bool,
+}
+
 /// Language-specific invocation rules and coverage for one walk. Implementations
 /// borrow the indexed evidence and own only traversal-local scratch state.
 trait ReachabilityLanguage {
@@ -131,7 +141,19 @@ impl RuntimeReachability {
 
     /// List possible invocation targets for a site identified by byte offset.
     pub fn invocation_candidates(&self, caller: Uuid, offset: u32) -> Vec<Uuid> {
-        self.go.invocation_candidates(caller, offset)
+        self.invocation_candidates_at(caller, offset)
+            .unwrap_or_default()
+    }
+
+    /// List the indexed targets for an invocation, or return None when the
+    /// current artifacts provide no evidence for that caller and offset.
+    pub fn invocation_candidates_at(&self, caller: Uuid, offset: u32) -> Option<Vec<Uuid>> {
+        self.invocation_at(caller, offset).map(|site| site.targets)
+    }
+
+    /// Resolve a source invocation and report whether it has structural dispatch evidence.
+    pub fn invocation_at(&self, caller: Uuid, offset: u32) -> Option<InvocationCandidates> {
+        self.go.invocation_at(caller, offset)
     }
 
     /// Assess whether any of the roots can reach the target.
