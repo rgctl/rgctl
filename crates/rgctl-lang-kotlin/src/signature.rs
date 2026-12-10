@@ -245,6 +245,7 @@ pub(crate) fn declaration(
         return_type: symbol.return_type.as_deref().map(|t| evidence(t, &vars)),
         type_parameters: method,
         owner_type_parameters: inherited,
+        ..Default::default()
     })
 }
 
@@ -919,7 +920,7 @@ impl Index {
         let signature = CallSignature {
             arguments,
             type_arguments,
-            result_type: None,
+            ..Default::default()
         };
         for relation in relations
             .iter_mut()

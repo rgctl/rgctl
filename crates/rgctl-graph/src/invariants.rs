@@ -200,6 +200,7 @@ fn check_inv3_endpoint_legality(col: &ColumnarGraphMmap) -> Result<()> {
                 let from_ok = matches!(
                     from_type,
                     NodeType::Function
+                        | NodeType::CallableSet
                         | NodeType::PuppetClass
                         | NodeType::PuppetDefinedType
                         | NodeType::PuppetNode
@@ -208,9 +209,14 @@ fn check_inv3_endpoint_legality(col: &ColumnarGraphMmap) -> Result<()> {
                         | NodeType::AnsibleTask
                         | NodeType::AnsibleHandler
                 );
+                // A package variable can own the evaluation of its initializer.
+                let from_ok = from_ok
+                    || (from_type == NodeType::Variable
+                        && col.node_is_package_initializer_at(from_idx)?);
                 let to_ok = matches!(
                     to_type,
                     NodeType::Function
+                        | NodeType::CallableSet
                         | NodeType::PuppetClass
                         | NodeType::PuppetDefinedType
                         | NodeType::PuppetNode

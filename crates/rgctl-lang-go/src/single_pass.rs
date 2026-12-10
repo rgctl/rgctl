@@ -101,6 +101,7 @@ enum Visit<'a> {
     Pre(Node<'a>, usize),
     /// Pop one scope frame pushed on the matching Pre.
     LeaveScope,
+    LeaveInitializer,
     /// Pop a control-flow GuardBlock and decrement cognitive nesting.
     LeaveGuard,
 }
@@ -193,6 +194,10 @@ pub fn extract_all_single_pass_in_repo(
 
     let mut ctx = SinglePassCtx::new(dispatch);
     let mut relations = Vec::new();
+    let mut initializer_symbols = std::collections::HashMap::new();
+    let mut current_initializers = None;
+    let mut bodies = std::collections::HashMap::new();
+    let mut factory_returns = Vec::new();
     let mut pending_calls: Vec<PendingCall<'_>> = Vec::new();
     let mut call_bindings = GoCallBindings::default();
     let mut depth_warned = false;
@@ -201,6 +206,7 @@ pub fn extract_all_single_pass_in_repo(
 
     while let Some(visit) = stack.pop() {
         match visit {
+            Visit::LeaveInitializer => current_initializers = None,
             Visit::LeaveScope => {
                 if let Some(frame) = ctx.leave_scope() {
                     ctx.harvest_function_complexity(&frame);
@@ -256,8 +262,20 @@ pub fn extract_all_single_pass_in_repo(
                             .extend(plugin.extract_consts(node, source, &file_path_str)?);
                     }
                     "var_declaration" => {
-                        ctx.symbols
-                            .extend(plugin.extract_vars(node, source, &file_path_str)?);
+                        for symbol in plugin.extract_vars(node, source, &file_path_str)? {
+                            if ctx.scopes.current_function().is_none() {
+                                initializer_symbols
+                                    .entry(symbol.start_byte)
+                                    .or_insert_with(Vec::new)
+                                    .push(ctx.symbols.len());
+                            }
+                            ctx.symbols.push(symbol);
+                        }
+                    }
+                    "var_spec" if ctx.scopes.current_function().is_none() => {
+                        current_initializers =
+                            initializer_symbols.remove(&u32::try_from(node.start_byte()).ok());
+                        stack.push(Visit::LeaveInitializer);
                     }
                     "function_declaration" | "method_declaration" | "func_literal" => {
                         let mut func = plugin.extract_function(
@@ -274,6 +292,12 @@ pub fn extract_all_single_pass_in_repo(
                             as u32;
                         let name = func.name.clone();
                         let qn = func.qualified_name.clone().unwrap_or_else(|| name.clone());
+                        if let Some(name) = crate::semantics::returned_identifier(node) {
+                            factory_returns.push((ctx.symbols.len(), name));
+                        }
+                        if let Some(body) = node.child_by_field_name("body") {
+                            bodies.insert(ctx.symbols.len(), body.start_byte());
+                        }
                         ctx.symbols.push(func);
                         ctx.enter_scope(
                             ScopeKind::Function,
@@ -294,7 +318,9 @@ pub fn extract_all_single_pass_in_repo(
                 }
 
                 // --- Calls (deferred) ---
-                if GO_CALL_KINDS.contains(&kind) || kind == "type_conversion_expression" {
+                if GO_CALL_KINDS.contains(&kind)
+                    || matches!(kind, "type_conversion_expression" | "range_clause")
+                {
                     if let Some(frame) = ctx.scopes.current_function() {
                         if let Some(idx) = frame.symbol_idx {
                             pending_calls.push(PendingCall {
@@ -302,6 +328,11 @@ pub fn extract_all_single_pass_in_repo(
                                 from_symbol_idx: idx,
                             });
                         }
+                    } else if let Some(indices) = &current_initializers {
+                        pending_calls.extend(indices.iter().map(|&idx| PendingCall {
+                            node,
+                            from_symbol_idx: idx,
+                        }));
                     }
                 }
 
@@ -375,22 +406,82 @@ pub fn extract_all_single_pass_in_repo(
         (Some(pkg), None) => Some(std::borrow::Cow::Borrowed(pkg)),
         (None, _) => None,
     };
+    let call_file_index = CallFileIndex::new(file_path, &ctx.symbols)
+        .with_go_package_name(go_module.as_deref())
+        .with_go_bindings(call_bindings);
+    factory_returns.retain(|(_, ident)| {
+        ident
+            .utf8_text(source)
+            .is_ok_and(|name| !call_file_index.go_binding_contains(name, ident.start_byte()))
+    });
     let imports = crate::semantics::Imports::new(&ctx.symbols);
-    let calls = crate::semantics::Calls::new(&ctx.symbols, root);
+    let calls = crate::semantics::Calls::new(&ctx.symbols, bodies);
     let dispatch = crate::dispatch::Dispatch::new(
         root,
         source,
         &ctx.symbols,
         go_module.as_deref().unwrap_or(""),
     );
-    let call_file_index = CallFileIndex::new(file_path, &ctx.symbols)
-        .with_go_package_name(go_module.as_deref())
-        .with_go_bindings(call_bindings);
     for pending in pending_calls {
         let identity_relation_start = relations.len();
         let Some(from_fn) = ctx.symbols.get(pending.from_symbol_idx) else {
             continue;
         };
+        let special_source = (from_fn.symbol_type == SymbolType::Variable
+            || from_fn.name == "init"
+            || from_fn.name.starts_with("$lambda$"))
+        .then_some(from_fn.start_byte)
+        .flatten();
+        let literal = pending
+            .node
+            .child_by_field_name("function")
+            .map(crate::semantics::unparen)
+            .filter(|head| head.kind() == "func_literal");
+        let range = pending.node.kind() == "range_clause";
+        if range || literal.is_some() {
+            let Some(head) = literal.or_else(|| pending.node.child_by_field_name("right")) else {
+                continue;
+            };
+            if range
+                && !calls.possible_iterator(head, source, pending.from_symbol_idx, &call_file_index)
+            {
+                continue;
+            }
+            relations.push(Relation {
+                from: from_fn
+                    .qualified_name
+                    .as_deref()
+                    .unwrap_or(&from_fn.name)
+                    .to_owned(),
+                to: literal
+                    .and_then(|n| literal_names.get(&n.id()))
+                    .cloned()
+                    .unwrap_or_else(|| "<range>".to_owned()),
+                relation_type: RelationType::Calls,
+                location: SourceLocation {
+                    file: file_path_str.to_string(),
+                    start_line: head.start_position().row + 1,
+                    end_line: head.end_position().row + 1,
+                    start_column: head.start_position().column,
+                    end_column: head.end_position().column,
+                },
+                call_site_start_byte: u32::try_from(head.start_byte()).ok(),
+                indirect_call: true,
+                language: Some("go".into()),
+                call_signature: Some(Box::new(CallSignature {
+                    go_source_start: special_source,
+                    go_value_call: Some(Box::new(GoValueCall {
+                        iterator: range,
+                        arity: range.then_some(1),
+                        literal_start: literal.and_then(|n| u32::try_from(n.start_byte()).ok()),
+                        factory: None,
+                    })),
+                    ..Default::default()
+                })),
+                ..Default::default()
+            });
+            continue;
+        }
         let Some((head, indirect, type_arguments)) =
             calls.head(pending.node, source, &call_file_index)
         else {
@@ -408,7 +499,7 @@ pub fn extract_all_single_pass_in_repo(
             &mut relations,
         );
         imports.annotate(
-            pending.node,
+            head,
             source,
             &call_file_index,
             &mut relations[identity_relation_start..],
@@ -428,6 +519,16 @@ pub fn extract_all_single_pass_in_repo(
             (type_arguments, indirect),
             &call_file_index,
         );
+        signature.go_source_start = special_source;
+        signature.go_value_call = calls
+            .value_call(
+                pending.node,
+                source,
+                &call_file_index,
+                go_module.as_deref(),
+                indirect,
+            )
+            .map(Box::new);
         for relation in &mut relations[identity_relation_start..] {
             relation.explicit_generic_arity = signature
                 .type_arguments
@@ -448,9 +549,60 @@ pub fn extract_all_single_pass_in_repo(
             &mut signature,
             &mut relations[identity_relation_start..],
         );
+        // Record bare package values passed as arguments. Declaration resolution
+        // in pass two distinguishes a callable reference from other Go values.
+        if let (Some(package), Some(args)) = (
+            go_module.as_deref(),
+            pending.node.child_by_field_name("arguments"),
+        ) {
+            for arg in args
+                .named_children(&mut args.walk())
+                .map(crate::semantics::unparen)
+            {
+                if arg.kind() != "identifier" {
+                    continue;
+                }
+                let name = arg.utf8_text(source)?;
+                if call_file_index.go_binding_contains(name, arg.start_byte()) {
+                    continue;
+                }
+                relations.push(Relation {
+                    from: from_fn
+                        .qualified_name
+                        .as_deref()
+                        .unwrap_or(&from_fn.name)
+                        .to_owned(),
+                    to: name.to_owned(),
+                    to_type_hint: Some("function".into()),
+                    to_qualified_hint: Some(format!("{package}.{name}")),
+                    to_qualified_hint_origin: QualifiedNameOrigin::Package,
+                    relation_type: RelationType::References,
+                    call_signature: special_source.map(|offset| {
+                        Box::new(CallSignature {
+                            go_source_start: Some(offset),
+                            ..Default::default()
+                        })
+                    }),
+                    location: SourceLocation {
+                        file: file_path_str.to_string(),
+                        start_line: arg.start_position().row + 1,
+                        end_line: arg.end_position().row + 1,
+                        start_column: arg.start_position().column,
+                        end_column: arg.end_position().column,
+                    },
+                    language: Some("go".into()),
+                    ..Default::default()
+                });
+            }
+        }
     }
 
     dispatch.emit_hierarchy(file_path, &mut relations);
+    for (index, ident) in factory_returns {
+        if let Some(sig) = ctx.symbols[index].callable_signature.as_mut() {
+            sig.go_returned_function = Some(ident.utf8_text(source)?.into());
+        }
+    }
 
     rgctl_plugin_helpers::apply_framework_catalog(
         "go",
@@ -472,6 +624,6 @@ pub fn extract_all_single_pass_in_repo(
         &mut result.symbols,
         &mut result.relations,
     );
-    crate::dispatch::finalize_symbols(&mut result.symbols);
+    crate::dispatch::finalize_symbols(&mut result.symbols, file_path, source, root);
     Ok(result)
 }

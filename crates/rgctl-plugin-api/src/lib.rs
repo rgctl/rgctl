@@ -25,7 +25,10 @@ pub use parser_pool::{
     parse_with_pool, set_capture_last_tree, take_last_parsed_tree, with_thread_local_parser,
 };
 pub use scope_stack::{ScopeComplexity, ScopeFrame, ScopeKind, ScopeStack};
-pub use semantics::{BindingObserver, CallNamespace, LanguageSemantics, no_additional_bindings};
+pub use semantics::{
+    BindingObserver, CallNamespace, DeferredBinding, DeferredBindingPolicy, LanguageSemantics,
+    no_additional_bindings,
+};
 pub use signature::*;
 pub use single_pass::{
     COMPLEXITY_META_KEY, SinglePassCtx, ast_coverage_track_enabled, attach_complexity,
@@ -207,6 +210,9 @@ pub struct Symbol {
     /// Source type role when the storage node kind is less specific (e.g. mixin).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch_kind: Option<DispatchTypeKind>,
+    /// This Go variable owns an executable package initializer.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub package_initializer: bool,
 
     /// Exact declaring type when the callable QName encodes a trait/interface role.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -407,6 +413,7 @@ impl Default for Symbol {
             callable_signature: None,
             override_capability: None,
             dispatch_kind: None,
+            package_initializer: false,
             dispatch_owner: None,
             extension_receiver_type: None,
             extension_scope: None,
@@ -1061,6 +1068,11 @@ pub trait LanguagePlugin: Send + Sync {
 
     /// Executable language-owned ownership and binding rules.
     fn semantics(&self) -> Option<&'static LanguageSemantics> {
+        None
+    }
+
+    /// Language-owned rules for authoritative bindings in source-free snapshots.
+    fn deferred_binding_policy(&self) -> Option<DeferredBindingPolicy> {
         None
     }
 

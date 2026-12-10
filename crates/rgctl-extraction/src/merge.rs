@@ -30,11 +30,31 @@ pub struct ExportCandidate {
     pub file_path: String,
     /// Normalized module path segments from `<repo_name>/<file_path>` (+ qn).
     pub norm_segments: Vec<String>,
+    go_package_function: bool,
+}
+
+#[derive(Debug, Default)]
+struct GoFileImports {
+    defaults: FxHashSet<Box<str>>,
+    // GO111MODULE=off chooses the first matching directory in GOPATH.
+    // Preserve that choice even when only a shadowed copy is admitted so far.
+    selected_directories: FxHashMap<Box<str>, Box<str>>,
+}
+
+#[derive(Debug)]
+struct GoExportPackage {
+    path: Box<str>,
+    name: Option<Box<str>>,
+    directory: Option<Box<str>>,
 }
 
 /// Export indexes built across all input repositories.
 #[derive(Debug, Default)]
 pub struct CrossRepoExportIndex {
+    /// Portable Go module/package of each input source file, when known.
+    go_packages: FxHashMap<String, GoExportPackage>,
+    /// Default imports for a source file from its own input snapshot.
+    go_file_imports: FxHashMap<usize, FxHashMap<Box<str>, GoFileImports>>,
     /// Exact qualified-name → candidates.
     pub by_qualified: FxHashMap<String, Vec<(usize, Uuid)>>,
     /// Route qualified names (`route::METHOD /path`) → candidates.
@@ -224,13 +244,24 @@ fn namespace_node(mut node: Node, repo_name: &str) -> (Uuid, Node) {
     let old_id = node.id;
     node.properties
         .insert("repo_name".to_string(), repo_name.to_string());
+    if is_external_stub(&node) {
+        // External stubs have a reserved file sentinel. Namespace the input
+        // identity (including any prior merge) without inventing a source file.
+        node.file_path = Some("<external>".into());
+        node.id = deterministic_node_id_with_discriminator(
+            node.file_path.as_deref(),
+            node.name.as_str(),
+            node.node_type,
+            node.qualified_name.as_deref(),
+            Some(&format!("{repo_name}/{old_id}")),
+        );
+        return (old_id, node);
+    }
     if let Some(fp) = node.file_path.as_deref() {
-        if !fp.starts_with(&format!("{repo_name}/")) {
-            let namespaced = format!("{repo_name}/{fp}");
-            node.file_path = Some(namespaced.clone().into());
-            if node.node_type == NodeType::File {
-                node.name = namespaced.into();
-            }
+        let namespaced = format!("{repo_name}/{fp}");
+        node.file_path = Some(namespaced.clone().into());
+        if node.node_type == NodeType::File {
+            node.name = namespaced.into();
         }
     } else if node.node_type == NodeType::File {
         let namespaced = format!("{repo_name}/{}", node.name.as_str());
@@ -262,7 +293,22 @@ impl CrossRepoExportIndex {
     pub fn build(nodes: &[Node], node_repo: &HashMap<Uuid, usize>, repo_names: &[String]) -> Self {
         let mut index = Self::default();
         for node in nodes {
-            if is_external_stub(node) || node.node_type == NodeType::File {
+            if node.node_type == NodeType::File {
+                if let Some(path) = node.file_path.as_deref()
+                    && let Some(package) = node.get_property("go_import_path")
+                {
+                    index.go_packages.insert(
+                        path.to_owned(),
+                        GoExportPackage {
+                            path: package.into(),
+                            name: node.get_property("go_package").map(Into::into),
+                            directory: node.get_property("go_gopath_directory").map(Into::into),
+                        },
+                    );
+                }
+                continue;
+            }
+            if is_external_stub(node) {
                 continue;
             }
             let Some(&repo_idx) = node_repo.get(&node.id) else {
@@ -275,6 +321,28 @@ impl CrossRepoExportIndex {
                 .unwrap_or(node.name.as_str())
                 .to_string();
             let file_path = node.file_path.as_deref().unwrap_or("").to_string();
+            if node.node_type == NodeType::Import
+                && file_path.ends_with(".go")
+                && let Some(module) = node.qualified_name.as_deref()
+                && let Some(source) = file_path
+                    .strip_prefix(repo_name)
+                    .and_then(|p| p.strip_prefix('/'))
+            {
+                let imports = index
+                    .go_file_imports
+                    .entry(repo_idx)
+                    .or_default()
+                    .entry(source.into())
+                    .or_default();
+                if node.get_property("import_alias").is_none() {
+                    imports.defaults.insert(module.into());
+                }
+                if let Some(directory) = node.get_property("go_resolved_directory") {
+                    imports
+                        .selected_directories
+                        .insert(module.into(), directory.into());
+                }
+            }
             let simple = simple_name(node.name.as_str()).to_string();
             let norm_segments = candidate_norm_segments(repo_name, &file_path, &qn);
 
@@ -315,6 +383,9 @@ impl CrossRepoExportIndex {
                 .entry(simple)
                 .or_default()
                 .push(ExportCandidate {
+                    go_package_function: node.node_type == NodeType::Function
+                        && file_path.ends_with(".go")
+                        && node.get_property("receiver_type").is_none(),
                     repo_idx,
                     node_id: node.id,
                     node_type: node.node_type,
@@ -326,7 +397,109 @@ impl CrossRepoExportIndex {
         index
     }
 
+    fn resolve_package_binding(
+        &self,
+        rec: &ParkedRelationRecord,
+        src_repo: usize,
+    ) -> Option<ResolveOutcome> {
+        use rgctl_plugin_api::DeferredBinding::{
+            DefaultPackageCallable, PackageCallable, PackageType,
+        };
+        if !matches!(
+            rec.binding,
+            PackageCallable | DefaultPackageCallable | PackageType
+        ) {
+            return None;
+        }
+        let Some(module) = rec.import_module_hint.as_deref() else {
+            return Some(ResolveOutcome::Unresolved);
+        };
+        let source_imports = self
+            .go_file_imports
+            .get(&src_repo)
+            .and_then(|files| files.get(rec.from_file.as_str()));
+        let selected_directory = |path: &str| {
+            source_imports
+                .and_then(|imports| imports.selected_directories.get(path))
+                .map(AsRef::as_ref)
+        };
+        let selected = |package: &GoExportPackage| {
+            selected_directory(&package.path)
+                .is_none_or(|dir| package.directory.as_deref() == Some(dir))
+        };
+        if matches!(rec.binding, PackageCallable | DefaultPackageCallable) {
+            let from_source = rec.binding == DefaultPackageCallable;
+            let mut exact = smallvec::SmallVec::<[Uuid; 1]>::new();
+            for target in self.by_name.get(&rec.to_name).into_iter().flatten() {
+                if target.repo_idx != src_repo
+                    && target.go_package_function
+                    && self
+                        .go_packages
+                        .get(&target.file_path)
+                        .is_some_and(|package| {
+                            let imported = if from_source {
+                                source_imports
+                                    .is_some_and(|imports| imports.defaults.contains(&package.path))
+                            } else {
+                                package.path.as_ref() == module
+                            };
+                            imported
+                                && selected(package)
+                                && rec
+                                    .to_type_hint
+                                    .as_deref()
+                                    .is_none_or(|name| package.name.as_deref() == Some(name))
+                        })
+                {
+                    exact.push(target.node_id);
+                }
+            }
+            return Some(match exact.as_slice() {
+                [] => ResolveOutcome::Unresolved,
+                [id] => ResolveOutcome::Resolved(*id),
+                _ => ResolveOutcome::GoBuildAlternatives(exact),
+            });
+        }
+        // A Go import identifies a package independent of clone basenames.
+        // Two modules can export the exact same package, type and file names.
+        if rec.binding == PackageType
+            && let Some(candidates) = self.by_name.get(simple_name(&rec.to_name))
+        {
+            let mut exact = smallvec::SmallVec::<[Uuid; 1]>::new();
+            let mut all_known = true;
+            for candidate in candidates.iter().filter(|c| {
+                c.repo_idx != src_repo
+                    && (node_type_compatible(rec.relation_type, c.node_type)
+                        || c.node_type == NodeType::TypeAlias)
+            }) {
+                match self.go_packages.get(&candidate.file_path) {
+                    Some(package) if package.path.as_ref() == module && selected(package) => {
+                        exact.push(candidate.node_id)
+                    }
+                    None => all_known = false,
+                    _ => {}
+                }
+            }
+            match exact.as_slice() {
+                [id] => return Some(ResolveOutcome::Resolved(*id)),
+                [] => {}
+                // Build-constrained source files may each declare the imported type.
+                _ => return Some(ResolveOutcome::GoBuildAlternatives(exact)),
+            }
+            if all_known || selected_directory(module).is_some() {
+                return Some(ResolveOutcome::Unresolved);
+            }
+        }
+        None
+    }
+
     fn resolve_parked(&self, rec: &ParkedRelationRecord, src_repo: usize) -> ResolveOutcome {
+        if rec.binding.requires_source() {
+            return ResolveOutcome::Unresolved;
+        }
+        if let Some(result) = self.resolve_package_binding(rec, src_repo) {
+            return result;
+        }
         // Tier 1 — exact cross-repo qualified hint.
         if let Some(hint) = rec.to_qualified_hint.as_deref()
             && let Some(cands) = self.by_qualified.get(hint)
@@ -480,15 +653,58 @@ impl ExportCandidate {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ResolveOutcome {
     Resolved(Uuid),
+    GoBuildAlternatives(smallvec::SmallVec<[Uuid; 1]>),
     Ambiguous,
     Unresolved,
 }
 
+// Reserve every input basename before suffixing repeated names, so a generated
+// namespace cannot take the name of another repository (e.g. "service-2").
+fn merge_inputs(repos: &[PathBuf]) -> Result<Vec<(PathBuf, String)>> {
+    let mut inputs = Vec::with_capacity(repos.len());
+    let mut reserved = HashSet::new();
+    for repo in repos {
+        let dir = resolve_repo_rgctl_dir(repo)?;
+        let name = repo_display_name(repo, &dir);
+        reserved.insert(name.clone());
+        inputs.push((dir, name));
+    }
+    let mut counts = HashMap::new();
+    // Assign suffixes in path order independently of merge argument order.
+    let mut indices: Vec<_> = (0..inputs.len()).collect();
+    indices.sort_by(|&a, &b| inputs[a].0.cmp(&inputs[b].0));
+    for index in indices {
+        let name = &mut inputs[index].1;
+        let count = counts.entry(name.clone()).or_insert(0);
+        *count += 1;
+        if *count > 1 {
+            loop {
+                let candidate = format!("{name}-{count}");
+                if reserved.insert(candidate.clone()) {
+                    *name = candidate;
+                    break;
+                }
+                *count += 1;
+            }
+        }
+    }
+    Ok(inputs)
+}
+
 /// Merge multiple discovered repositories into one columnar snapshot under `out`.
 pub fn merge_repositories(repos: &[PathBuf], out: &Path) -> Result<MergeReport> {
+    merge_repositories_with_remap(repos, out, |_, _, _, _| Ok(()))
+}
+
+/// Supply each input snapshot's exact UUID mapping to a procedural archive merger.
+pub fn merge_repositories_with_remap(
+    repos: &[PathBuf],
+    out: &Path,
+    mut on_input: impl FnMut(&Path, &str, &str, &FxHashMap<Uuid, Uuid>) -> Result<()>,
+) -> Result<MergeReport> {
     if repos.is_empty() {
         return Err(Error::GraphError(
             "rgctl merge requires at least one repository path".into(),
@@ -496,98 +712,60 @@ pub fn merge_repositories(repos: &[PathBuf], out: &Path) -> Result<MergeReport> 
     }
 
     let mut repo_names = Vec::with_capacity(repos.len());
-    let mut per_repo_nodes: Vec<Vec<Node>> = Vec::with_capacity(repos.len());
-    let mut per_repo_edges: Vec<Vec<Edge>> = Vec::with_capacity(repos.len());
-    let mut per_repo_parked: Vec<Vec<ParkedRelationRecord>> = Vec::with_capacity(repos.len());
+    let mut merged_nodes = Vec::new();
+    let mut merged_edges = Vec::new();
+    let mut node_repo = HashMap::new();
+    let mut route_canonical = HashMap::new();
+    let mut seen_edges = HashSet::new();
+    let mut parked_with_repo = Vec::new();
 
-    for repo in repos {
-        let rgctl = resolve_repo_rgctl_dir(repo)?;
-        let name = repo_display_name(repo, &rgctl);
-        let snap = rgctl.join(SNAPSHOT_FILE);
-        let backend = MmappedGraphSnapshot::open(&snap)?.hydrate_backend()?;
-        let nodes = backend.all_nodes()?;
-        let edges = backend.all_edges()?;
-        let parked_path = rgctl.join(PARKED_RELATIONS_FILE);
-        let parked = if parked_path.is_file() {
-            load_parked_relations(&parked_path)?
-        } else {
-            Vec::new()
-        };
-        repo_names.push(name);
-        per_repo_nodes.push(nodes);
-        per_repo_edges.push(edges);
-        per_repo_parked.push(parked);
-    }
+    for (repo_idx, (rgctl, repo_name)) in merge_inputs(repos)?.into_iter().enumerate() {
+        let input = MmappedGraphSnapshot::open(&rgctl.join(SNAPSHOT_FILE))?.prepared()?;
 
-    // Namespace nodes; route dedup across repos.
-    let mut merged_nodes: Vec<Node> = Vec::new();
-    let mut node_repo: HashMap<Uuid, usize> = HashMap::new();
-    let mut route_canonical: HashMap<String, Uuid> = HashMap::new();
-    let mut id_remap: HashMap<Uuid, Uuid> = HashMap::new();
-
-    for (repo_idx, nodes) in per_repo_nodes.into_iter().enumerate() {
-        let repo_name = &repo_names[repo_idx];
-        for node in nodes {
-            let (old_id, node) = namespace_node(node, repo_name);
-            if old_id != node.id {
-                id_remap.insert(old_id, node.id);
+        // IDs in edges and parked records belong to this input snapshot. Assign
+        // their final merged IDs once, including canonical routes shared by inputs.
+        let mut id_remap = FxHashMap::default();
+        for node in input.nodes {
+            if node.node_type == NodeType::CallableSet {
+                return Err(rgctl_error::Error::GraphError(
+                    "legacy Go callable-set snapshot requires a fresh discover".into(),
+                ));
             }
+            let (old_id, node) = namespace_node(node, &repo_name);
             if is_route_node(&node) {
-                let route_key = node
-                    .qualified_name
-                    .as_deref()
-                    .unwrap_or(node.name.as_str())
-                    .to_string();
-                if let Some(&canon) = route_canonical.get(&route_key) {
+                let route_key = node.qualified_name.as_deref().unwrap_or(node.name.as_str());
+                if let Some(&canon) = route_canonical.get(route_key) {
                     id_remap.insert(old_id, canon);
-                    id_remap.insert(node.id, canon);
                     continue;
                 }
-                route_canonical.insert(route_key, node.id);
+                route_canonical.insert(route_key.to_owned(), node.id);
+            }
+            if node.id != old_id {
+                id_remap.insert(old_id, node.id);
             }
             node_repo.insert(node.id, repo_idx);
             merged_nodes.push(node);
         }
-    }
-
-    let remap = |id: Uuid| {
-        let mut cur = id;
-        // Follow at most a short remap chain (namespace → route canon).
-        for _ in 0..4 {
-            match id_remap.get(&cur) {
-                Some(&next) if next != cur => cur = next,
-                _ => break,
-            }
-        }
-        cur
-    };
-
-    let mut merged_edges: Vec<Edge> = Vec::new();
-    let mut seen_edges: HashSet<(Uuid, Uuid, EdgeType)> = HashSet::new();
-    for edges in per_repo_edges {
-        for mut edge in edges {
+        on_input(&rgctl, &repo_name, &input.content_digest, &id_remap)?;
+        let remap = |id| id_remap.get(&id).copied().unwrap_or(id);
+        for mut edge in input.edges {
             edge.from = remap(edge.from);
             edge.to = remap(edge.to);
-            let key = (edge.from, edge.to, edge.edge_type);
-            if seen_edges.insert(key) {
+            if seen_edges.insert((edge.from, edge.to, edge.edge_type)) {
                 merged_edges.push(edge);
             }
         }
-    }
-
-    // Remap parked from/stub ids for route dedup.
-    let mut parked_with_repo: Vec<(usize, ParkedRelationRecord)> = Vec::new();
-    let mut parked_relations_evaluated = 0usize;
-    for (repo_idx, parked) in per_repo_parked.into_iter().enumerate() {
-        for mut rec in parked {
-            parked_relations_evaluated += 1;
-            rec.from_node_id = remap(rec.from_node_id);
-            if let Some(stub) = rec.stub_node_id.as_mut() {
-                *stub = remap(*stub);
+        let parked_path = rgctl.join(PARKED_RELATIONS_FILE);
+        if parked_path.is_file() {
+            for mut rec in load_parked_relations(&parked_path)? {
+                rec.from_node_id = remap(rec.from_node_id);
+                rec.stub_node_id = rec.stub_node_id.map(remap);
+                parked_with_repo.push((repo_idx, rec));
             }
-            parked_with_repo.push((repo_idx, rec));
         }
+        repo_names.push(repo_name);
     }
+    let parked_relations_evaluated = parked_with_repo.len();
 
     let export_index = CrossRepoExportIndex::build(&merged_nodes, &node_repo, &repo_names);
 
@@ -612,48 +790,61 @@ pub fn merge_repositories(repos: &[PathBuf], out: &Path) -> Result<MergeReport> 
         }
     }
 
-    for (src_repo, rec) in &parked_with_repo {
-        match export_index.resolve_parked(rec, *src_repo) {
-            ResolveOutcome::Resolved(target) => {
-                let edge_type = relation_type_to_edge_type(rec.relation_type);
-                if let Some(stub) = rec.stub_node_id {
-                    // Remove any existing `from -> stub` edges before inserting `from -> target`
-                    // so we never create duplicate `(from, target, edge_type)` edges.
-                    let before_len = merged_edges.len();
-                    merged_edges.retain(|e| {
-                        let drop_it = e.from == rec.from_node_id && e.to == stub;
-                        if drop_it {
-                            seen_edges.remove(&(e.from, e.to, e.edge_type));
-                        }
-                        !drop_it
-                    });
-                    let removed = before_len - merged_edges.len();
-                    if removed > 0 {
-                        stubs_rewired += 1;
-                        if let Some(deg) = stub_remaining_degree.get_mut(&stub) {
-                            *deg = deg.saturating_sub(removed);
-                            if *deg == 0 {
-                                stubs_to_prune.insert(stub);
-                            }
-                        } else {
-                            stubs_to_prune.insert(stub);
-                        }
-                    } else if stub_remaining_degree.get(&stub).copied().unwrap_or(0) == 0 {
+    let mut pending_go = Vec::new();
+    for (src_repo, mut rec) in parked_with_repo {
+        let targets = match export_index.resolve_parked(&rec, src_repo) {
+            ResolveOutcome::Resolved(target) => smallvec::smallvec![target],
+            ResolveOutcome::GoBuildAlternatives(targets) => targets,
+            ResolveOutcome::Ambiguous => {
+                ambiguous_skipped += 1;
+                continue;
+            }
+            ResolveOutcome::Unresolved => {
+                if rec.from_file.ends_with(".go") {
+                    // UUIDs were translated into this output snapshot's namespace.
+                    rec.from_file = format!("{}/{}", repo_names[src_repo], rec.from_file);
+                    pending_go.push(rec);
+                }
+                continue;
+            }
+        };
+        let edge_type = relation_type_to_edge_type(rec.relation_type);
+        if let Some(stub) = rec.stub_node_id {
+            // Remove any existing `from -> stub` edges before inserting `from -> target`
+            // so we never create duplicate `(from, target, edge_type)` edges.
+            let before_len = merged_edges.len();
+            merged_edges.retain(|e| {
+                let drop_it = e.from == rec.from_node_id && e.to == stub;
+                if drop_it {
+                    seen_edges.remove(&(e.from, e.to, e.edge_type));
+                }
+                !drop_it
+            });
+            let removed = before_len - merged_edges.len();
+            if removed > 0 {
+                stubs_rewired += 1;
+                if let Some(deg) = stub_remaining_degree.get_mut(&stub) {
+                    *deg = deg.saturating_sub(removed);
+                    if *deg == 0 {
                         stubs_to_prune.insert(stub);
                     }
+                } else {
+                    stubs_to_prune.insert(stub);
                 }
-
-                let edge = Edge::new(rec.from_node_id, target, edge_type)
-                    .with_property("cross_repo".into(), "true".into())
-                    .with_property("call_site_line".into(), rec.call_site_line.to_string());
-                let key = (edge.from, edge.to, edge.edge_type);
-                if seen_edges.insert(key) {
-                    merged_edges.push(edge);
-                    cross_repo_edges_resolved += 1;
-                }
+            } else if stub_remaining_degree.get(&stub).copied().unwrap_or(0) == 0 {
+                stubs_to_prune.insert(stub);
             }
-            ResolveOutcome::Ambiguous => ambiguous_skipped += 1,
-            ResolveOutcome::Unresolved => {}
+        }
+
+        for target in targets {
+            let edge = Edge::new(rec.from_node_id, target, edge_type)
+                .with_property("cross_repo".into(), "true".into())
+                .with_property("call_site_line".into(), rec.call_site_line.to_string());
+            let key = (edge.from, edge.to, edge.edge_type);
+            if seen_edges.insert(key) {
+                merged_edges.push(edge);
+                cross_repo_edges_resolved += 1;
+            }
         }
     }
 
@@ -671,6 +862,13 @@ pub fn merge_repositories(repos: &[PathBuf], out: &Path) -> Result<MergeReport> 
         }
     }
 
+    if repos.len() > 1 {
+        crate::GraphBuilder::compose_go_method_sets(
+            &merged_nodes,
+            &mut merged_edges,
+            &mut seen_edges,
+        );
+    }
     let mut backend = MemoryBackend::new();
     backend.insert_nodes_batch(merged_nodes)?;
     backend.insert_edges_batch(merged_edges)?;
@@ -679,6 +877,11 @@ pub fn merge_repositories(repos: &[PathBuf], out: &Path) -> Result<MergeReport> 
     std::fs::create_dir_all(&out_rgctl)?;
     let out_snap = out_rgctl.join(SNAPSHOT_FILE);
     write_columnar_from_backend(&backend, &out_snap)?;
+    let parked_path = out_rgctl.join(PARKED_RELATIONS_FILE);
+    if !pending_go.is_empty() || parked_path.exists() {
+        // Refresh the output sidecar even when the last outstanding import resolved.
+        crate::parked_relations::save_parked_relations(&parked_path, &pending_go)?;
+    }
 
     let total_nodes = backend.all_nodes()?.len();
     let total_edges = backend.all_edges()?.len();

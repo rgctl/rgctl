@@ -11,7 +11,7 @@ use rgctl_graph::code_index::hash_code;
 use rgctl_graph::structural_sketch::{TokenBloom, build_token_bloom};
 use rgctl_plugin_api::{ConfigKey, Relation, Symbol, SymbolType};
 use rgctl_registry::LanguageRegistry;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,6 +28,124 @@ pub struct Extractor {
     /// Session / repo root used to store repo-relative paths in lossless sidecars.
     repo_root: Option<PathBuf>,
     go_module: Option<Arc<str>>,
+    go_path: Option<Arc<GoPath>>,
+}
+
+/// Explicit GOPATH source roots in Go search order. Cache a directory lookup
+/// (including a miss) once per imported package for concurrent file workers.
+#[derive(Default)]
+struct GoPath {
+    roots: Vec<PathBuf>,
+    packages: std::sync::RwLock<HashMap<String, Option<PathBuf>>>,
+}
+
+impl GoPath {
+    fn configured() -> Option<Arc<Self>> {
+        let paths = std::env::var_os("GOPATH")?;
+        let roots: Vec<_> = std::env::split_paths(&paths)
+            .filter(|path| path.is_absolute())
+            .map(|path| path.join("src"))
+            .map(|source| source.canonicalize().unwrap_or(source))
+            .collect();
+        (!roots.is_empty()).then(|| {
+            Arc::new(Self {
+                roots,
+                ..Default::default()
+            })
+        })
+    }
+
+    fn directory(&self, import: &str) -> Option<PathBuf> {
+        if let Some(target) = self
+            .packages
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(import)
+        {
+            return target.clone();
+        }
+        let path = Path::new(import);
+        let dir = (!import.is_empty()
+            && path
+                .components()
+                .all(|part| matches!(part, std::path::Component::Normal(_))))
+        .then(|| {
+            self.roots
+                .iter()
+                .map(|root| root.join(path))
+                .find(|p| p.is_dir())
+        })
+        .flatten();
+        self.packages
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(import.to_owned(), dir.clone());
+        dir
+    }
+
+    fn import_path(&self, dir: &Path) -> Option<String> {
+        let relative = self
+            .roots
+            .iter()
+            .find_map(|root| dir.strip_prefix(root).ok())?;
+        (!relative.as_os_str().is_empty()).then(|| relative.to_string_lossy().replace('\\', "/"))
+    }
+}
+
+fn go_resolution_context(root: &Path) -> (Option<Arc<str>>, Option<Arc<GoPath>>) {
+    let mut module = std::fs::read_to_string(root.join("go.mod"))
+        .ok()
+        .and_then(|text| {
+            text.lines().find_map(|line| {
+                let mut fields = line.split_whitespace();
+                (fields.next() == Some("module"))
+                    .then(|| {
+                        fields.next().map(|name| {
+                            Arc::<str>::from(name.trim_matches([char::from(34), char::from(96)]))
+                        })
+                    })
+                    .flatten()
+            })
+        });
+    let mode = std::env::var_os("GO111MODULE");
+    if mode.as_deref() == Some(std::ffi::OsStr::new("off")) {
+        module = None;
+    }
+    let go_path = if module.is_none() && mode.as_deref() != Some(std::ffi::OsStr::new("on")) {
+        GoPath::configured()
+    } else {
+        None
+    };
+    (module, go_path)
+}
+
+fn go_context_key(module: Option<&str>, search: Option<&GoPath>) -> String {
+    let mut digest = blake3::Hasher::new();
+    if let Some(name) = module {
+        digest.update(b"module\0");
+        digest.update(name.as_bytes());
+    } else if let Some(path) = search {
+        digest.update(b"gopath\0");
+        for root in &path.roots {
+            digest.update(root.as_os_str().as_encoded_bytes());
+            digest.update(&[0]);
+        }
+    }
+    digest.finalize().to_hex().to_string()
+}
+
+pub(crate) fn go_context_changed(
+    root: &Path,
+    key: &str,
+    selected: &BTreeMap<String, Option<PathBuf>>,
+) -> bool {
+    let (module, search) = go_resolution_context(root);
+    key != go_context_key(module.as_deref(), search.as_deref())
+        || search.is_some_and(|path| {
+            selected
+                .iter()
+                .any(|(name, expected)| path.directory(name).as_ref() != expected.as_ref())
+        })
 }
 
 /// Precomputed pass-1 work for one symbol (filled on extract workers).
@@ -53,6 +171,8 @@ pub struct SymbolPass1Prep {
     pub overload_disc: Option<u64>,
     /// Worker-extracted `(cyclomatic, cognitive, loc)` for `HotFunctionSummary`.
     pub hot_metrics: Option<(u32, u32, u32)>,
+    /// An explicit GOPATH selected the physical directory for this import.
+    pub go_gopath_import: bool,
     /// Whether the built node carries the `"field"` label.
     pub is_field_label: bool,
     /// Byte range `(offset, len)` inside [`FileExtraction::encoded_nodes_arena`].
@@ -90,6 +210,8 @@ pub struct FileExtraction {
     pub dispatch_policy: Option<rgctl_plugin_api::DispatchPolicy>,
     /// Language signature matcher captured on the extract worker.
     pub signature_matcher: Option<rgctl_plugin_api::SignatureMatcher>,
+    /// Binding policy captured on the extract worker for source-free merges.
+    pub deferred_binding_policy: Option<rgctl_plugin_api::DeferredBindingPolicy>,
     /// File-level module namespace for relative import targets (avoids symbol smuggling).
     pub file_namespace: Option<Box<str>>,
 }
@@ -126,6 +248,7 @@ impl Extractor {
             lossless: false,
             repo_root: None,
             go_module: None,
+            go_path: None,
         }
     }
 
@@ -144,24 +267,27 @@ impl Extractor {
     /// Set the repo root so lossless frames / CST entries use repo-relative paths.
     pub fn with_repo_root(mut self, root: impl Into<PathBuf>) -> Self {
         let root = root.into();
-        self.go_module = std::fs::read_to_string(root.join("go.mod"))
-            .ok()
-            .and_then(|text| {
-                text.lines().find_map(|line| {
-                    let mut fields = line.split_whitespace();
-                    (fields.next() == Some("module"))
-                        .then(|| {
-                            fields.next().map(|name| {
-                                Arc::<str>::from(
-                                    name.trim_matches([char::from(34), char::from(96)]),
-                                )
-                            })
-                        })
-                        .flatten()
-                })
-            });
+        (self.go_module, self.go_path) = go_resolution_context(&root);
         self.repo_root = Some(root);
         self
+    }
+
+    /// Search context captured for this extraction, independent of cached parser facts.
+    pub fn go_context_key(&self) -> String {
+        go_context_key(self.go_module.as_deref(), self.go_path.as_deref())
+    }
+
+    /// Distinct package lookups used by this extraction in explicit GOPATH mode.
+    /// An unresolved import may gain an admitted directory on a later update.
+    pub fn observed_go_imports(&self) -> BTreeMap<String, Option<PathBuf>> {
+        self.go_path.as_ref().map_or_else(BTreeMap::new, |path| {
+            path.packages
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .map(|(name, dir)| (name.clone(), dir.clone()))
+                .collect()
+        })
     }
 
     /// Whether lossless sidecars are requested.
@@ -272,24 +398,28 @@ impl Extractor {
             } else {
                 plugin.extract_all_in_repo(path, logical_path, &source)?
             };
-            if plugin.language_id() == "go"
-                && let (Some(module), Some(root)) = (&self.go_module, &self.repo_root)
-            {
+            if plugin.language_id() == "go" {
                 for symbol in &mut extracted.symbols {
-                    if let Some(binding) = symbol.import_binding.as_mut()
-                        && let Some(path) = binding.module.as_deref()
-                        && let Some(relative) = path.strip_prefix(module.as_ref())
-                        && (relative.is_empty() || relative.starts_with('/'))
-                    {
-                        let joined = root.join(relative.trim_start_matches('/'));
-                        let raw = joined.to_string_lossy().replace('\\', "/");
+                    let Some(binding) = symbol.import_binding.as_mut() else {
+                        continue;
+                    };
+                    let Some(import) = binding.module.as_deref() else {
+                        continue;
+                    };
+                    let target = self
+                        .go_module
+                        .as_deref()
+                        .zip(self.repo_root.as_ref())
+                        .and_then(|(module, root)| {
+                            let relative = import.strip_prefix(module)?;
+                            (relative.is_empty() || relative.starts_with('/'))
+                                .then(|| root.join(relative.trim_start_matches('/')))
+                        })
+                        .or_else(|| self.go_path.as_ref()?.directory(import));
+                    if let Some(dir) = target {
+                        let raw = dir.to_string_lossy().replace('\\', "/");
                         let trimmed = raw.trim_start_matches("./").trim_end_matches('/');
-                        let dir_key = if trimmed.is_empty() {
-                            "/".to_owned()
-                        } else {
-                            format!("{trimmed}/")
-                        };
-                        binding.target_file = Some(dir_key.into_boxed_str());
+                        binding.target_file = Some(format!("{trimmed}/").into_boxed_str());
                     }
                 }
             }
@@ -300,7 +430,7 @@ impl Extractor {
             );
             let file_namespace: Option<Box<str>> = matches!(
                 plugin.language_id(),
-                "javascript" | "typescript" | "python" | "dart"
+                "javascript" | "typescript" | "python" | "dart" | "go"
             )
             .then(|| extracted.file_namespace.as_deref().map(Box::<str>::from))
             .flatten();
@@ -310,6 +440,9 @@ impl Extractor {
                     .iter_mut()
                     .find(|symbol| symbol.import_binding.is_none())
             {
+                if plugin.language_id() == "go" {
+                    symbol.language = Some("go".into());
+                }
                 // Carry the existing per-file qualification context once, not
                 // one duplicate namespace allocation for every declaration.
                 symbol
@@ -320,8 +453,11 @@ impl Extractor {
             let dispatch_policy = rules.map(|r| r.dispatch_policy);
             let signature_matcher = rules.and_then(|r| r.signature_matcher);
             let config_usages = ConfigUsageDetector::detect(plugin.language_id(), &source, path);
-            let (symbol_preps, encoded_nodes_arena) =
-                prepare_symbol_pass1(&source, &extracted.symbols);
+            let (symbol_preps, encoded_nodes_arena) = prepare_symbol_pass1(
+                &source,
+                &extracted.symbols,
+                self.go_path.is_some() && plugin.language_id() == "go",
+            );
             let (lossless_frame, green_cst) =
                 self.maybe_lossless_sidecars(path, &source, *digest.as_bytes(), plugin.as_ref())?;
             return Ok(FileExtraction {
@@ -339,6 +475,7 @@ impl Extractor {
                 green_cst,
                 dispatch_policy,
                 signature_matcher,
+                deferred_binding_policy: plugin.deferred_binding_policy(),
                 file_namespace,
             });
         }
@@ -346,7 +483,8 @@ impl Extractor {
         // Manifests: Dependency extractors (section 3).
         if self.registry.is_manifest_file(path) {
             let (symbols, relations) = crate::manifests::extract_manifest(path, &source);
-            let (symbol_preps, encoded_nodes_arena) = prepare_symbol_pass1(&source, &symbols);
+            let (symbol_preps, encoded_nodes_arena) =
+                prepare_symbol_pass1(&source, &symbols, false);
             return Ok(FileExtraction {
                 path: path.to_path_buf(),
                 file_hash,
@@ -362,6 +500,7 @@ impl Extractor {
                 green_cst: None,
                 dispatch_policy: None,
                 signature_matcher: None,
+                deferred_binding_policy: None,
                 file_namespace: None,
             });
         }
@@ -383,6 +522,7 @@ impl Extractor {
                 green_cst: None,
                 dispatch_policy: None,
                 signature_matcher: None,
+                deferred_binding_policy: None,
                 file_namespace: None,
             });
         }
@@ -468,6 +608,9 @@ impl Extractor {
         if let Some(matcher) = extraction.signature_matcher {
             builder.register_signature_matcher(&path_lossy, matcher);
         }
+        if let Some(policy) = extraction.deferred_binding_policy {
+            builder.register_deferred_binding_policy(&path_lossy, policy);
+        }
         if let Some(namespace) = extraction.file_namespace.take() {
             builder.register_file_namespace(&path_lossy, namespace);
         }
@@ -485,9 +628,30 @@ impl Extractor {
         }
         drop(path_lossy);
 
-        let file_id = builder.ensure_file_node_with_source(
+        let go_import_path = (extraction.path.extension().is_some_and(|ext| ext == "go"))
+            .then(|| {
+                let dir = extraction.path.parent()?;
+                if let Some((module, root)) = self.go_module.as_deref().zip(self.repo_root.as_ref())
+                {
+                    let relative = dir
+                        .strip_prefix(root)
+                        .ok()?
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    return Some(if relative.is_empty() {
+                        module.to_owned()
+                    } else {
+                        format!("{module}/{relative}")
+                    });
+                }
+                self.go_path.as_ref()?.import_path(dir)
+            })
+            .flatten();
+        let file_id = builder.ensure_source_file(
             &extraction.path,
             (!extraction.source.is_empty()).then_some(extraction.source.as_slice()),
+            go_import_path,
+            self.go_path.is_some(),
         );
         builder.merge_content_blobs(&extraction.content_blobs);
 
@@ -798,9 +962,10 @@ fn symbol_body_from_source<'a>(
 ) -> Option<&'a str> {
     // Shared callable extraction opts into exact-byte hashing. Other plugins'
     // scalar writeback ranges must not change their existing line-based hashes.
-    let exact_callable =
-        symbol.callable_role_str().is_some() || symbol.identity_discriminator_str().is_some();
-    if exact_callable && let (Some(start), Some(end)) = (symbol.start_byte, symbol.end_byte) {
+    let exact_body = symbol.package_initializer
+        || symbol.callable_role_str().is_some()
+        || symbol.identity_discriminator_str().is_some();
+    if exact_body && let (Some(start), Some(end)) = (symbol.start_byte, symbol.end_byte) {
         return std::str::from_utf8(source.get(start as usize..end as usize)?)
             .ok()
             .filter(|body| !body.is_empty());
@@ -830,7 +995,11 @@ fn repo_relative_path(repo_root: Option<&Path>, path: &Path) -> String {
     rgctl_graph::normalize_path_str(&rel.to_string_lossy()).into_owned()
 }
 
-fn prepare_symbol_pass1(source: &[u8], symbols: &[Symbol]) -> (Vec<SymbolPass1Prep>, Vec<u8>) {
+fn prepare_symbol_pass1(
+    source: &[u8],
+    symbols: &[Symbol],
+    go_gopath: bool,
+) -> (Vec<SymbolPass1Prep>, Vec<u8>) {
     if symbols.is_empty() {
         return (Vec::new(), Vec::new());
     }
@@ -868,6 +1037,11 @@ fn prepare_symbol_pass1(source: &[u8], symbols: &[Symbol]) -> (Vec<SymbolPass1Pr
                 semantic_tags,
             ));
             (code_hash, token_bloom)
+        } else if symbol.package_initializer {
+            (
+                symbol_body_from_source(source, &offsets, symbol).map(hash_code),
+                None,
+            )
         } else {
             (None, None)
         };
@@ -887,6 +1061,7 @@ fn prepare_symbol_pass1(source: &[u8], symbols: &[Symbol]) -> (Vec<SymbolPass1Pr
         let overload_disc = (is_callable && !has_disc).then(|| overload_disc_for_symbol(symbol));
 
         let mut prep = SymbolPass1Prep {
+            go_gopath_import: go_gopath && symbol.import_binding.is_some(),
             code_hash: code_hash.clone(),
             token_bloom,
             start_byte: symbol.start_byte,

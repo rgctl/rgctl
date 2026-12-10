@@ -53,6 +53,8 @@ pub(crate) const NODE_TYPE_MASK: u16 = 0x0FFF;
 pub(crate) const NODE_DECLARATION_BIT: u16 = 1 << 12;
 /// Bit offset of the visibility bits inside `NodeRow.node_type`.
 const NODE_VISIBILITY_SHIFT: u16 = 14;
+const NODE_PACKAGE_INITIALIZER_BIT: u16 = 1 << 13;
+const PACKAGE_INITIALIZER_LABEL: &str = "package_initializer";
 
 const HEADER_SIZE: usize = 136;
 const NODE_ROW_SIZE: usize = 64;
@@ -1119,6 +1121,18 @@ impl ColumnarGraphMmap {
         )
     }
 
+    /// Borrow the declaration signature from the string pool without decoding a node.
+    pub fn node_signature_str(&self, idx: usize) -> Result<Option<&str>> {
+        let row = self.node_row_at(idx)?;
+        optional_string_at(
+            self.mmap.as_ref(),
+            self.offset_strings as usize,
+            self.offset_strings_len as usize,
+            row.signature_off,
+            row.signature_len,
+        )
+    }
+
     /// Hot-column [`NodeType`] at index (no cold_ext).
     pub fn node_type_at(&self, idx: usize) -> Result<NodeType> {
         node_type_from_u16(self.node_row_at(idx)?.node_type & NODE_TYPE_MASK)
@@ -1128,6 +1142,11 @@ impl ColumnarGraphMmap {
     /// interface signature). Hot column read — no `NodeExtension` decode.
     pub fn node_is_declaration_at(&self, idx: usize) -> Result<bool> {
         Ok(self.node_row_at(idx)?.node_type & NODE_DECLARATION_BIT != 0)
+    }
+
+    /// Whether this row represents an executable package initializer.
+    pub fn node_is_package_initializer_at(&self, idx: usize) -> Result<bool> {
+        Ok(self.node_row_at(idx)?.node_type & NODE_PACKAGE_INITIALIZER_BIT != 0)
     }
 
     /// Normalized visibility bits packed in the `NodeRow.node_type` high bits
@@ -1188,6 +1207,20 @@ impl ColumnarGraphMmap {
         borrowed_optional_string(bytes, &mut 0)
     }
 
+    /// Borrow the source hash from the fixed prefix of the node extension.
+    pub fn node_code_hash_str(&self, idx: usize) -> Result<Option<&str>> {
+        let Some(bytes) = self.extension_bytes_at(idx)? else {
+            return Ok(None);
+        };
+        let mut offset = 0;
+        borrowed_optional_string(bytes, &mut offset)?; // qualified name
+        if self.format_version >= 3 {
+            borrowed_optional_string(bytes, &mut offset)?;
+        }
+        borrowed_optional_string(bytes, &mut offset)?; // return type
+        borrowed_optional_string(bytes, &mut offset)
+    }
+
     /// Borrow canonical identity without decoding parameters, properties or labels.
     pub fn node_identity_discriminator_str(&self, idx: usize) -> Result<Option<&str>> {
         if self.format_version < 3 {
@@ -1199,6 +1232,44 @@ impl ColumnarGraphMmap {
         let mut offset = 0;
         borrowed_optional_string(bytes, &mut offset)?;
         borrowed_optional_string(bytes, &mut offset)
+    }
+
+    /// Query one property without hydrating the parameter map, labels or node.
+    pub fn node_property_starts_with(&self, idx: usize, key: &str, prefix: &str) -> Result<bool> {
+        if self.format_version < 3 {
+            return Ok(self
+                .materialize_node_at(idx)?
+                .get_property(key)
+                .is_some_and(|s| s.starts_with(prefix)));
+        }
+        let Some(bytes) = self.extension_bytes_at(idx)? else {
+            return Ok(false);
+        };
+        let malformed = || Error::SerdeError("node extension property out of range".into());
+        let props = split_v3_extension_slices(bytes)
+            .ok_or_else(malformed)?
+            .props_and_labels;
+        let count = u64::from_le_bytes(
+            props
+                .get(..8)
+                .ok_or_else(malformed)?
+                .try_into()
+                .map_err(|_| malformed())?,
+        );
+        let mut offset = 8;
+        for _ in 0..count {
+            let mut field = || {
+                let start = offset + 8;
+                skip_bincode_str(props, &mut offset, props.len())?;
+                props.get(start..offset)
+            };
+            let name = field().ok_or_else(malformed)?;
+            let value = field().ok_or_else(malformed)?;
+            if name == key.as_bytes() {
+                return Ok(value.starts_with(prefix.as_bytes()));
+            }
+        }
+        Ok(false)
     }
 
     /// Whether a base node should be dropped for invalidated file paths (no full materialize).
@@ -2026,6 +2097,7 @@ pub(crate) fn node_type_to_u16(t: NodeType) -> u16 {
         NodeType::Annotation => 35,
         // 36/37 were KantraRuleset/KantraRule (retired); do not reuse.
         NodeType::PuppetNode => 38,
+        NodeType::CallableSet => 39,
     }
 }
 
@@ -2068,7 +2140,7 @@ pub(crate) fn node_type_from_u16(v: u16) -> Result<NodeType> {
         34 => NodeType::PuppetFact,
         35 => NodeType::Annotation,
         // Retired KantraRuleset (36) / KantraRule (37) — reserved slots; PuppetNode stays 38.
-        36 | 37 => {
+        36 | 37 | 39 => {
             return Err(Error::SerdeError(format!(
                 "retired node type code {v} (former KantraRuleset/KantraRule)"
             )));
@@ -2195,10 +2267,20 @@ fn node_to_row(
     let name_rel_offset = node.name_rel_offset.unwrap_or(NodeRow::NAME_REL_NONE);
     let start_byte = node.start_byte.unwrap_or(NodeRow::START_BYTE_NONE);
     let declaration_bit = u16::from(node.get_property("callable_role") == Some("declaration"));
+    let initializer_bit = if node
+        .labels
+        .iter()
+        .any(|label| label == PACKAGE_INITIALIZER_LABEL)
+    {
+        NODE_PACKAGE_INITIALIZER_BIT
+    } else {
+        0
+    };
     NodeRow {
         id: *node.id.as_bytes(),
         node_type: node_type_to_u16(node.node_type)
             | (declaration_bit << 12)
+            | initializer_bit
             | ((node.visibility as u16) << NODE_VISIBILITY_SHIFT),
         name_rel_offset,
         name_off: name_off.off,

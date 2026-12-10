@@ -252,7 +252,7 @@ fn extract(
     materialize_fields: bool,
 ) -> (Vec<Node>, Vec<Edge>) {
     let registry = shared_registry();
-    let extractor = Extractor::new(Arc::clone(&registry)).with_repo_root(root.to_path_buf());
+    let extractor = Extractor::new(Arc::clone(&registry)).with_repo_root(root);
     let mut builder = GraphBuilder::new();
     builder.set_materialize_fields(materialize_fields);
     let (_stats, tails, _lossless) = stream_into_graph(
@@ -987,7 +987,7 @@ fn merge_stitches_cross_repo_overload_call() {
     fs::create_dir_all(client.join("src")).unwrap();
     fs::write(
         service.join("src/Service.java"),
-        "package svc;\npublic class Service {\n  public int serve(int x) { return x; }\n  public String serve(String s) { return s; }\n}\n",
+        "package svc;\npublic class Service {\n  public static int serve(int x) { return x; }\n  public static String serve(String s) { return s; }\n}\n",
     )
     .unwrap();
     fs::write(

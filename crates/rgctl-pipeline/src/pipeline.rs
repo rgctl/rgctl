@@ -183,9 +183,22 @@ impl ProcessingPipeline {
         } else {
             None
         };
+        // A scan may cover a subtree of its repository. An unrelated output
+        // directory, however, cannot supply module declarations or source paths.
+        let store_contains_source = source_root.starts_with(store)
+            || source_root
+                .canonicalize()
+                .ok()
+                .zip(store.canonicalize().ok())
+                .is_some_and(|(source, store)| source.starts_with(store));
+        let repo_root = if store_contains_source {
+            store
+        } else {
+            source_root
+        };
         let mut extractor = Extractor::new(Arc::clone(&self.registry))
             .with_lossless(self.config.lossless)
-            .with_repo_root(source_root.to_path_buf());
+            .with_repo_root(repo_root);
         if let Some(ref facts) = facts {
             extractor = extractor.with_facts_cache(Arc::clone(facts));
         }
@@ -268,7 +281,11 @@ impl ProcessingPipeline {
         let digest = write_columnar_from_spill(finished, snapshot_path)?;
         let spill_elapsed = spill_start.elapsed();
         let sidecar_start = Instant::now();
-        rgctl_extraction::callable_resolution::mark_current(store)?;
+        let go_context = files
+            .iter()
+            .any(|path| path.extension().is_some_and(|ext| ext == "go"))
+            .then_some(&extractor);
+        rgctl_extraction::callable_resolution::mark_current_with_go(store, repo_root, go_context)?;
         if !annotation_args.is_empty()
             && let Some(parent) = snapshot_path.parent()
         {

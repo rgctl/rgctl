@@ -245,6 +245,8 @@ pub enum NodeType {
     PuppetFact,
     /// Puppet node definition (`node { ... }`)
     PuppetNode,
+    /// Abstract target set for an invocation through a callable value.
+    CallableSet,
 }
 
 /// Edge types representing relationships between nodes
