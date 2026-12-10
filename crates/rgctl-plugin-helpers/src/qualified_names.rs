@@ -490,6 +490,21 @@ pub fn qualify_in_repo(language: &str, logical_path: &Path, result: &mut Extract
         }
     }
 
+    if language == "go" {
+        for relation in &mut result.relations {
+            if let Some(factory) = relation
+                .call_signature
+                .as_mut()
+                .and_then(|s| s.go_value_call.as_mut())
+                .and_then(|v| v.factory.as_mut())
+                && let Some(suffix) = factory
+                    .strip_prefix(&old_context)
+                    .and_then(|s| s.strip_prefix('.'))
+            {
+                *factory = format!("{module}.{suffix}").into_boxed_str();
+            }
+        }
+    }
     if !result.relations.is_empty() {
         let mut old_to_new: FxHashMap<&str, (Option<&str>, &str)> =
             FxHashMap::with_capacity_and_hasher(old_names.len(), Default::default());
@@ -544,7 +559,8 @@ pub fn qualify_in_repo(language: &str, logical_path: &Path, result: &mut Extract
         }
     }
 
-    result.file_namespace = any_file_origin_kept.then(|| module.into_boxed_str());
+    result.file_namespace =
+        (language == "go" || any_file_origin_kept).then(|| module.into_boxed_str());
     if !cleared_prefixes.is_empty() {
         let policy = match language {
             "typescript" => crate::callable_identity::Policy::Typescript,

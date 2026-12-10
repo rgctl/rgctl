@@ -72,11 +72,11 @@ Deep stage timings and reference machine notes: [docs/internal/profile.md](docs/
 
 ### Gate A — cross-language regression
 
-| Corpus | Test gate | Discover | Baseline (ref M3 Pro, +10%) |
+| Corpus | Test gate | Discover | Baseline (+10% tolerance) |
 |--------|-----------|----------|------------------------------|
 | Linux kernel | `linux_cold_discover_within_baseline` | default | **48 s** wall (2026-11-17; ~40.9 s measured, ~7.4 GB peak footprint) |
 | Apache Kafka | `kafka_cold_discover_within_baseline` | default | **9.5 s** wall (2026-11-17; ~8.7 s measured) |
-| metasfresh | `metasfresh_cold_discover_within_baseline` | `--full` | **38 s** process elapsed (2026-11-17; ~32.3–35.7 s across all 3 passes) |
+| metasfresh | `metasfresh_cold_discover_within_baseline` | `--full` | **48 s** process elapsed ([pinned corpus](docs/internal/profile.md), M4 Pro, 2026-12-10) |
 | Discourse | `discourse_cold_discover_with_cfg_within_baseline` | `-l ruby --with-cfg` | **7 s** wall (2026-11-17; ~4.6 s measured, bounded AST/CFG recursion) |
 
 ```bash

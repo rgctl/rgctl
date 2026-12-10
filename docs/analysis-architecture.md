@@ -1,6 +1,6 @@
 # `rgctl` Graph Analysis, CPG & Reachability Architecture
 
-This document specifies the **macro-level graph analytics and intra-procedural Code Property Graph (CPG) architecture** of `rgctl` (`crates/rgctl-analysis`). It details the three-tier memory model, CSR projection and topology residency, centrality and community detection algorithms, SCC-condensed blast-radius reachability, and the indexed v17 `cfg_pdg.archive.bin` archive. For the full byte-level specification of `rgctl`'s CSR layouts and zero-copy mmap readers, see [**CSR Topology & Zero-Copy Graph Architecture**](design/csr-topology-architecture.md).
+This document specifies the **macro-level graph analytics and intra-procedural Code Property Graph (CPG) architecture** of `rgctl` (`crates/rgctl-analysis`). It details the three-tier memory model, CSR projection and topology residency, centrality and community detection algorithms, SCC-condensed blast-radius reachability, and the indexed v22 `cfg_pdg.archive.bin` archive. For the full byte-level specification of `rgctl`'s CSR layouts and zero-copy mmap readers, see [**CSR Topology & Zero-Copy Graph Architecture**](design/csr-topology-architecture.md).
 
 ---
 
@@ -96,24 +96,23 @@ All constants below are verified directly against [`crates/rgctl-analysis/src/ce
 | `DEFAULT_HYPERBALL_ROUNDS` | `16` (`8` when $V > 500,000$) | `centrality_approx.rs` | Maximum diameter rounds for `HyperBallHarmonic` (`LARGE_GRAPH_HYPERBALL_ROUNDS = 8` above `LARGE_GRAPH_HYPERBALL_NODE_LIMIT = 500_000`). |
 | `HubStripPolicy::MeanPlusFourSigma` | $\mu + 4\sigma$ (`min_degree = 32`) | `community.rs` | Strips omnipresent utility hubs whose total degree exceeds $\max(32, \mu + 4\sigma)$ prior to Fast-Leiden community clustering, then re-attaches them by majority neighbor vote. |
 
-### 3.3 Hybrid CPG Archive v17 Binary Layout (`.rgctl/analysis/cfg_pdg.archive.bin`)
+### 3.3 Hybrid CPG Archive v22 Binary Layout (`.rgctl/analysis/cfg_pdg.archive.bin`)
 
 Implemented in [`crates/rgctl-analysis/src/cfg_pdg_archive.rs`](../crates/rgctl-analysis/src/cfg_pdg_archive.rs). Supports both whole-repo discovery (`rgctl discover --with-cfg`) and lazy single-function append (`ensure_cfg_pdg_for_source`).
 
-Version 17 retains the indexed footer layout, carries a validated procedural
+Version 22 retains the indexed footer layout, carries a validated procedural
 semantics revision on each CFG, and supports compact optional procedural
 operand pools (`Option<FunctionOperands>`). Default `rgctl discover --with-cfg`
-and `--full` omit eager operand lowering (`OperandStatus::NotBuilt`, 1-byte
-`None` on disk) to keep archive size and CPU overhead flat, while
-`--with-operands` (`RGCTL_WITH_OPERANDS=1`), `rgctl inspect <fn> cfg`, and
-on-demand operand/receiver queries lower full operand pools from source;
-see [procedural semantics revisions](design/procedural-semantics.md).
+and `--full` omit eager operand lowering (`OperandStatus::NotBuilt`). Use
+`--with-operands` (`RGCTL_WITH_OPERANDS=1`) to capture operands during discovery.
+Inspection and on-demand queries can also lower operands from source.
+For compatibility details, see [procedural semantics revisions](design/procedural-semantics.md).
 
 #### Header, Payloads, Sorted 32-Byte TOC & 16-Byte EOF Trailer
 
 | Region | Size / Alignment | Fields & Layout | Description |
 | :--- | :--- | :--- | :--- |
-| **Header** | Variable (`12 B + digest_len`) | `magic: [u8; 4]` (`b"RBCP"`), `version: u32` (`17`), `digest_len: u32`, `graph_digest: [u8; digest_len]` | Validates archive format (`ARCHIVE_VERSION = 17`) and matches the parent snapshot `content_digest`. |
+| **Header** | Variable (`12 B + digest_len`) | `magic: [u8; 4]` (`b"RBCP"`), `version: u32` (`22`), `digest_len: u32`, `graph_digest: [u8; digest_len]` | Validates archive format (`ARCHIVE_VERSION = 22`) and matches the parent snapshot `content_digest`. |
 | **Record Payloads** | Contiguous (`bincode`) | Sequence of serialized [`CfgPdgRecord`](../crates/rgctl-analysis/src/cfg_pdg_archive.rs#L52-L75) (`function_id`, `code_hash`, `function_name`, `file_path`, `Arc<ControlFlowGraph>`, `Arc<ProgramDependenceGraph>`) | Streamed sequentially during `discover --with-cfg` or appended before the new TOC footer by `ensure_cfg_pdg_for_source`. |
 | **Sorted TOC Array** | `toc_count × 32 B` (8-byte aligned) | `key_bytes: [u8; 16]` (UUID bytes, sorted ascending), `offset: u64` (LE), `len: u32` (LE), `flags: u32` (LE: `TOC_FLAG_PRIMARY = 0`, `TOC_FLAG_STABLE_ALIAS = 1`) | [`TocEntry`](../crates/rgctl-analysis/src/cfg_pdg_archive.rs#L126-L157) (`TOC_ENTRY_SIZE = 32`); enables $O(1)$ mmap open and $O(\log F)$ binary search by either graph `NodeId` UUID or `stable_record_uuid(file, name)`. |
 | **EOF Trailer** | `16 B` (`TOC_TRAILER_SIZE`) | `toc_offset: u64` (LE), `toc_count: u32` (LE), `footer_magic: u32` (`0x3354_4F43` = `b"TOC3"`) | Located at `file_len - 16` so `CfgPdgArchiveMmap::open` locates the TOC slice in $O(1)$ without scanning payloads. |
@@ -143,7 +142,7 @@ rgctl inspect <symbol> cfg --prune -f json
 rgctl inspect <symbol> pdg --edge-layer all --def-use -f json
 rgctl inspect <symbol> dom --frontiers -f json
 
-# Program slicing (backward, forward, taint, chop) — lazily populates v17 cfg_pdg.archive.bin
+# Program slicing (backward, forward, taint, chop) — lazily populates v22 cfg_pdg.archive.bin
 rgctl slice <file_or_symbol> --line 42 --variable x -f json
 rgctl slice <file_or_symbol> --line 42 --taint -f json
 

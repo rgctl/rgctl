@@ -293,16 +293,11 @@ impl<'a> GraphCompactor<'a> {
             }
         }
 
-        // Keep base edges only when both endpoints are alive and the source (`from`)
-        // is still a kept base node (its file was not invalidated). Invalidated-source
-        // edges are replaced by `delta.new_edges` so omitted CALLs stay omitted (#124).
+        // Source-site edges are replaced when their caller is re-extracted.
         let mut edge_meta: Vec<(Uuid, Uuid, u8, [u8; 7])> = Vec::new();
         self.base
             .for_each_edge_with_pad(|from, to, edge_type, pad| {
-                if node_alive(&entries, from)
-                    && node_alive(&entries, to)
-                    && source_is_base(&entries, from)
-                {
+                if source_is_base(&entries, from) && node_alive(&entries, to) {
                     edge_meta.push((from, to, edge_type_to_u8(edge_type), pad));
                     stats.edges_kept += 1;
                 } else {

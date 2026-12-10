@@ -66,6 +66,8 @@ impl TypeFacts {
 pub struct OverrideResolver {
     types: HashMap<Uuid, TypeFacts>,
     methods: HashMap<Uuid, OverrideMethod>,
+    // A declaration can belong to more than one source owner.
+    additional_owners: Vec<(Uuid, Uuid)>,
     invalid: HashSet<Uuid>,
     prepared: bool,
 }
@@ -111,6 +113,41 @@ impl OverrideResolver {
         self.prepared = false;
     }
 
+    /// Borrow the type inventory for an extraction policy.
+    pub fn types(&self) -> impl Iterator<Item = (Uuid, DispatchTypeKind, DispatchPolicy)> + '_ {
+        self.types
+            .iter()
+            .map(|(&id, facts)| (id, facts.kind, facts.policy))
+    }
+
+    /// Borrow exact direct bases in source declaration order.
+    pub fn bases(&self, owner: Uuid) -> &[(Uuid, HeritageKind)] {
+        self.types
+            .get(&owner)
+            .map_or(&[], |facts| facts.bases.as_slice())
+    }
+
+    /// Borrow indexed method families on this exact owner.
+    pub fn method_families(&self, owner: Uuid) -> impl Iterator<Item = (&str, &[Uuid])> + '_ {
+        self.types.get(&owner).into_iter().flat_map(|facts| {
+            facts
+                .methods
+                .iter()
+                .map(|(name, methods)| (name.as_ref(), methods.as_slice()))
+        })
+    }
+
+    /// Retrieve the exact kind of a recorded source owner.
+    pub fn type_kind(&self, owner: Uuid) -> Option<DispatchTypeKind> {
+        self.types.get(&owner).map(|facts| facts.kind)
+    }
+
+    /// Attach an existing source method to another declaration of its receiver.
+    pub fn add_alternative_owner(&mut self, owner: Uuid, method: Uuid) {
+        self.additional_owners.push((owner, method));
+        self.prepared = false;
+    }
+
     /// Compute bounded iterative linearizations once after hierarchy construction.
     /// Cycles, inconsistent C3 merges and excessive depth remain unresolved.
     pub fn prepare(&mut self) {
@@ -131,6 +168,17 @@ impl OverrideResolver {
                     .entry(method.name.clone())
                     .or_default()
                     .push(method.id);
+            }
+        }
+        for &(owner, id) in &self.additional_owners {
+            if let Some(facts) = self.types.get_mut(&owner)
+                && let Some(method) = self.methods.get(&id)
+            {
+                facts
+                    .methods
+                    .entry(method.name.clone())
+                    .or_default()
+                    .push(id);
             }
         }
         for facts in self.types.values_mut() {
@@ -156,6 +204,7 @@ impl OverrideResolver {
                     });
                 }
                 family.sort_unstable();
+                family.dedup();
             }
         }
         let mut ids: Vec<_> = self.types.keys().copied().collect();
@@ -212,7 +261,7 @@ impl OverrideResolver {
         match facts.policy {
             DispatchPolicy::PythonC3
             | DispatchPolicy::CppLeftmost
-            | DispatchPolicy::GoPromotion => facts.bases.iter().map(|(id, _)| *id).collect(),
+            | DispatchPolicy::EmbeddingPromotion => facts.bases.iter().map(|(id, _)| *id).collect(),
             DispatchPolicy::RubyModules | DispatchPolicy::RightmostMixins => {
                 let mut mixins = Vec::new();
                 let mut others = Vec::new();
@@ -280,7 +329,7 @@ impl OverrideResolver {
                 return result;
             };
             result.extend(merged);
-        } else if policy == DispatchPolicy::GoPromotion {
+        } else if policy == DispatchPolicy::EmbeddingPromotion {
             let mut seen = HashSet::from_iter([id]);
             let mut frontier = bases;
             for _ in 0..MAX_HIERARCHY_DEPTH {
@@ -343,7 +392,7 @@ impl OverrideResolver {
         if self.invalid.contains(&owner) || !self.prepared {
             return Vec::new();
         }
-        if facts.policy != DispatchPolicy::GoPromotion {
+        if facts.policy != DispatchPolicy::EmbeddingPromotion {
             for ancestor in self.chain(owner).iter().skip(usize::from(skip_self)) {
                 let methods = self.direct_methods(*ancestor, name);
                 if !methods.is_empty() {
@@ -450,7 +499,9 @@ impl OverrideResolver {
                 if depth >= MAX_HIERARCHY_DEPTH || !seen.insert((ancestor, kind as u8)) {
                     continue;
                 }
-                if owner.policy == DispatchPolicy::GoPromotion && kind == HeritageKind::Embedding {
+                if owner.policy == DispatchPolicy::EmbeddingPromotion
+                    && kind == HeritageKind::Embedding
+                {
                     continue;
                 }
                 let matches = self.matching(child, ancestor, own_len);

@@ -131,6 +131,7 @@ const DEF_USE_HANDLED_KINDS: &[&str] = &[
     "property_promotion_parameter",
     "range",
     "range_clause",
+    "receive_statement",
     "record_pattern",
     "record_pattern_component",
     "reference_assignment_expression",
@@ -740,7 +741,7 @@ fn collect_def_use_node<'a>(
         }
 
         // Go / Lua
-        "short_var_declaration" | "assignment_statement" => {
+        "short_var_declaration" | "assignment_statement" | "receive_statement" => {
             let left = node.child_by_field_name("left");
             let right = node.child_by_field_name("right");
             if left.is_some() || right.is_some() {

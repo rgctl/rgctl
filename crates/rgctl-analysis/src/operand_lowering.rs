@@ -162,6 +162,26 @@ pub(crate) fn lower_operand_roots(
                 });
             }
         }
+        if language == OperandLanguage::Go
+            && node.kind() == "var_spec"
+            && node.child_by_field_name("value").is_none()
+        {
+            // Go initializes a present local declaration to its type's zero
+            // value. Capture that value independently of an absent RHS token;
+            // otherwise the local flow treats a known nil callable as opaque.
+            for target in node.children_by_field_name("name", &mut node.walk()) {
+                let value = ExpressionId(checked_operand_index(lowerer.facts.expressions.len())?);
+                lowerer.facts.expressions.push(ExpressionFact {
+                    span: None,
+                    kind: ExpressionKind::Literal,
+                    inputs: OperandRange::default(),
+                });
+                lowerer.facts.assignment_values.push(AssignmentValueFact {
+                    target: native_operand_span(target)?,
+                    value,
+                });
+            }
+        }
         if may_have_local_write_sources(node.kind()) {
             for (target, value) in local_write_sources(node) {
                 if let Some(value) = value {
@@ -205,6 +225,9 @@ pub(crate) fn lower_operand_roots(
                     }
                 }
             }
+        }
+        if go_indexed_invocation(node, language) {
+            lowerer.expression(node, 0)?;
         }
         if language == OperandLanguage::Go
             && node.kind() == "send_statement"
@@ -840,6 +863,12 @@ impl<'a> Lowerer<'a> {
             }
         };
         if names.is_empty() {
+            if self.facts.language == OperandLanguage::Go {
+                // An unnamed parameter still consumes one native argument slot,
+                // including an unnamed variadic parameter. It has no read token.
+                self.formal("", None, kind, None)?;
+                return Ok(());
+            }
             self.diagnostic(param, OperandDiagnosticKind::ParameterPattern)?;
         }
         let default = param
@@ -1038,6 +1067,9 @@ impl<'a> Lowerer<'a> {
         ) || matches!(
             (self.facts.language, kind),
             (OperandLanguage::Puppet, "class_identifier")
+                // Go's universe bindings are identifiers and can be shadowed
+                // by local, parameter, package, or dot-imported declarations.
+                | (OperandLanguage::Go, "nil" | "true" | "false" | "iota")
                 | (OperandLanguage::Ruby, "constant" | "global_variable")
                 | (OperandLanguage::Elixir, "alias")
         ) {
@@ -1196,6 +1228,10 @@ impl<'a> Lowerer<'a> {
                 | "null"
                 | "nil"
                 | "integer_literal"
+                | "int_literal"
+                | "float_literal"
+                | "imaginary_literal"
+                | "rune_literal"
                 | "decimal_integer_literal"
                 | "hex_integer_literal"
                 | "floating_point_literal"
@@ -1541,6 +1577,7 @@ fn may_have_local_write_sources(kind: &str) -> bool {
             | "assignment_statement"
             | "binary_operator"
             | "short_var_declaration"
+            | "receive_statement"
     )
 }
 
@@ -1658,7 +1695,8 @@ pub(crate) fn local_write_sources(node: Node<'_>) -> Vec<(Node<'_>, Option<Node<
             | "assignment_expression"
             | "assignment_statement"
             | "binary_operator"
-            | "short_var_declaration" => {
+            | "short_var_declaration"
+            | "receive_statement" => {
                 if root.kind() == "binary_operator"
                     && !root
                         .child_by_field_name("operator")

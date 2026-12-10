@@ -435,7 +435,11 @@ fn should_skip_deep(store: &Path) -> bool {
     if !dash.is_file() {
         return false;
     }
-    if !crate::analysis::CfgPdgArchive::default_path(store).is_file() {
+    if !crate::analysis::CfgPdgArchiveMmap::open_if_exists(store)
+        .ok()
+        .flatten()
+        .is_some_and(|archive| archive.graph_digest() == Some(digest.as_str()))
+    {
         return false;
     }
     // Full deep profile always includes taint export; require it so warm skips after

@@ -5,7 +5,7 @@
 | Path | Fetch | Gate |
 |------|-------|------|
 | `linux/` | Linux kernel tree (maintainer checkout) | `linux_cold_discover_within_baseline` — default discover, wall ≤ **145 s** (+10%); cold *diff*: `./scripts/prepare-linux-diff-snapshots.sh` then `linux_cold_diff_within_baseline` |
-| `metasfresh-4.9.8b/` | metasfresh ERP checkout | `metasfresh_cold_discover_within_baseline` — `discover --full`, wall ≤ **74 s** (+10%) |
+| `metasfresh-4.9.8b/` | metasfresh ERP at [`df7432bf`](https://github.com/metasfresh/metasfresh/commit/df7432bf03e60577bbfa2356c251c540437104a8) | `metasfresh_cold_discover_within_baseline` — `discover --full`, process elapsed ≤ **52.8 s** |
 | `kafka/` | Kafka source tree | `kafka_cold_discover_within_baseline` |
 | `kubernetes/` | Kubernetes source tree | manual / future gate |
 | `magento2/` | [Magento Open Source](https://github.com/magento/magento2) | PHP stress corpus — `discover app lib setup -l php` (exclude `vendor/`, `generated/`) |

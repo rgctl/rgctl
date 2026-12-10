@@ -29,6 +29,7 @@ clone_if_missing() {
   local url="$1"
   local dest="$2"
   local depth="${3:-1}"
+  local revision="${4:-}"
   if [[ -d "$dest/.git" ]]; then
     echo "Already present: $dest"
     return 0
@@ -37,8 +38,21 @@ clone_if_missing() {
     echo "Skipping clone (path exists, not a git repo): $dest"
     return 0
   fi
-  echo "Cloning: $url -> $dest"
-  git clone --depth "$depth" "$url" "$dest"
+  if [[ -n "$revision" ]]; then
+    (
+      temp=$(mktemp -d "$TMP_DIR/pinned.XXXXXXXX")
+      trap 'rm -rf "$temp"' EXIT
+      echo "Fetching $url at $revision -> $dest"
+      git -C "$temp" init -q
+      git -C "$temp" remote add origin "$url"
+      git -C "$temp" fetch --depth "$depth" origin "$revision"
+      git -C "$temp" checkout --detach FETCH_HEAD
+      mv "$temp" "$dest"
+    )
+  else
+    echo "Cloning: $url -> $dest"
+    git clone --depth "$depth" "$url" "$dest"
+  fi
 }
 
 clone_sparse_k8s_website_if_missing() {
@@ -64,7 +78,8 @@ clone_sparse_k8s_website_if_missing() {
 # Full repos
 clone_if_missing "https://github.com/torvalds/linux.git" "$EXAMPLE_DIR/linux"
 clone_if_missing "https://github.com/apache/kafka.git" "$EXAMPLE_DIR/kafka"
-clone_if_missing "https://github.com/metasfresh/metasfresh.git" "$EXAMPLE_DIR/metasfresh-4.9.8b"
+clone_if_missing "https://github.com/metasfresh/metasfresh.git" "$EXAMPLE_DIR/metasfresh-4.9.8b" 1 \
+  df7432bf03e60577bbfa2356c251c540437104a8
 clone_if_missing "https://github.com/konveyor-ecosystem/coolstore.git" "$EXAMPLE_DIR/coolstore-weblogic"
 clone_if_missing "https://github.com/kubernetes/kubernetes.git" "$EXAMPLE_DIR/kubernetes"
 clone_if_missing "https://github.com/magento/magento2.git" "$EXAMPLE_DIR/magento2"

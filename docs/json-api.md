@@ -1387,6 +1387,7 @@ type CpgMutationsResult = {
 |------------|--------------|
 | `cpg function <Symbol>` | `id`, `name`, `has_l_proc`, … |
 | `cpg calls <Symbol>` | `edges[]` (`direction`, `name`, `id`), `function_id`, `function_name` (no `edges_sample` / `returned`) |
+| `cpg reachability --from <UUID> --to <UUID>` | `schema_version: 1`, `from`, `to`, `assessment` |
 | `cpg flows …` | `steps[]`, `lines[]`, `direction`, `variable`, `schema_version` |
 | `cpg export` | writes a **file** (`--export-format` / `--export-output`); `-f json` emits `{"schema_version": 1, "output": ...}` |
 
@@ -1396,6 +1397,13 @@ rgctl -r "$REPO" -f json cpg mutations --type ShoppingCart --exclude-ctors \
   | jq '.mutations | length'
 rgctl -r "$REPO" -f json cpg calls priceShoppingCart | jq '.edges[:10]'
 ```
+
+`cpg reachability` uses symbol IDs returned by `find`. Run
+`discover --with-cfg` to supply the combined graph for the current revision.
+`candidate` indicates a possible invocation path. `excluded` means the query
+found no candidate path and established coverage for the selected source and
+target within the indexed boundary. `unknown` indicates incomplete coverage,
+an absent symbol, or a missing or stale CFG/PDG archive.
 
 ---
 

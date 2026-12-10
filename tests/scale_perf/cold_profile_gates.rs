@@ -25,8 +25,8 @@ use std::time::{Duration, Instant};
 const LINUX_COLD_WALL_BASELINE_SECS: f64 = 48.0;
 const LINUX_COLD_MAX_NODES: u64 = 2_800_000;
 /// metasfresh `discover --full` cold wall (gate uses process elapsed across all 3 stages).
-/// Baseline: **38 s** on same reference machine (2026-11-17; elapsed ~32.3–35.7 s).
-const METASFRESH_COLD_WALL_BASELINE_SECS: f64 = 38.0;
+/// Baseline: **48 s** on the pinned corpus (47.1 s median on main, 2026-12-10).
+const METASFRESH_COLD_WALL_BASELINE_SECS: f64 = 48.0;
 /// Override via `RGCTL_KAFKA_COLD_BASELINE_SECS`. Measured ~8.7 s (2026-11-17).
 const KAFKA_COLD_WALL_BASELINE_SECS: f64 = 9.5;
 /// `rust-lang/rust` full tree with `-l rust`. Baseline: **25 s** (2026-10-21; measured ~23.5 s).
