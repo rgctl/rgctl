@@ -22,6 +22,9 @@ mod predicate_tests;
 #[path = "tests/formal_entry_tests.rs"]
 mod formal_entry_tests;
 
+#[path = "go_closure_capture.rs"]
+mod go_closure_capture;
+
 #[path = "local_operand_capture.rs"]
 mod local_operand_capture;
 
@@ -477,6 +480,30 @@ impl ParsedSourceFile {
         self.build_cfg(language, source, function_name)
     }
 
+    /// Build the CFG used for PDG inspection, including source-proven Go capture reads.
+    pub fn build_pdg_inspection_cfg(
+        &self,
+        language: &str,
+        source: &[u8],
+        function_name: &str,
+        line_span: Option<(usize, usize)>,
+    ) -> Result<ControlFlowGraph> {
+        let node = match line_span
+            .and_then(|(start, end)| self.function_node_for_span(function_name, start, end))
+        {
+            Some(node) => node,
+            None => self.function_node_by_name(language, source, function_name)?,
+        };
+        build_cfg_from_function_node_inner(
+            language,
+            node,
+            source,
+            function_name,
+            true,
+            CfgView::PdgInspection,
+        )
+    }
+
     /// Build a CFG view that includes the selected function's directly deferred closures.
     /// Each target body is resolved within the cached source tree and lowered once.
     pub fn build_linked_cfg(
@@ -499,7 +526,7 @@ impl ParsedSourceFile {
             source,
             function_name,
             true,
-            Some(&mut invocations),
+            CfgView::DeferredInvocations(&mut invocations),
         )?;
         invocations.retain(|block, _| cfg.blocks.contains_key(block));
         let mut targets = HashMap::new();
@@ -516,7 +543,14 @@ impl ParsedSourceFile {
                     .ok_or_else(|| {
                         Error::NotFound(format!("closure at {}..{}", span.start, span.end))
                     })?;
-            let body = build_cfg_from_function_node_inner(language, node, source, "", false, None)?;
+            let body = build_cfg_from_function_node_inner(
+                language,
+                node,
+                source,
+                "",
+                false,
+                CfgView::Procedure,
+            )?;
             entry.insert(body);
         }
         Ok(cfg.link_invocations(&invocations, &targets))
@@ -566,7 +600,14 @@ impl ParsedSourceFile {
                     loc.start_byte, loc.end_byte
                 ))
             })?;
-        build_cfg_from_function_node_inner(language, func_node, source, function_name, false, None)
+        build_cfg_from_function_node_inner(
+            language,
+            func_node,
+            source,
+            function_name,
+            false,
+            CfgView::Procedure,
+        )
     }
 
     /// Build CFG for a function matching `(start_line, end_line)`, skipping operand lowering.
@@ -585,7 +626,7 @@ impl ParsedSourceFile {
                 source,
                 function_name,
                 false,
-                None,
+                CfgView::Procedure,
             );
         }
         self.build_cfg_without_operands(language, source, function_name)
@@ -606,7 +647,14 @@ impl ParsedSourceFile {
                     "function '{function_name}' not found at byte range {start_byte}..{end_byte}"
                 ))
             })?;
-        build_cfg_from_function_node_inner(language, func_node, source, function_name, false, None)
+        build_cfg_from_function_node_inner(
+            language,
+            func_node,
+            source,
+            function_name,
+            false,
+            CfgView::Procedure,
+        )
     }
 
     /// Build CFG by seeking the CST node covering `[start_byte, end_byte)`.
@@ -1110,7 +1158,20 @@ fn build_cfg_from_function_node(
     source: &[u8],
     function_name: &str,
 ) -> Result<ControlFlowGraph> {
-    build_cfg_from_function_node_inner(language, func_node, source, function_name, true, None)
+    build_cfg_from_function_node_inner(
+        language,
+        func_node,
+        source,
+        function_name,
+        true,
+        CfgView::Procedure,
+    )
+}
+
+enum CfgView<'a> {
+    Procedure,
+    DeferredInvocations(&'a mut HashMap<BlockId, OperandSpan>),
+    PdgInspection,
 }
 
 fn build_cfg_from_function_node_inner(
@@ -1119,7 +1180,7 @@ fn build_cfg_from_function_node_inner(
     source: &[u8],
     function_name: &str,
     capture_operands: bool,
-    invocations: Option<&mut HashMap<BlockId, OperandSpan>>,
+    view: CfgView<'_>,
 ) -> Result<ControlFlowGraph> {
     if language == "go"
         && func_node.kind() == "var_spec"
@@ -1172,7 +1233,11 @@ fn build_cfg_from_function_node_inner(
         cfg.operands = crate::operands::lower_function_operands(language, func_node, body, source)?;
     }
     let mut builder = CfgBuilder::new(&mut cfg, language);
-    builder.invocations = invocations;
+    match view {
+        CfgView::Procedure => {}
+        CfgView::DeferredInvocations(invocations) => builder.invocations = Some(invocations),
+        CfgView::PdgInspection => builder.inspect_go_captures = language == "go",
+    }
     builder.seed_formal_definitions(func_node.start_position().row + 1)?;
     builder.build_function(func_node, source)?;
     Ok(cfg)
@@ -1228,6 +1293,7 @@ struct CfgBuilder<'a> {
     /// Query-free native source/CFG links reused throughout one function build.
     operand_anchors: local_operand_capture::OperandAnchors,
     capture_pointer_facts: bool,
+    inspect_go_captures: bool,
 }
 
 struct BreakableContext {
@@ -1278,6 +1344,7 @@ impl<'a> CfgBuilder<'a> {
             block_scope_entered: false,
             operand_anchors,
             capture_pointer_facts: false,
+            inspect_go_captures: false,
         }
     }
 
@@ -4057,6 +4124,9 @@ impl<'a> CfgBuilder<'a> {
             }
         }
 
+        if self.inspect_go_captures {
+            self.add_go_capture_reads(node, source)?;
+        }
         self.add_statement(node, source, StatementKind::Return)?;
         self.unwind_finallies(source)?;
         self.unwind_defers_to_exit(CfgEdgeType::Return);

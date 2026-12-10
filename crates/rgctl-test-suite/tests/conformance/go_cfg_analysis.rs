@@ -277,3 +277,61 @@ func example() int {
         ]
     );
 }
+
+#[test]
+fn go_pdg_closure_capture_reads_the_value_at_invocation() {
+    let source = br#"package example
+func capture(n int) int {
+    base := n + 10
+    unrelated := 20
+    _ = unrelated
+    fn := func() int {
+        return base + 1
+    }
+    base = 30
+    return fn()
+}
+
+func rebound() int {
+    base := 50
+    fn := func() int { return base + 1 }
+    fn = func() int { return 60 }
+    return fn()
+}
+
+func parameter() int {
+    base := 70
+    fn := func(base int) int { return base + 1 }
+    return fn(base)
+}
+"#;
+    let parsed = ParsedSourceFile::parse("go", source).expect("parse Go source");
+    let inspect = |name| {
+        let cfg = parsed
+            .build_pdg_inspection_cfg("go", source, name, None)
+            .expect("build CFG for PDG inspection");
+        ProgramDependenceGraph::build(&cfg, source).expect("build PDG")
+    };
+    let pdg = inspect("capture");
+    let got: Vec<_> = pdg
+        .data_deps
+        .iter()
+        .filter(|dep| dep.dep_type == DataDepType::Flow && pdg.nodes[&dep.to].statement.line == 7)
+        .map(|dep| {
+            (
+                pdg.nodes[&dep.from].statement.text.as_str(),
+                dep.variable.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(got, [("base = 30", "base")]);
+    for name in ["rebound", "parameter"] {
+        assert!(
+            inspect(name)
+                .nodes
+                .values()
+                .all(|node| node.statement.text != "return base + 1"),
+            "{name} must not attach the original closure's read to the invocation",
+        );
+    }
+}
