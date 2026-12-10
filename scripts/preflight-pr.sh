@@ -521,7 +521,7 @@ if [[ "$RUN_TEST" -eq 1 ]]; then
   step "Tier 2 (ci): Core integration contracts (consolidated binaries)"
   cargo test --features "${FEATURES}" -p rgctl-extraction --test single_pass_complexity_parity
   cargo test --features "${FEATURES}" -p rgctl-test-suite --test algorithms -- \
-    taint_analysis:: community_audit:: centrality_audit:: incremental_performance_integration::
+    taint_analysis:: pdg_control_dependence:: community_audit:: centrality_audit:: incremental_performance_integration::
   cargo test --features "${FEATURES}" -p rgctl-test-suite --test metamorphic -- \
     metamorphic_correctness_qe::
   cargo test --features "${FEATURES}" -p rgctl-test-suite --test conformance -- \
