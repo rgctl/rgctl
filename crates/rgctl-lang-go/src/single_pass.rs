@@ -423,7 +423,6 @@ pub fn extract_all_single_pass_in_repo(
         go_module.as_deref().unwrap_or(""),
     );
     for pending in pending_calls {
-        let identity_relation_start = relations.len();
         let Some(from_fn) = ctx.symbols.get(pending.from_symbol_idx) else {
             continue;
         };
@@ -438,15 +437,74 @@ pub fn extract_all_single_pass_in_repo(
             .map(crate::semantics::unparen)
             .filter(|head| head.kind() == "func_literal");
         let range = pending.node.kind() == "range_clause";
+        let iterator = pending.node.child_by_field_name("right").filter(|&node| {
+            range
+                && calls.possible_iterator(node, source, pending.from_symbol_idx, &call_file_index)
+        });
+        if range && iterator.is_none() {
+            continue;
+        }
+        // Record callable value uses even when lowering the enclosing syntax
+        // takes a special path or rejects it as a type conversion.
+        if let Some(package) = go_module.as_deref() {
+            let mut reference = |arg| -> Result<()> {
+                let arg = crate::semantics::unparen(arg);
+                if arg.kind() != "identifier" {
+                    return Ok(());
+                }
+                let name = arg.utf8_text(source)?;
+                if call_file_index.go_binding_contains(name, arg.start_byte()) {
+                    return Ok(());
+                }
+                relations.push(Relation {
+                    from: from_fn
+                        .qualified_name
+                        .as_deref()
+                        .unwrap_or(&from_fn.name)
+                        .to_owned(),
+                    to: name.to_owned(),
+                    to_type_hint: Some("function".into()),
+                    to_qualified_hint: Some(format!("{package}.{name}")),
+                    to_qualified_hint_origin: QualifiedNameOrigin::Package,
+                    relation_type: RelationType::References,
+                    call_signature: special_source.map(|offset| {
+                        Box::new(CallSignature {
+                            go_source_start: Some(offset),
+                            ..Default::default()
+                        })
+                    }),
+                    location: SourceLocation {
+                        file: file_path_str.to_string(),
+                        start_line: arg.start_position().row + 1,
+                        end_line: arg.end_position().row + 1,
+                        start_column: arg.start_position().column,
+                        end_column: arg.end_position().column,
+                    },
+                    language: Some("go".into()),
+                    ..Default::default()
+                });
+                Ok(())
+            };
+            if let Some(args) = pending.node.child_by_field_name("arguments") {
+                for arg in args
+                    .named_children(&mut args.walk())
+                    .filter(|n| !n.is_extra())
+                {
+                    reference(arg)?;
+                }
+            } else if pending.node.kind() == "type_conversion_expression" {
+                if let Some(arg) = pending.node.child_by_field_name("operand") {
+                    reference(arg)?;
+                }
+            } else if let Some(iter) = iterator {
+                reference(iter)?;
+            }
+        }
+        let identity_relation_start = relations.len();
         if range || literal.is_some() {
-            let Some(head) = literal.or_else(|| pending.node.child_by_field_name("right")) else {
+            let Some(head) = literal.or(iterator) else {
                 continue;
             };
-            if range
-                && !calls.possible_iterator(head, source, pending.from_symbol_idx, &call_file_index)
-            {
-                continue;
-            }
             relations.push(Relation {
                 from: from_fn
                     .qualified_name
@@ -558,52 +616,6 @@ pub fn extract_all_single_pass_in_repo(
                 &mut signature,
                 &mut relations[identity_relation_start..],
             );
-        }
-        // Record bare package values passed as arguments. Declaration resolution
-        // in pass two distinguishes a callable reference from other Go values.
-        if let (Some(package), Some(args)) = (
-            go_module.as_deref(),
-            pending.node.child_by_field_name("arguments"),
-        ) {
-            for arg in args
-                .named_children(&mut args.walk())
-                .map(crate::semantics::unparen)
-            {
-                if arg.kind() != "identifier" {
-                    continue;
-                }
-                let name = arg.utf8_text(source)?;
-                if call_file_index.go_binding_contains(name, arg.start_byte()) {
-                    continue;
-                }
-                relations.push(Relation {
-                    from: from_fn
-                        .qualified_name
-                        .as_deref()
-                        .unwrap_or(&from_fn.name)
-                        .to_owned(),
-                    to: name.to_owned(),
-                    to_type_hint: Some("function".into()),
-                    to_qualified_hint: Some(format!("{package}.{name}")),
-                    to_qualified_hint_origin: QualifiedNameOrigin::Package,
-                    relation_type: RelationType::References,
-                    call_signature: special_source.map(|offset| {
-                        Box::new(CallSignature {
-                            go_source_start: Some(offset),
-                            ..Default::default()
-                        })
-                    }),
-                    location: SourceLocation {
-                        file: file_path_str.to_string(),
-                        start_line: arg.start_position().row + 1,
-                        end_line: arg.end_position().row + 1,
-                        start_column: arg.start_position().column,
-                        end_column: arg.end_position().column,
-                    },
-                    language: Some("go".into()),
-                    ..Default::default()
-                });
-            }
         }
     }
 

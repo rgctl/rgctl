@@ -3,7 +3,7 @@ use rgctl_plugin_api::{CallNamespace, LanguageSemantics, no_additional_bindings}
 pub(crate) static SEMANTICS: LanguageSemantics = {
     let mut rules =
         LanguageSemantics::new("go", CallNamespace::Values, true, no_additional_bindings);
-    rules.version = 12;
+    rules.version = 13;
     rules.path_sensitive_facts = true;
     rules.dispatch_policy = rgctl_plugin_api::DispatchPolicy::EmbeddingPromotion;
     rules.signature_matcher = Some(|declaration, call| {
@@ -339,7 +339,21 @@ impl<'a> Calls<'a> {
                 return Some((function.child_by_field_name("function")?, true, None));
             }
             "unary_expression" if !conversion => {
-                return Some((function.child_by_field_name("operand")?, true, None));
+                let mut operand = function;
+                for _ in 0..2048 {
+                    if operand.kind() != "unary_expression" {
+                        return Some((operand, true, None));
+                    }
+                    operand = unparen(operand.child_by_field_name("operand")?);
+                }
+                return None;
+            }
+            "type_assertion_expression" if !conversion => {
+                return Some((
+                    unparen(function.child_by_field_name("operand")?),
+                    true,
+                    None,
+                ));
             }
             _ if conversion => return None, // An actual named type conversion is not a function call.
             _ => (function, call.child_by_field_name("type_arguments"), false),
@@ -358,13 +372,14 @@ impl<'a> Calls<'a> {
             let receiver = match head.kind() {
                 "qualified_type" => head.child_by_field_name("package")?,
                 "selector_expression" => head.child_by_field_name("operand")?,
+                "call_expression" if !conversion => return Some((head, true, None)),
                 _ => return None,
             };
             if !matches!(receiver.kind(), "identifier" | "package_identifier")
                 || index
                     .go_binding_contains(receiver.utf8_text(source).ok()?, receiver.start_byte())
             {
-                return None;
+                return (!conversion).then_some((head, true, None));
             }
         }
         Some((head, false, arguments))
