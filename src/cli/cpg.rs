@@ -6,7 +6,9 @@ use super::inspect::{self, InspectArgs, suggest_function_names};
 use super::markup::markup_context_unsupported;
 use super::slice::{self, SliceArgs, normalize_function_selector};
 use anyhow::{Context, Result};
-use rgctl_analysis::reachability::{ReachabilityAssessment, RuntimeReachability};
+use rgctl_analysis::reachability::{
+    IndexedInvocations, ReachabilityAssessment, RuntimeReachability,
+};
 use rgctl_analysis::{
     AstSkeletonArchive, CpgExportFormat, CpgExportScope, CpgFlowsArgs, MutationQuery,
     SliceDirection as AnalysisSliceDirection, cpg_calls, cpg_flows, cpg_function, cpg_mutations,
@@ -364,7 +366,7 @@ pub fn run(ctx: &CliContext, action: CpgAction) -> Result<()> {
 }
 
 fn run_reachability(ctx: &CliContext, from: Uuid, to: Option<Uuid>, at: Option<u32>) -> Result<()> {
-    let query = RuntimeReachability::open(&ctx.repo)?;
+    let query = RuntimeReachability::<IndexedInvocations>::open(&ctx.repo)?;
     if let Some(at) = at {
         let site = query.and_then(|query| query.invocation_at(from, at));
         if ctx.format == OutputFormat::Json {

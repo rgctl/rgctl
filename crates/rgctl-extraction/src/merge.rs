@@ -726,11 +726,6 @@ pub fn merge_repositories_with_remap(
         // their final merged IDs once, including canonical routes shared by inputs.
         let mut id_remap = FxHashMap::default();
         for node in input.nodes {
-            if node.node_type == NodeType::CallableSet {
-                return Err(rgctl_error::Error::GraphError(
-                    "legacy Go callable-set snapshot requires a fresh discover".into(),
-                ));
-            }
             let (old_id, node) = namespace_node(node, &repo_name);
             if is_route_node(&node) {
                 let route_key = node.qualified_name.as_deref().unwrap_or(node.name.as_str());

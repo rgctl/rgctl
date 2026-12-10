@@ -1604,6 +1604,14 @@ impl ColumnarGraphMmap {
         Ok((decl, name_span))
     }
 
+    /// Declaration byte span for a row already selected by its column index.
+    pub fn node_declaration_span_at(&self, idx: usize) -> Result<Option<(u32, u32)>> {
+        let row = self.node_row_at(idx)?;
+        let start = (row.start_byte != NodeRow::START_BYTE_NONE).then_some(row.start_byte);
+        let (end, _, _) = decode_extension_span_tail(self.extension_bytes_at(idx)?, start);
+        Ok(start.zip(end))
+    }
+
     /// Materialize a full [`PreparedGraphSnapshot`] (explicit hydrate / legacy API).
     pub fn to_prepared(&self) -> Result<PreparedGraphSnapshot> {
         let mut nodes = Vec::with_capacity(self.node_count);
@@ -2097,7 +2105,6 @@ pub(crate) fn node_type_to_u16(t: NodeType) -> u16 {
         NodeType::Annotation => 35,
         // 36/37 were KantraRuleset/KantraRule (retired); do not reuse.
         NodeType::PuppetNode => 38,
-        NodeType::CallableSet => 39,
     }
 }
 
@@ -2139,12 +2146,8 @@ pub(crate) fn node_type_from_u16(v: u16) -> Result<NodeType> {
         33 => NodeType::PuppetVariable,
         34 => NodeType::PuppetFact,
         35 => NodeType::Annotation,
-        // Retired KantraRuleset (36) / KantraRule (37) — reserved slots; PuppetNode stays 38.
-        36 | 37 | 39 => {
-            return Err(Error::SerdeError(format!(
-                "retired node type code {v} (former KantraRuleset/KantraRule)"
-            )));
-        }
+        // Retired codes stay reserved.
+        36 | 37 | 39 => return Err(Error::SerdeError(format!("retired node type code {v}"))),
         38 => NodeType::PuppetNode,
         _ => return Err(Error::SerdeError(format!("unknown node type code {v}"))),
     })

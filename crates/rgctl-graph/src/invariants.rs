@@ -200,7 +200,6 @@ fn check_inv3_endpoint_legality(col: &ColumnarGraphMmap) -> Result<()> {
                 let from_ok = matches!(
                     from_type,
                     NodeType::Function
-                        | NodeType::CallableSet
                         | NodeType::PuppetClass
                         | NodeType::PuppetDefinedType
                         | NodeType::PuppetNode
@@ -216,7 +215,6 @@ fn check_inv3_endpoint_legality(col: &ColumnarGraphMmap) -> Result<()> {
                 let to_ok = matches!(
                     to_type,
                     NodeType::Function
-                        | NodeType::CallableSet
                         | NodeType::PuppetClass
                         | NodeType::PuppetDefinedType
                         | NodeType::PuppetNode

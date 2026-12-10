@@ -2,17 +2,17 @@
 use std::path::Path;
 
 use rgctl_error::{Error, Result};
-use rgctl_graph::{SnapshotNodeStore, schema::EdgeType};
+use rgctl_graph::{
+    SnapshotNodeStore,
+    schema::{EdgeType, NodeType},
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 use uuid::Uuid;
 
 use crate::cfg_pdg_archive::CfgPdgArchiveMmap;
 
-#[path = "reachability/go.rs"]
-mod go;
-
-/// Positive evidence in the combined projection. Go-wide certification of S1–S5
-/// is still open. Exclusion requires complete coverage for the selected roots.
+/// Evidence in the combined projection. Exclusion requires complete coverage
+/// for the selected roots.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ReachabilityAssessment {
     /// A candidate invocation path exists.
@@ -35,7 +35,8 @@ pub struct InvocationCandidates {
 
 /// Language-specific invocation rules and coverage for one walk. Implementations
 /// borrow the indexed evidence and own only traversal-local scratch state.
-trait ReachabilityLanguage {
+pub trait ReachabilityLanguage {
+    /// Whether the target is covered by this traversal’s evidence.
     fn can_exclude_target(&self, target: Uuid) -> bool;
 
     /// Append possible language-specific successors and report whether this
@@ -43,14 +44,49 @@ trait ReachabilityLanguage {
     fn extend_candidates(&mut self, body: Uuid, pending: &mut Vec<Uuid>) -> bool;
 }
 
+/// Invocation evidence supplied by an implementation at the query boundary.
+///
+/// The provider builds its indexes once and lends them to each traversal.
+pub trait InvocationProvider: Sized {
+    /// Build the provider and populate the shared projection from indexed facts.
+    fn build(
+        snapshot: &SnapshotNodeStore,
+        archive: &CfgPdgArchiveMmap,
+        graph: &mut ReachabilityIndex,
+    ) -> Result<Self>;
+
+    /// Select a caller boundary whose suppliers are known to be complete.
+    fn with_complete_callers(self) -> Self {
+        self
+    }
+
+    /// Query one invocation using its native source offset.
+    fn invocation_at(&self, caller: Uuid, offset: u32) -> Option<InvocationCandidates>;
+
+    /// Start a traversal that borrows the provider's indexes.
+    fn query(&self) -> impl ReachabilityLanguage + '_;
+}
+
+/// Shared projection of callable bodies and stored invocation edges.
 #[derive(Default)]
-struct ReachabilityIndex {
+pub struct ReachabilityIndex {
     bodies: FxHashSet<Uuid>,
     steps: FxHashMap<Uuid, Vec<Uuid>>,
 }
 
 impl ReachabilityIndex {
-    fn record_edge(&mut self, from: Uuid, to: Uuid, kind: EdgeType) {
+    /// Register a body in the indexed boundary.
+    pub fn record_body(&mut self, body: Uuid) {
+        self.bodies.insert(body);
+    }
+
+    /// Check whether a body is part of the indexed boundary.
+    pub fn contains_body(&self, body: Uuid) -> bool {
+        self.bodies.contains(&body)
+    }
+
+    /// Project a stored graph edge onto its invocation direction.
+    pub fn record_edge(&mut self, from: Uuid, to: Uuid, kind: EdgeType) {
         let (caller, callee) = match kind {
             EdgeType::Calls => (from, to),
             EdgeType::Overrides => (to, from),
@@ -95,12 +131,12 @@ impl ReachabilityIndex {
 }
 
 /// Query-local index of possible runtime invocations.
-pub struct RuntimeReachability {
+pub struct RuntimeReachability<P: InvocationProvider = IndexedInvocations> {
     graph: ReachabilityIndex,
-    go: go::GoIndex,
+    provider: P,
 }
 
-impl RuntimeReachability {
+impl<P: InvocationProvider> RuntimeReachability<P> {
     /// Open the current graph and its archive. A missing or stale archive
     /// leaves runtime reachability unavailable until discovery rebuilds it.
     pub fn open(repo: &Path) -> Result<Option<Self>> {
@@ -129,13 +165,13 @@ impl RuntimeReachability {
 
     fn build(snapshot: &SnapshotNodeStore, archive: &CfgPdgArchiveMmap) -> Result<Self> {
         let mut graph = ReachabilityIndex::default();
-        let go = go::GoIndex::build(snapshot, archive, &mut graph)?;
-        Ok(Self { graph, go })
+        let provider = P::build(snapshot, archive, &mut graph)?;
+        Ok(Self { graph, provider })
     }
 
     /// Use only when the caller boundary includes every callable supplier.
     pub fn with_complete_callers(mut self) -> Self {
-        self.go = self.go.with_complete_callers();
+        self.provider = self.provider.with_complete_callers();
         self
     }
 
@@ -153,12 +189,63 @@ impl RuntimeReachability {
 
     /// Resolve a source invocation and report whether it has structural dispatch evidence.
     pub fn invocation_at(&self, caller: Uuid, offset: u32) -> Option<InvocationCandidates> {
-        self.go.invocation_at(caller, offset)
+        self.provider.invocation_at(caller, offset)
     }
 
     /// Assess whether any of the roots can reach the target.
     pub fn assess(&self, roots: &[Uuid], target: Uuid) -> ReachabilityAssessment {
-        self.graph.assess(roots, target, self.go.query())
+        self.graph.assess(roots, target, self.provider.query())
+    }
+}
+
+/// Query stored invocation edges when there is no procedural provider.
+/// Stored edges can support candidates, but cannot establish coverage or sites.
+pub struct IndexedInvocations;
+
+impl InvocationProvider for IndexedInvocations {
+    fn build(
+        snapshot: &SnapshotNodeStore,
+        _archive: &CfgPdgArchiveMmap,
+        graph: &mut ReachabilityIndex,
+    ) -> Result<Self> {
+        let col = snapshot.columnar().ok_or_else(|| {
+            Error::GraphError("runtime reachability requires a columnar snapshot".into())
+        })?;
+        for row in 0..col.node_count() {
+            if col.node_type_at(row)? == NodeType::Function
+                || col.node_is_package_initializer_at(row)?
+            {
+                graph.record_body(col.node_id_at(row)?);
+            }
+        }
+        snapshot.for_each_edge(|from, to, kind| {
+            if matches!(kind, EdgeType::Calls | EdgeType::Overrides)
+                && graph.contains_body(from)
+                && graph.contains_body(to)
+            {
+                graph.record_edge(from, to, kind);
+            }
+            Ok(())
+        })?;
+        Ok(Self)
+    }
+
+    fn invocation_at(&self, _caller: Uuid, _offset: u32) -> Option<InvocationCandidates> {
+        None
+    }
+
+    fn query(&self) -> impl ReachabilityLanguage + '_ {
+        Self
+    }
+}
+
+impl ReachabilityLanguage for IndexedInvocations {
+    fn can_exclude_target(&self, _target: Uuid) -> bool {
+        false
+    }
+
+    fn extend_candidates(&mut self, _body: Uuid, _pending: &mut Vec<Uuid>) -> bool {
+        false
     }
 }
 

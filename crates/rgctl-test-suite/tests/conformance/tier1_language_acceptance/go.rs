@@ -584,7 +584,6 @@ fn assert_call_site(
         return;
     }
 
-    assert!(nodes.iter().all(|node| node.node_type != NodeType::CallableSet));
     exact_calls(&edges, caller, &[]);
 }
 

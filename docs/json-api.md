@@ -1398,7 +1398,7 @@ rgctl -r "$REPO" -f json cpg mutations --type ShoppingCart --exclude-ctors \
 rgctl -r "$REPO" -f json cpg calls priceShoppingCart | jq '.edges[:10]'
 ```
 
-`cpg reachability` uses Go symbol IDs returned by `find`. Run
+`cpg reachability` uses symbol IDs returned by `find`. Run
 `discover --with-cfg` to supply the combined graph for the current revision.
 `candidate` indicates a possible invocation path. `excluded` means the query
 found no candidate path and established coverage for the selected source and

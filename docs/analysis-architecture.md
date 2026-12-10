@@ -100,21 +100,19 @@ All constants below are verified directly against [`crates/rgctl-analysis/src/ce
 
 Implemented in [`crates/rgctl-analysis/src/cfg_pdg_archive.rs`](../crates/rgctl-analysis/src/cfg_pdg_archive.rs). Supports both whole-repo discovery (`rgctl discover --with-cfg`) and lazy single-function append (`ensure_cfg_pdg_for_source`).
 
-Version 20 retains the indexed footer layout, carries a validated procedural
+Version 22 retains the indexed footer layout, carries a validated procedural
 semantics revision on each CFG, and supports compact optional procedural
 operand pools (`Option<FunctionOperands>`). Default `rgctl discover --with-cfg`
-and `--full` capture Go operands for combined runtime reachability, including package initializer expressions and external argument supplies. Other languages
-omit eager operand lowering by default (`OperandStatus::NotBuilt`, 1-byte
-`None` on disk), while
-`--with-operands` (`RGCTL_WITH_OPERANDS=1`), `rgctl inspect <fn> cfg`, and
-on-demand operand/receiver queries lower full operand pools from source;
-see [procedural semantics revisions](design/procedural-semantics.md).
+and `--full` omit eager operand lowering (`OperandStatus::NotBuilt`). Use
+`--with-operands` (`RGCTL_WITH_OPERANDS=1`) to capture operands during discovery.
+Inspection and on-demand queries can also lower operands from source.
+For compatibility details, see [procedural semantics revisions](design/procedural-semantics.md).
 
 #### Header, Payloads, Sorted 32-Byte TOC & 16-Byte EOF Trailer
 
 | Region | Size / Alignment | Fields & Layout | Description |
 | :--- | :--- | :--- | :--- |
-| **Header** | Variable (`12 B + digest_len`) | `magic: [u8; 4]` (`b"RBCP"`), `version: u32` (`20`), `digest_len: u32`, `graph_digest: [u8; digest_len]` | Validates archive format (`ARCHIVE_VERSION = 20`) and matches the parent snapshot `content_digest`. |
+| **Header** | Variable (`12 B + digest_len`) | `magic: [u8; 4]` (`b"RBCP"`), `version: u32` (`22`), `digest_len: u32`, `graph_digest: [u8; digest_len]` | Validates archive format (`ARCHIVE_VERSION = 22`) and matches the parent snapshot `content_digest`. |
 | **Record Payloads** | Contiguous (`bincode`) | Sequence of serialized [`CfgPdgRecord`](../crates/rgctl-analysis/src/cfg_pdg_archive.rs#L52-L75) (`function_id`, `code_hash`, `function_name`, `file_path`, `Arc<ControlFlowGraph>`, `Arc<ProgramDependenceGraph>`) | Streamed sequentially during `discover --with-cfg` or appended before the new TOC footer by `ensure_cfg_pdg_for_source`. |
 | **Sorted TOC Array** | `toc_count × 32 B` (8-byte aligned) | `key_bytes: [u8; 16]` (UUID bytes, sorted ascending), `offset: u64` (LE), `len: u32` (LE), `flags: u32` (LE: `TOC_FLAG_PRIMARY = 0`, `TOC_FLAG_STABLE_ALIAS = 1`) | [`TocEntry`](../crates/rgctl-analysis/src/cfg_pdg_archive.rs#L126-L157) (`TOC_ENTRY_SIZE = 32`); enables $O(1)$ mmap open and $O(\log F)$ binary search by either graph `NodeId` UUID or `stable_record_uuid(file, name)`. |
 | **EOF Trailer** | `16 B` (`TOC_TRAILER_SIZE`) | `toc_offset: u64` (LE), `toc_count: u32` (LE), `footer_magic: u32` (`0x3354_4F43` = `b"TOC3"`) | Located at `file_len - 16` so `CfgPdgArchiveMmap::open` locates the TOC slice in $O(1)$ without scanning payloads. |

@@ -1,11 +1,9 @@
 //! White-box checks for graph and procedural archive preservation.
-#[path = "../support/go_reachability_lifecycle.rs"]
-mod go;
 #[path = "../support/reachability_snapshots.rs"]
 mod snapshot_tests;
 
 use rgctl_graph::schema::{EdgeType, Node, NodeType};
-use rgctl_graph::{SNAPSHOT_FILE, SnapshotNodeStore, assert_graph_invariants};
+use rgctl_graph::{SnapshotNodeStore, assert_graph_invariants};
 use rgctl_pipeline::{PipelineConfig, ProcessingPipeline};
 use rgctl_registry::LanguageRegistry;
 use std::collections::{BTreeSet, HashMap};
@@ -72,7 +70,6 @@ struct View {
     nodes: HashMap<Uuid, Node>,
     edges: Vec<(Uuid, Uuid, EdgeType)>,
     candidates: SnapshotProjection,
-    combined: Option<rgctl_analysis::reachability::RuntimeReachability>,
 }
 
 impl View {
@@ -107,7 +104,6 @@ impl View {
             nodes,
             edges,
             candidates,
-            combined: None,
         }
     }
 
@@ -180,59 +176,85 @@ fn copy_fixture(directory: &str) -> TempDir {
     repo
 }
 
-fn fixture_snapshot(root: &Path, files: &[PathBuf]) -> (View, String) {
-    fs::create_dir_all(root.join(".rgctl")).expect("fixture artifacts");
-    let snapshot = root.join(".rgctl").join(SNAPSHOT_FILE);
-    let (stats, digest) = configured_pipeline(1, false)
-        .process_files_to_snapshot(root, files, &snapshot, None)
-        .expect("extract real Go fixture snapshot");
-    assert_eq!(stats.files_failed, 0, "fixture extraction failures");
-    let mut view = View::load(&snapshot);
-    let mut archive = rgctl_analysis::CfgPdgArchive {
-        graph_digest: Some(digest.clone()),
-        ..Default::default()
+#[test]
+fn stale_and_missing_archives_do_not_prove_runtime_paths() {
+    let repo = TempDir::new().unwrap();
+    let root = repo.path();
+    let file = root.join("lib.rs");
+    let source = "fn leaf() {}\npub fn entry() { leaf(); }\n";
+    fs::write(&file, source).unwrap();
+
+    let discover = || {
+        command_output(
+            Command::new(env!("CARGO_BIN_EXE_rgctl"))
+                .current_dir(root)
+                .args(["discover", ".", "-l", "rust", "--with-cfg"]),
+        );
     };
-    for file in files {
-        let source = fs::read(file).unwrap();
-        let parsed = rgctl_analysis::ParsedSourceFile::parse("go", &source).unwrap();
-        for node in view.nodes.values().filter(|n| {
-            n.node_type == NodeType::Function
-                && n.file_path
-                    .as_deref()
-                    .is_some_and(|p| file.ends_with(p) || Path::new(p) == file)
-        }) {
-            let (Some(start), Some(end)) = (node.start_byte, node.end_byte) else {
-                continue;
-            };
-            let Ok(cfg) = parsed.build_cfg_for_byte_range(
-                "go",
-                &source,
-                &node.name,
-                start as usize,
-                end as usize,
-            ) else {
-                continue;
-            };
-            let pdg = rgctl_analysis::pdg::ProgramDependenceGraph::build(&cfg, &source).unwrap();
-            archive.insert(rgctl_analysis::CfgPdgRecord {
-                function_id: node.id,
-                code_hash: node.code_hash.as_deref().unwrap_or_default().to_owned(),
-                function_name: node.name.to_string(),
-                file_path: node.file_path.as_deref().map(str::to_owned),
-                cfg: Arc::new(cfg),
-                pdg: Arc::new(pdg),
-            });
-        }
-    }
-    let path = rgctl_analysis::CfgPdgArchive::default_path(root);
-    archive.write_to_path(&path).unwrap();
-    let mmap = rgctl_analysis::CfgPdgArchiveMmap::open(&path).unwrap();
-    view.combined = Some(
-        rgctl_analysis::reachability::RuntimeReachability::from_snapshot(
-            &SnapshotNodeStore::open(&snapshot).unwrap(),
-            &mmap,
-        )
-        .unwrap(),
+    discover();
+
+    let view = View::load(&root.join(".rgctl").join(rgctl_graph::SNAPSHOT_FILE));
+    let from = view.endpoint("entry", true).unwrap().to_string();
+    let to = view.endpoint("leaf", true).unwrap().to_string();
+    let check_pair = |expected: &str| {
+        let args = ["cpg", "reachability", "--from", &from, "--to", &to];
+        let human = command_output(
+            Command::new(env!("CARGO_BIN_EXE_rgctl"))
+                .current_dir(root)
+                .args(args),
+        );
+        assert_eq!(String::from_utf8(human.stdout).unwrap().trim(), expected);
+        let json = command_output(
+            Command::new(env!("CARGO_BIN_EXE_rgctl"))
+                .current_dir(root)
+                .args(["-f", "json"])
+                .args(args),
+        );
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&json.stdout).unwrap(),
+            serde_json::json!({
+                "schema_version": 1, "from": from, "to": to, "assessment": expected,
+            })
+        );
+    };
+    check_pair("candidate");
+
+    let archive_path = rgctl_analysis::CfgPdgArchive::default_path(root);
+    let old_archive = fs::read(&archive_path).unwrap();
+    fs::write(&file, format!("{source}pub fn added() {{}}\n")).unwrap();
+    discover();
+    check_pair("candidate");
+
+    fs::write(&archive_path, old_archive).unwrap();
+    let archive = rgctl_analysis::CfgPdgArchiveMmap::open(&archive_path).unwrap();
+    let snapshot = SnapshotNodeStore::open_from_repo(root).unwrap();
+    assert_ne!(
+        archive.graph_digest(),
+        Some(snapshot.content_digest().unwrap())
     );
-    (view, digest)
+
+    check_pair("unknown");
+    let at = source.rfind("leaf()").unwrap();
+    let json = command_output(
+        Command::new(env!("CARGO_BIN_EXE_rgctl"))
+            .current_dir(root)
+            .args([
+                "-f",
+                "json",
+                "cpg",
+                "reachability",
+                "--from",
+                &from,
+                "--at",
+                &at.to_string(),
+            ]),
+    );
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&json.stdout).unwrap(),
+        serde_json::json!({
+            "schema_version": 1, "from": from, "at": at, "available": false, "targets": [],
+        })
+    );
+    fs::remove_file(&archive_path).unwrap();
+    check_pair("unknown");
 }

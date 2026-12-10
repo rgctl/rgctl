@@ -218,11 +218,6 @@ impl<'a> GraphCompactor<'a> {
         let mut entries = Vec::new();
 
         for idx in 0..self.base.node_count() {
-            if self.base.node_type_at(idx)? == crate::schema::NodeType::CallableSet {
-                return Err(rgctl_error::Error::GraphError(
-                    "legacy Go callable-set snapshot requires a fresh discover".into(),
-                ));
-            }
             if self
                 .base
                 .node_invalidated_at(idx, &self.delta.invalidated_files)?
