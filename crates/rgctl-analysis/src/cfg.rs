@@ -4,6 +4,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet};
 
+use crate::operands::OperandSpan;
+
 #[cfg(test)]
 #[path = "tests/procedural_revision_tests.rs"]
 mod revision_tests;
@@ -255,6 +257,64 @@ pub enum CfgEdgeType {
 }
 
 impl ControlFlowGraph {
+    /// Materialize a view with a distinct return destination for each invocation.
+    /// Targets are borrowed from a cache of independently lowered procedure graphs.
+    /// Each invocation's outgoing edge identifies its continuation.
+    pub(crate) fn link_invocations(
+        mut self,
+        invocations: &HashMap<BlockId, OperandSpan>,
+        targets: &HashMap<OperandSpan, Self>,
+    ) -> Self {
+        if invocations.is_empty() {
+            return self;
+        }
+
+        let edges = std::mem::take(&mut self.edges);
+        self.succ.clear();
+        self.pred.clear();
+        let mut next_block = self.blocks.keys().map(|id| id.0).max().unwrap_or(0) + 1;
+        for edge in edges {
+            let Some(target) = invocations
+                .get(&edge.from)
+                .and_then(|span| targets.get(span))
+            else {
+                self.add_edge(edge.from, edge.to, edge.edge_type);
+                continue;
+            };
+
+            // Keep the synthetic execution site distinct from the source statement
+            // that registered the deferred call.
+            if let Some(block) = self.blocks.get_mut(&edge.from) {
+                block.start_line = 0;
+                block.end_line = 0;
+                for statement in &mut block.statements {
+                    statement.line = 0;
+                }
+            }
+            let offset = next_block;
+            let callee_block = |id: BlockId| BlockId(offset + id.0);
+            for block in target.blocks.values() {
+                let mut block = block.clone();
+                block.id = callee_block(block.id);
+                next_block = next_block.max(block.id.0 + 1);
+                self.add_block(block);
+            }
+            for edge in &target.edges {
+                self.add_edge(
+                    callee_block(edge.from),
+                    callee_block(edge.to),
+                    edge.edge_type,
+                );
+            }
+            self.add_edge(edge.from, callee_block(target.entry), CfgEdgeType::Next);
+            for &exit in &target.exits {
+                self.add_edge(callee_block(exit), edge.to, edge.edge_type);
+            }
+        }
+        self.prune_unreachable_blocks();
+        self
+    }
+
     /// Validate persisted local anchors against the selected CFG revision.
     pub fn valid_local_operand_positions(&self) -> bool {
         let statement = |at: crate::operands::StatementRef| {

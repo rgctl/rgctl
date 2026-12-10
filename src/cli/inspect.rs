@@ -35,10 +35,18 @@ pub fn run(ctx: &CliContext, args: InspectArgs) -> Result<()> {
     }
     let lang = language_from_path(Path::new(file));
     let display_name = node.name.as_str();
-    let mut cfg = if let (Some(sl), Some(el)) = (node.start_line, node.end_line)
-        && sl > 0
-        && el >= sl
-    {
+    let line_span = node
+        .start_line
+        .zip(node.end_line)
+        .filter(|(start, end)| *start > 0 && end >= start);
+    let mut cfg = if matches!(args.layer, InspectLayer::Cfg { .. }) {
+        ParsedSourceFile::parse(&lang, source.as_bytes())?.build_linked_cfg(
+            &lang,
+            source.as_bytes(),
+            display_name,
+            line_span,
+        )?
+    } else if let Some((sl, el)) = line_span {
         ParsedSourceFile::parse(&lang, source.as_bytes())?.build_cfg_for_node_span(
             &lang,
             source.as_bytes(),
