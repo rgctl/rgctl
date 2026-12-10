@@ -186,6 +186,27 @@ pub fn stream_into_graph(
     builder: &mut GraphBuilder,
     on_file_done: impl Fn() + Send + Sync + 'static,
 ) -> Result<(StreamStats, Vec<ExtractionTail>, LosslessSidecarBatch)> {
+    stream_into_graph_observing(
+        thread_count,
+        extractor,
+        files,
+        capacity,
+        builder,
+        on_file_done,
+        |_| {},
+    )
+}
+
+/// Stream pass 1 while borrowing each extraction for additional indexing.
+pub fn stream_into_graph_observing(
+    thread_count: Option<usize>,
+    extractor: &Extractor,
+    files: &[PathBuf],
+    capacity: usize,
+    builder: &mut GraphBuilder,
+    on_file_done: impl Fn() + Send + Sync + 'static,
+    mut observe: impl FnMut(&FileExtraction),
+) -> Result<(StreamStats, Vec<ExtractionTail>, LosslessSidecarBatch)> {
     let files = Arc::new(files.to_vec());
     let file_count = files.len();
     let read_ns = Arc::new(AtomicU64::new(0));
@@ -208,6 +229,7 @@ pub fn stream_into_graph(
     while let Ok(item) = rx.recv() {
         match item {
             StreamItem::Extracted(mut extraction) => {
+                observe(&extraction);
                 if let Some(hash) = extraction.file_hash.take() {
                     stats
                         .file_hashes
