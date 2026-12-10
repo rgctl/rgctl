@@ -618,6 +618,29 @@ impl Node {
         self
     }
 
+    /// Persist source callable membership using the graph's label representation.
+    pub fn with_callable_member_kind(mut self, kind: rgctl_plugin_api::CallableMemberKind) -> Self {
+        use rgctl_plugin_api::CallableMemberKind;
+        let label = match kind {
+            CallableMemberKind::Free => "callable_free",
+            CallableMemberKind::Receiver => "callable_receiver",
+            CallableMemberKind::Contract => "callable_contract",
+        };
+        self.labels.push(label.to_owned());
+        self
+    }
+
+    /// Return the source callable membership of a materialized node.
+    pub fn callable_member_kind(&self) -> Option<rgctl_plugin_api::CallableMemberKind> {
+        use rgctl_plugin_api::CallableMemberKind;
+        self.labels.iter().find_map(|label| match label.as_str() {
+            "callable_free" => Some(CallableMemberKind::Free),
+            "callable_receiver" => Some(CallableMemberKind::Receiver),
+            "callable_contract" => Some(CallableMemberKind::Contract),
+            _ => None,
+        })
+    }
+
     /// Add a label
     pub fn with_label(mut self, label: String) -> Self {
         self.labels.push(label);

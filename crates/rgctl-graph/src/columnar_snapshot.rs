@@ -46,7 +46,8 @@ pub fn reset_cold_ext_deserialization_count() {
 pub const COLUMNAR_SNAPSHOT_VERSION: u32 = 5;
 
 /// Mask isolating the `NodeType` id from the packed `NodeRow.node_type`.
-pub(crate) const NODE_TYPE_MASK: u16 = 0x0FFF;
+pub(crate) const NODE_TYPE_MASK: u16 = 0x03FF;
+const NODE_CALLABLE_MEMBER_SHIFT: u16 = 10;
 /// Packed bit: symbol is a bodiless declaration (`callable_role ==
 /// "declaration"` — header prototype, interface signature). Lets query
 /// paths skip declaration-role symbols without cold `NodeExtension` decodes.
@@ -1136,6 +1137,29 @@ impl ColumnarGraphMmap {
     /// Hot-column [`NodeType`] at index (no cold_ext).
     pub fn node_type_at(&self, idx: usize) -> Result<NodeType> {
         node_type_from_u16(self.node_row_at(idx)?.node_type & NODE_TYPE_MASK)
+    }
+
+    /// Callable member role stored in the row, with a compatibility path for old snapshots.
+    pub fn node_callable_member_kind_at(
+        &self,
+        idx: usize,
+    ) -> Result<Option<rgctl_plugin_api::CallableMemberKind>> {
+        use rgctl_plugin_api::CallableMemberKind;
+        let role = (self.node_row_at(idx)?.node_type >> NODE_CALLABLE_MEMBER_SHIFT) & 0b11;
+        if role != 0 {
+            return Ok(match role {
+                1 => Some(CallableMemberKind::Free),
+                2 => Some(CallableMemberKind::Receiver),
+                _ => Some(CallableMemberKind::Contract),
+            });
+        }
+        if self.node_property_starts_with(idx, "interface_method", "true")? {
+            Ok(Some(CallableMemberKind::Contract))
+        } else if self.node_property_starts_with(idx, "receiver_type", "")? {
+            Ok(Some(CallableMemberKind::Receiver))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Packed bit: this symbol is a bodiless declaration (header prototype /
@@ -2279,11 +2303,19 @@ fn node_to_row(
     } else {
         0
     };
+    use rgctl_plugin_api::CallableMemberKind;
+    let member_bits = match node.callable_member_kind() {
+        Some(CallableMemberKind::Free) => 1,
+        Some(CallableMemberKind::Receiver) => 2,
+        Some(CallableMemberKind::Contract) => 3,
+        None => 0,
+    };
     NodeRow {
         id: *node.id.as_bytes(),
         node_type: node_type_to_u16(node.node_type)
             | (declaration_bit << 12)
             | initializer_bit
+            | (member_bits << NODE_CALLABLE_MEMBER_SHIFT)
             | ((node.visibility as u16) << NODE_VISIBILITY_SHIFT),
         name_rel_offset,
         name_off: name_off.off,

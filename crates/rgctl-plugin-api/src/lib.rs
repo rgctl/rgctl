@@ -203,6 +203,10 @@ pub struct Symbol {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub callable_signature: Option<Box<CallableSignature>>,
 
+    /// Membership of a callable in source-level dispatch.
+    #[serde(default)]
+    pub callable_member_kind: Option<CallableMemberKind>,
+
     /// Language-owned participation in override contracts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub override_capability: Option<OverrideCapability>,
@@ -271,6 +275,18 @@ impl CallableRole {
             Self::Implementation => "implementation",
         }
     }
+}
+
+/// Source ownership used to index callable contracts independently of signatures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallableMemberKind {
+    /// A function without a receiver.
+    Free,
+    /// A callable declared on a concrete receiver.
+    Receiver,
+    /// A contract member declaring a callable slot.
+    Contract,
 }
 
 impl Symbol {
@@ -411,6 +427,7 @@ impl Default for Symbol {
             parameter_identity: None,
             generic_arity: None,
             callable_signature: None,
+            callable_member_kind: None,
             override_capability: None,
             dispatch_kind: None,
             package_initializer: false,

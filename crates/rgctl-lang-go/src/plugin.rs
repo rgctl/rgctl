@@ -115,6 +115,11 @@ impl GoPlugin {
             };
 
         let mut symbol = Symbol {
+            callable_member_kind: Some(if receiver_type.is_some() {
+                rgctl_plugin_api::CallableMemberKind::Receiver
+            } else {
+                rgctl_plugin_api::CallableMemberKind::Free
+            }),
             name: name.clone(),
             symbol_type: SymbolType::Function,
             qualified_name,
@@ -507,6 +512,7 @@ impl GoPlugin {
                         continue;
                     };
                     let mut symbol = Symbol {
+                        callable_member_kind: Some(rgctl_plugin_api::CallableMemberKind::Contract),
                         name: method_name.clone(),
                         symbol_type: SymbolType::Function,
                         qualified_name: Some(format!("{iface_name}.{method_name}")),

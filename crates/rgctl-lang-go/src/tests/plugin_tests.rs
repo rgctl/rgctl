@@ -548,3 +548,32 @@ func invoke() {
         );
     }
 }
+
+#[test]
+fn go_callable_member_roles_come_from_declaration_syntax() {
+    let source = b"package demo\ntype Contract interface { Run() }\ntype Worker struct{}\nfunc (Worker) Run() {}\nfunc Plain() {}\n";
+    let symbols = GoPlugin::new()
+        .unwrap()
+        .extract_all(Path::new("test.go"), source)
+        .unwrap()
+        .symbols;
+    for (qualified, role) in [
+        ("Contract.Run", "contract"),
+        ("Worker.Run", "receiver"),
+        ("Plain", "free"),
+    ] {
+        let symbol = symbols
+            .iter()
+            .find(|symbol| {
+                symbol
+                    .qualified_name
+                    .as_deref()
+                    .is_some_and(|name| name.ends_with(qualified))
+            })
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(symbol).unwrap()["callable_member_kind"],
+            role
+        );
+    }
+}

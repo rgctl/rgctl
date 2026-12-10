@@ -4206,6 +4206,9 @@ pub(crate) fn build_node_from_symbol(
             name_token_len,
             name_span_overflow,
         );
+    if let Some(kind) = symbol.callable_member_kind {
+        node = node.with_callable_member_kind(kind);
+    }
     node.visibility = derive_symbol_visibility(symbol);
     if symbol.package_initializer {
         node.labels.push("package_initializer".into());
