@@ -4317,6 +4317,17 @@ pub(crate) fn build_node_from_symbol(
         node.properties
             .insert("language".to_string(), lang.to_owned());
     }
+    if lang_str == Some("go")
+        && symbol.symbol_type == SymbolType::Import
+        && (symbol
+            .import_binding
+            .as_ref()
+            .is_some_and(|binding| binding.explicit_alias)
+            || symbol.name == "_")
+    {
+        node.properties
+            .insert("import_alias".to_string(), symbol.name.clone());
+    }
     if !symbol.modifiers.is_empty() {
         node.properties
             .insert("modifiers".to_string(), symbol.modifiers.join(" "));

@@ -138,6 +138,7 @@ impl GraphBuilder {
                         target: module.into(),
                         module: Some(module.into()),
                         target_file: Some(target.into()),
+                        explicit_alias: node.get_property("import_alias").is_some(),
                         ..Default::default()
                     }));
                 }
@@ -191,14 +192,6 @@ impl GraphBuilder {
             builder.symbol_files.insert(node.id, file);
             builder.node_types.insert(node.id, node.node_type);
             builder.index_native_import_facts(&symbol, SymbolNodeParts::from_node(node));
-            if ty == SymbolType::Import
-                && node.get_property("import_alias").is_some()
-                && let Some(binding) = node
-                    .start_byte
-                    .and_then(|at| builder.source_imports.get_mut(&file)?.get_mut(&at))
-            {
-                binding.default_go_name = false;
-            }
             builder.index_dispatch_symbol(&symbol, SymbolNodeParts::from_node(node), file);
         }
         for edge in edges.iter() {

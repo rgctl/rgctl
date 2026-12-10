@@ -34,13 +34,7 @@ impl<'a> Imports<'a> {
             if reflect_import.is_none() && binding.module.as_deref() == Some("reflect") {
                 reflect_import = Some(start);
             }
-            if default_import.is_none()
-                && symbol
-                    .metadata
-                    .get("import_alias")
-                    .and_then(|value| value.as_str())
-                    .is_none()
-            {
+            if default_import.is_none() && !binding.explicit_alias {
                 default_import = Some(start);
             }
             if reflect_import.is_some() && default_import.is_some() {

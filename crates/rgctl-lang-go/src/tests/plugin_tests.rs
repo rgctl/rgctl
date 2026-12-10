@@ -435,3 +435,33 @@ mod function_literal_tests {
         }
     }
 }
+
+#[test]
+fn import_binding_preserves_explicit_alias_even_when_it_matches_the_path_tail() {
+    let source = br#"package demo
+import (
+    service "example.com/explicit/service"
+    "example.com/implicit/service"
+)
+"#;
+    let symbols = GoPlugin::new()
+        .unwrap()
+        .extract_symbols(Path::new("test.go"), source)
+        .unwrap();
+    for (path, expected) in [
+        ("example.com/explicit/service", true),
+        ("example.com/implicit/service", false),
+    ] {
+        let symbol = symbols
+            .iter()
+            .find(|symbol| symbol.qualified_name.as_deref() == Some(path))
+            .unwrap();
+        let binding = symbol.import_binding.as_ref().unwrap();
+        assert_eq!(binding.local.as_ref(), "service");
+        assert_eq!(
+            serde_json::to_value(binding).unwrap()["explicit_alias"],
+            expected
+        );
+        assert!(symbol.metadata.get("import_alias").is_none());
+    }
+}

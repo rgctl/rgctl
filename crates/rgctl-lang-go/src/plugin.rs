@@ -777,6 +777,7 @@ impl GoPlugin {
                                 local: name.clone().into_boxed_str(),
                                 target: path.clone().into_boxed_str(),
                                 module: Some(path.clone().into_boxed_str()),
+                                explicit_alias: alias.is_some(),
                                 ..Default::default()
                             })
                         }),
@@ -793,10 +794,7 @@ impl GoPlugin {
                         fields: vec![],
                         modifiers: vec![],
                         documentation: None,
-                        metadata: serde_json::json!({
-                            "language": "go",
-                            "import_alias": alias,
-                        }),
+                        language: Some("go".into()),
                         ..Default::default()
                     };
                     rgctl_plugin_helpers::record_symbol_spans(
