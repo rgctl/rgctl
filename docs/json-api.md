@@ -1388,7 +1388,7 @@ type CpgMutationsResult = {
 | `cpg function <Symbol>` | `id`, `name`, `has_l_proc`, … |
 | `cpg calls <Symbol>` | `edges[]` (`direction`, `name`, `id`), `function_id`, `function_name` (no `edges_sample` / `returned`) |
 | `cpg flows …` | `steps[]`, `lines[]`, `direction`, `variable`, `schema_version` |
-| `cpg export` | writes a **file** (`--format` / `--output`); not stdout JSON |
+| `cpg export` | writes a **file** (`--export-format` / `--export-output`); `-f json` emits `{"schema_version": 1, "output": ...}` |
 
 ```bash
 rgctl -r "$REPO" -f json cpg status | jq '{archive_present, function_count, field_write_count}'

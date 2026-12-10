@@ -59,7 +59,10 @@ pub use help_ia::root_command;
 
 use crate::BUILD_INFO;
 use crate::analysis::{DEFAULT_CANDIDATE_POOL, DEFAULT_EMBEDDING_DIMENSIONS};
-use args::{ExportFormat, InspectLayer, PdgEdgeLayer, SkillHost, SliceDirection, SliceView};
+use args::{
+    CpgExportFormatArg, ExportFormat, InspectLayer, PdgEdgeLayer, SkillHost, SliceDirection,
+    SliceView,
+};
 use clap::{ArgAction, Parser, Subcommand};
 use context::CliContext;
 use std::time::{Duration, Instant};
@@ -1749,11 +1752,12 @@ pub enum CpgCommands {
     },
     /// Export hybrid CPG view (GraphML / GraphSON)
     Export {
-        /// graphml | graphson
-        #[arg(long = "format", default_value = "graphson")]
-        format: String,
-        #[arg(long, value_name = "FILE")]
-        output: String,
+        /// File serialization format (`graphson` or `graphml`)
+        #[arg(long = "export-format", value_enum, default_value_t = CpgExportFormatArg::Graphson)]
+        export_format: CpgExportFormatArg,
+        /// Destination file path for the exported CPG
+        #[arg(long = "export-output", value_name = "FILE")]
+        export_output: String,
         /// Keep only nodes whose file_path contains this substring
         #[arg(long = "path-contains")]
         path_contains: Option<String>,
@@ -2595,14 +2599,14 @@ impl Cli {
                         line: target.line,
                     },
                     CpgCommands::Export {
-                        format,
-                        output,
+                        export_format,
+                        export_output,
                         path_contains,
                         include_l_proc,
                         include_field_writes,
                     } => cpg::CpgAction::Export {
-                        format,
-                        output,
+                        export_format,
+                        export_output,
                         path_contains,
                         include_l_proc,
                         include_field_writes,
@@ -3038,3 +3042,7 @@ fn init_logging(verbose: bool, discover_json: bool, structured_stdout: bool) {
             .init();
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/cli_clap_tests.rs"]
+mod cli_clap_tests;
