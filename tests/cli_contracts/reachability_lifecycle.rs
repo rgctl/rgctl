@@ -1,9 +1,12 @@
 //! White-box checks for graph and procedural archive preservation.
+#[path = "../support/go_reachability_lifecycle.rs"]
+mod go;
+use rgctl_lang_go::reachability::GoReachability;
 #[path = "../support/reachability_snapshots.rs"]
 mod snapshot_tests;
 
 use rgctl_graph::schema::{EdgeType, Node, NodeType};
-use rgctl_graph::{SnapshotNodeStore, assert_graph_invariants};
+use rgctl_graph::{SNAPSHOT_FILE, SnapshotNodeStore, assert_graph_invariants};
 use rgctl_pipeline::{PipelineConfig, ProcessingPipeline};
 use rgctl_registry::LanguageRegistry;
 use std::collections::{BTreeSet, HashMap};
@@ -70,6 +73,7 @@ struct View {
     nodes: HashMap<Uuid, Node>,
     edges: Vec<(Uuid, Uuid, EdgeType)>,
     candidates: SnapshotProjection,
+    combined: Option<GoReachability>,
 }
 
 impl View {
@@ -104,6 +108,7 @@ impl View {
             nodes,
             edges,
             candidates,
+            combined: None,
         }
     }
 
@@ -257,4 +262,57 @@ fn stale_and_missing_archives_do_not_prove_runtime_paths() {
     );
     fs::remove_file(&archive_path).unwrap();
     check_pair("unknown");
+}
+
+fn fixture_snapshot(root: &Path, files: &[PathBuf]) -> (View, String) {
+    fs::create_dir_all(root.join(".rgctl")).expect("fixture artifacts");
+    let snapshot = root.join(".rgctl").join(SNAPSHOT_FILE);
+    let (stats, digest) = configured_pipeline(1, false)
+        .process_files_to_snapshot(root, files, &snapshot, None)
+        .expect("extract real Go fixture snapshot");
+    assert_eq!(stats.files_failed, 0, "fixture extraction failures");
+    let mut view = View::load(&snapshot);
+    let mut archive = rgctl_analysis::CfgPdgArchive {
+        graph_digest: Some(digest.clone()),
+        ..Default::default()
+    };
+    for file in files {
+        let source = fs::read(file).unwrap();
+        let parsed = rgctl_analysis::ParsedSourceFile::parse("go", &source).unwrap();
+        for node in view.nodes.values().filter(|n| {
+            n.node_type == NodeType::Function
+                && n.file_path
+                    .as_deref()
+                    .is_some_and(|p| file.ends_with(p) || Path::new(p) == file)
+        }) {
+            let (Some(start), Some(end)) = (node.start_byte, node.end_byte) else {
+                continue;
+            };
+            let Ok(cfg) = parsed.build_cfg_for_byte_range(
+                "go",
+                &source,
+                &node.name,
+                start as usize,
+                end as usize,
+            ) else {
+                continue;
+            };
+            let pdg = rgctl_analysis::pdg::ProgramDependenceGraph::build(&cfg, &source).unwrap();
+            archive.insert(rgctl_analysis::CfgPdgRecord {
+                function_id: node.id,
+                code_hash: node.code_hash.as_deref().unwrap_or_default().to_owned(),
+                function_name: node.name.to_string(),
+                file_path: node.file_path.as_deref().map(str::to_owned),
+                cfg: Arc::new(cfg),
+                pdg: Arc::new(pdg),
+            });
+        }
+    }
+    let path = rgctl_analysis::CfgPdgArchive::default_path(root);
+    archive.write_to_path(&path).unwrap();
+    let mmap = rgctl_analysis::CfgPdgArchiveMmap::open(&path).unwrap();
+    view.combined = Some(
+        GoReachability::from_snapshot(&SnapshotNodeStore::open(&snapshot).unwrap(), &mmap).unwrap(),
+    );
+    (view, digest)
 }

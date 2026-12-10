@@ -11,7 +11,7 @@ use crate::operands::OperandSpan;
 mod revision_tests;
 
 /// Procedural lowering semantics. Bump when unchanged source must be reanalyzed.
-pub const CFG_SEMANTICS_VERSION: u32 = 25;
+pub const CFG_SEMANTICS_VERSION: u32 = 26;
 
 const fn cfg_revision_tag() -> [u8; 8] {
     let version = CFG_SEMANTICS_VERSION.to_le_bytes();

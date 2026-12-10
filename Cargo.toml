@@ -280,6 +280,7 @@ rgctl-incremental = { workspace = true }
 rgctl-semantic = { workspace = true }
 rgctl-rules = { workspace = true }
 rgctl-languages = { workspace = true }
+rgctl-lang-go = { workspace = true }
 
 rgctl-macros = { path = "rgctl-macros", optional = true }
 
@@ -334,7 +335,6 @@ insta = "1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
 rgctl-graph = { workspace = true }
 rgctl-dashboard = { workspace = true }
-rgctl-lang-go = { workspace = true }
 rgctl-lang-swift = { workspace = true }
 rgctl-lang-scala = { workspace = true }
 rgctl-lang-dart = { workspace = true }
