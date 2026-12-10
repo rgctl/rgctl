@@ -6,9 +6,7 @@ use super::inspect::{self, InspectArgs, suggest_function_names};
 use super::markup::markup_context_unsupported;
 use super::slice::{self, SliceArgs, normalize_function_selector};
 use anyhow::{Context, Result};
-use rgctl_analysis::reachability::{
-    IndexedInvocations, ReachabilityAssessment, RuntimeReachability,
-};
+use rgctl_analysis::reachability::ReachabilityAssessment;
 use rgctl_analysis::{
     AstSkeletonArchive, CpgExportFormat, CpgExportScope, CpgFlowsArgs, MutationQuery,
     SliceDirection as AnalysisSliceDirection, cpg_calls, cpg_flows, cpg_function, cpg_mutations,
@@ -17,6 +15,7 @@ use rgctl_analysis::{
 use rgctl_error::SymbolCandidate;
 use rgctl_graph::backend::MemoryBackend;
 use rgctl_graph::schema::Node;
+use rgctl_lang_go::reachability::GoReachability;
 use std::path::Path;
 use uuid::Uuid;
 
@@ -366,7 +365,7 @@ pub fn run(ctx: &CliContext, action: CpgAction) -> Result<()> {
 }
 
 fn run_reachability(ctx: &CliContext, from: Uuid, to: Option<Uuid>, at: Option<u32>) -> Result<()> {
-    let query = RuntimeReachability::<IndexedInvocations>::open(&ctx.repo)?;
+    let query = GoReachability::open(&ctx.repo)?;
     if let Some(at) = at {
         let site = query.and_then(|query| query.invocation_at(from, at));
         if ctx.format == OutputFormat::Json {

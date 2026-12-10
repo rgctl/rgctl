@@ -3097,14 +3097,19 @@ dependencies = [
 name = "rgctl-lang-go"
 version = "0.4.31"
 dependencies = [
+ "rgctl-analysis",
  "rgctl-ast-coverage",
+ "rgctl-error",
+ "rgctl-graph",
  "rgctl-plugin-api",
  "rgctl-plugin-helpers",
  "rgctl-registry",
+ "rustc-hash",
  "serde_json",
  "tracing",
  "tree-sitter",
  "tree-sitter-go",
+ "uuid",
 ]
 
 [[package]]

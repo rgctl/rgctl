@@ -23,6 +23,10 @@ fn native_operand_span(node: Node<'_>) -> Result<OperandSpan> {
     })
 }
 
+#[path = "operand_lowering/go_reachability.rs"]
+mod go_reachability;
+use go_reachability::GoReachabilityOperands;
+
 fn native_operand_children(node: Node<'_>) -> smallvec::SmallVec<[Node<'_>; 8]> {
     let mut cursor = node.walk();
     node.named_children(&mut cursor)
@@ -115,6 +119,8 @@ pub(crate) fn lower_operand_roots(
     if function.has_error() {
         lowerer.diagnostic(function, OperandDiagnosticKind::MalformedSyntax)?;
     }
+    let reachability = (language == OperandLanguage::Go)
+        .then(|| GoReachabilityOperands::new(function, body, &mut lowerer));
     lowerer.parameters(function)?;
     let mut stack: Vec<_> = roots.iter().rev().copied().collect();
     while let Some(node) = stack.pop() {
@@ -225,6 +231,9 @@ pub(crate) fn lower_operand_roots(
                     }
                 }
             }
+        }
+        if let Some(reachability) = &reachability {
+            reachability.capture(node, &mut lowerer)?;
         }
         if go_indexed_invocation(node, language) {
             lowerer.expression(node, 0)?;
@@ -359,6 +368,9 @@ pub(crate) fn lower_operand_roots(
         {
             lowerer.return_site(tail, true)?;
         }
+    }
+    if let Some(reachability) = reachability {
+        reachability.finish(&mut lowerer);
     }
     Ok(lowerer.facts)
 }
