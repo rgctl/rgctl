@@ -11,7 +11,7 @@ use crate::operands::OperandSpan;
 mod revision_tests;
 
 /// Procedural lowering semantics. Bump when unchanged source must be reanalyzed.
-pub const CFG_SEMANTICS_VERSION: u32 = 24;
+pub const CFG_SEMANTICS_VERSION: u32 = 25;
 
 const fn cfg_revision_tag() -> [u8; 8] {
     let version = CFG_SEMANTICS_VERSION.to_le_bytes();
@@ -162,6 +162,7 @@ pub struct ControlFlowGraph {
     pub exits: Vec<BlockId>,
     /// Source-native invocation, formal and return operand roles.
     pub operands: crate::operands::FunctionOperands,
+    pub(crate) pointer_facts: crate::pointer_flow::PointerFacts,
     /// Typed locals + formals (name → bare type), populated at CFG build (not persisted).
     pub local_types: HashMap<String, String>,
     /// Successor lists keyed by block id (derived from [`Self::edges`], not serialized).
@@ -364,6 +365,7 @@ impl ControlFlowGraph {
             entry,
             exits: Vec::new(),
             operands: crate::operands::FunctionOperands::default(),
+            pointer_facts: Default::default(),
             local_types: HashMap::new(),
             succ: HashMap::new(),
             pred: HashMap::new(),
@@ -446,6 +448,9 @@ impl ControlFlowGraph {
         };
         self.operands.local_uses.retain(|u| retained(u.statement));
         self.operands.local_writes.retain(|w| retained(w.statement));
+        self.pointer_facts
+            .operations
+            .retain(|(at, _)| retained(*at));
         self.rebuild_adjacency();
     }
 
@@ -663,6 +668,7 @@ impl Serialize for ControlFlowGraph {
             entry: BlockId,
             exits: &'a [BlockId],
             operands: Option<&'a crate::operands::FunctionOperands>,
+            pointer_facts: Option<&'a crate::pointer_flow::PointerFacts>,
         }
         let operands = (self.operands.status != crate::operands::OperandStatus::NotBuilt)
             .then_some(&self.operands);
@@ -673,6 +679,10 @@ impl Serialize for ControlFlowGraph {
             entry: self.entry,
             exits: &self.exits,
             operands,
+            pointer_facts: self
+                .pointer_facts
+                .has_stores()
+                .then_some(&self.pointer_facts),
         }
         .serialize(serializer)
     }
@@ -692,6 +702,7 @@ impl<'de> Deserialize<'de> for ControlFlowGraph {
             entry: BlockId,
             exits: Vec<BlockId>,
             operands: Option<crate::operands::FunctionOperands>,
+            pointer_facts: Option<crate::pointer_flow::PointerFacts>,
         }
 
         let data = ControlFlowGraphData::deserialize(deserializer)?;
@@ -707,6 +718,7 @@ impl<'de> Deserialize<'de> for ControlFlowGraph {
             entry: data.entry,
             exits: data.exits,
             operands,
+            pointer_facts: data.pointer_facts.unwrap_or_default(),
             local_types: HashMap::new(),
             succ: HashMap::new(),
             pred: HashMap::new(),
@@ -714,6 +726,15 @@ impl<'de> Deserialize<'de> for ControlFlowGraph {
         if !cfg.valid_local_operand_positions() {
             return Err(serde::de::Error::custom(
                 "invalid local operand statement reference",
+            ));
+        }
+        if cfg.pointer_facts.operations.iter().any(|(at, _)| {
+            !cfg.blocks
+                .get(&at.block)
+                .is_some_and(|block| (at.index as usize) < block.statements.len())
+        }) {
+            return Err(serde::de::Error::custom(
+                "invalid pointer operation statement reference",
             ));
         }
         cfg.rebuild_adjacency();

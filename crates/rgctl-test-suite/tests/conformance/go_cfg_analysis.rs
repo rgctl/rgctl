@@ -1,5 +1,6 @@
 //! Go CFG analysis against the ecommerce-go fixture (no embedded dashboard required).
 
+use rgctl::analysis::pdg::DataDepType;
 use rgctl::analysis::{
     BlockId, ControlFlowGraph, ParsedSourceFile, ProgramDependenceGraph, build_cfg_for_function,
     cfg_language_id_from_path,
@@ -151,5 +152,128 @@ func handle(trigger bool) (recovered bool) {
     assert!(
         paths.iter().any(|path| path.contains(&"recovered = true")),
         "panic-to-exit flow must reach the recover body: {paths:?}"
+    );
+}
+
+fn go_pdg_return_inputs(source: &str) -> Vec<(String, String)> {
+    let cfg = ParsedSourceFile::parse("go", source.as_bytes())
+        .expect("parse pointer fixture")
+        .build_cfg_without_operands("go", source.as_bytes(), "example")
+        .expect("Go CFG without operand capture");
+    let cfg: ControlFlowGraph =
+        serde_json::from_slice(&serde_json::to_vec(&cfg).unwrap()).expect("round-trip CFG");
+    let pdg = ProgramDependenceGraph::build(&cfg, source.as_bytes()).expect("Go PDG");
+    let return_id = pdg
+        .nodes
+        .values()
+        .find(|node| node.statement.text.trim() == "return val")
+        .expect("return statement")
+        .id;
+    let mut inputs: Vec<_> = pdg
+        .data_deps
+        .iter()
+        .filter(|dep| dep.to == return_id && dep.dep_type == DataDepType::Flow)
+        .map(|dep| {
+            (
+                pdg.nodes[&dep.from].statement.text.trim().to_owned(),
+                dep.variable.clone(),
+            )
+        })
+        .collect();
+    inputs.sort_unstable();
+    inputs
+}
+
+#[test]
+fn go_pdg_pointer_store_replaces_a_definite_local_target() {
+    let source = r#"package example
+func example() int {
+    val := 1
+    other := 2
+    ptr := &val
+    *ptr = 99
+    other = 100
+    _ = other
+    return val
+}
+"#;
+    assert_eq!(
+        go_pdg_return_inputs(source),
+        [("*ptr = 99".to_owned(), "val".to_owned())]
+    );
+}
+
+#[test]
+fn go_pdg_pointer_store_preserves_an_old_value_when_the_target_can_differ() {
+    let source = r#"package example
+func example(redirect bool) int {
+    val := 1
+    other := 2
+    ptr := &val
+    if redirect {
+        ptr = &other
+    }
+    *ptr = 99
+    return val
+}
+"#;
+    assert_eq!(
+        go_pdg_return_inputs(source),
+        [
+            ("*ptr = 99".to_owned(), "val".to_owned()),
+            ("val := 1".to_owned(), "val".to_owned()),
+        ]
+    );
+    let across_blocks = source.replace("return val", "if val > 0 { _ = other }\n    return val");
+    assert_eq!(
+        go_pdg_return_inputs(&across_blocks),
+        go_pdg_return_inputs(source)
+    );
+}
+
+#[test]
+fn go_pdg_pointer_store_respects_copies_rebinding_and_shadowing() {
+    let source = r#"package example
+func example() int {
+    val := 1
+    other := 2
+    ptr := &val
+    copy := ptr
+    {
+        val := 3
+        ptr := &val
+        *ptr = 8
+        _ = val
+    }
+    ptr = &other
+    *ptr = 9
+    *copy = 99
+    _ = other
+    return val
+}
+"#;
+    assert_eq!(
+        go_pdg_return_inputs(source),
+        [("*copy = 99".to_owned(), "val".to_owned())]
+    );
+}
+
+#[test]
+fn go_pdg_pointer_store_keeps_an_old_definition_after_the_pointer_address_escapes() {
+    let source = r#"package example
+func example() int {
+    val := 1
+    ptr := &val
+    rebind(&ptr)
+    *ptr = 99
+    return val
+}
+"#;
+    assert_eq!(
+        go_pdg_return_inputs(source),
+        [
+            ("*ptr = 99".to_owned(), "val".to_owned()),
+            ("val := 1".to_owned(), "val".to_owned()),
+        ]
     );
 }

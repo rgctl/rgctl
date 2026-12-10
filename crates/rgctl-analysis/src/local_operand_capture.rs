@@ -61,7 +61,7 @@ impl OperandAnchors {
 }
 
 impl CfgBuilder<'_> {
-    fn operand_statement(&self) -> Result<StatementRef> {
+    pub(super) fn operand_statement(&self) -> Result<StatementRef> {
         Ok(StatementRef {
             block: self.current_block,
             index: checked_index(self.cfg.blocks[&self.current_block].statements.len())?,

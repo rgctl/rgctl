@@ -1,9 +1,11 @@
 //! Program dependence graph construction from CFG and def-use facts.
 
-use crate::cfg::{BlockId, ControlFlowGraph, Statement, StatementKind};
+use crate::cfg::{BlockId, ControlFlowGraph, DefVar, Statement, StatementKind};
 use crate::dataflow::{ReachingDefs, compute_reaching_definitions};
 use crate::dominance::{DominatorTree, immediate_post_dominators};
 use crate::hash_maps::{FxHashMap, FxHashSet};
+use crate::operands::StatementRef;
+use crate::pointer_flow::{IndirectWrites, resolve_indirect_writes};
 use rgctl_error::Result;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
@@ -224,10 +226,11 @@ impl ProgramDependenceGraph {
         options: PdgBuildOptions,
     ) -> Result<Self> {
         let mut pdg = Self::default();
-        pdg.create_nodes_from_cfg(cfg);
+        let indirect_writes = resolve_indirect_writes(cfg);
+        pdg.create_nodes_from_cfg(cfg, &indirect_writes);
         pdg.rebuild_line_nodes();
         let reaching = compute_reaching_definitions(cfg, &pdg);
-        pdg.build_data_dependencies(cfg, &reaching);
+        pdg.build_data_dependencies(cfg, &reaching, &indirect_writes);
         pdg.build_control_dependencies(cfg);
         if options.classify_loop_carried {
             pdg.classify_loop_carried(cfg);
@@ -299,7 +302,7 @@ impl ProgramDependenceGraph {
         }
     }
 
-    /// Build outgoing data-dependence adjacency (for taint / traversal).
+    /// Build outgoing adjacency for all data-dependence kinds.
     pub fn data_succ_map(&self) -> HashMap<PdgNodeId, Vec<PdgNodeId>> {
         if !self.data_succ.is_empty() {
             return self.data_succ.clone();
@@ -311,26 +314,44 @@ impl ProgramDependenceGraph {
         map
     }
 
-    fn create_nodes_from_cfg(&mut self, cfg: &ControlFlowGraph) {
+    fn create_nodes_from_cfg(&mut self, cfg: &ControlFlowGraph, indirect_writes: &IndirectWrites) {
         for block in cfg.blocks.values() {
             for (stmt_idx, stmt) in block.statements.iter().enumerate() {
                 let id = deterministic_pdg_node_id(block.id, stmt_idx, stmt.line, &stmt.text);
-                let node = PdgNode {
+                let mut node = PdgNode {
                     id,
                     statement: stmt.clone(),
                     block: block.id,
                     defined_vars: stmt.defined_vars.iter().map(|d| d.name()).collect(),
                     used_vars: stmt.used_vars.iter().cloned().collect(),
                 };
+                if !indirect_writes.is_empty()
+                    && let Some(write) = indirect_writes.get(&StatementRef {
+                        block: block.id,
+                        index: stmt_idx as u32,
+                    })
+                {
+                    for name in &write.definite {
+                        node.statement.defined_vars.push(DefVar::local(name));
+                    }
+                    node.defined_vars.extend(write.definite.iter().cloned());
+                    node.defined_vars.extend(write.possible.iter().cloned());
+                }
                 self.block_nodes.entry(block.id).or_default().push(id);
                 self.nodes.insert(id, node);
             }
         }
     }
 
-    fn build_data_dependencies(&mut self, cfg: &ControlFlowGraph, reaching: &ReachingDefs) {
+    fn build_data_dependencies(
+        &mut self,
+        cfg: &ControlFlowGraph,
+        reaching: &ReachingDefs,
+        indirect_writes: &IndirectWrites,
+    ) {
         for block in cfg.blocks.values() {
             let mut last_definition = FxHashMap::default();
+            let mut possible_definitions = FxHashMap::<&str, SmallVec<[PdgNodeId; 1]>>::default();
             let stmt_count = self
                 .block_nodes
                 .get(&block.id)
@@ -359,6 +380,13 @@ impl ProgramDependenceGraph {
                             self.push_data_dep(def.pdg_node, use_id, var, DataDepType::Flow);
                         }
                     }
+                    if !possible_definitions.is_empty()
+                        && let Some(definitions) = possible_definitions.get(var.as_str())
+                    {
+                        for &definition in definitions {
+                            self.push_data_dep(definition, use_id, var, DataDepType::Flow);
+                        }
+                    }
 
                     for def_idx in 0..idx {
                         let Some(def_id) = self
@@ -380,12 +408,27 @@ impl ProgramDependenceGraph {
                 // Read before writing so a compound assignment sees the previous definition.
                 for def in &block.statements[idx].defined_vars {
                     let name = match def {
-                        crate::cfg::DefVar::Local(name) => {
-                            std::borrow::Cow::Borrowed(name.as_str())
-                        }
-                        crate::cfg::DefVar::Field { .. } => std::borrow::Cow::Owned(def.name()),
+                        DefVar::Local(name) => std::borrow::Cow::Borrowed(name.as_str()),
+                        DefVar::Field { .. } => std::borrow::Cow::Owned(def.name()),
                     };
+                    if !possible_definitions.is_empty() {
+                        possible_definitions.remove(name.as_ref());
+                    }
                     last_definition.insert(name, use_id);
+                }
+                if !indirect_writes.is_empty()
+                    && let Some(write) = indirect_writes.get(&StatementRef {
+                        block: block.id,
+                        index: idx as u32,
+                    })
+                {
+                    for name in &write.possible {
+                        possible_definitions.entry(name).or_default().push(use_id);
+                    }
+                    for name in &write.definite {
+                        possible_definitions.remove(name.as_str());
+                        last_definition.insert(std::borrow::Cow::Borrowed(name.as_str()), use_id);
+                    }
                 }
             }
 

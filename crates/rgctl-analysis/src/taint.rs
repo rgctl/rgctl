@@ -3,7 +3,7 @@
 use crate::cfg::ControlFlowGraph;
 use crate::dominance::DominatorTree;
 use crate::language_profile::canonical_language_id;
-use crate::pdg::{PdgNodeId, ProgramDependenceGraph};
+use crate::pdg::{DataDepType, PdgNodeId, ProgramDependenceGraph};
 use crate::policy::PolicyViolation;
 use crate::type_inference::{InferredType, TypeInferenceEngine};
 use serde::{Deserialize, Serialize};
@@ -127,7 +127,13 @@ impl<'a> TaintAnalyzer<'a> {
         cfg: &'a ControlFlowGraph,
         dom_tree: DominatorTree,
     ) -> Self {
-        let data_succ = pdg.data_succ_map();
+        // Anti- and output-dependencies order accesses without carrying values.
+        let mut data_succ = HashMap::<_, Vec<_>>::new();
+        for dep in &pdg.data_deps {
+            if dep.dep_type == DataDepType::Flow {
+                data_succ.entry(dep.from).or_default().push(dep.to);
+            }
+        }
         Self {
             pdg,
             _cfg: cfg,
