@@ -598,6 +598,9 @@ pub struct ImportBinding {
     pub exported: bool,
     /// Type-only imports cannot supply runtime call bindings.
     pub type_only: bool,
+    /// Source syntax explicitly chose the local import name.
+    #[serde(default)]
+    pub explicit_alias: bool,
     /// An explicit show filter exists, even when its intersection is empty.
     #[serde(default)]
     pub has_show: bool,

@@ -96,12 +96,7 @@ impl GraphBuilder {
             self.source_imports.entry(file).or_default().insert(
                 start,
                 RegisteredImport {
-                    default_go_name: symbol.language_str() == Some("go")
-                        && symbol
-                            .metadata
-                            .get("import_alias")
-                            .and_then(|v| v.as_str())
-                            .is_none(),
+                    default_go_name: symbol.language_str() == Some("go") && !binding.explicit_alias,
                     id,
                     fact: binding.as_ref().clone(),
                     language: symbol.language_str().map(Into::into),
