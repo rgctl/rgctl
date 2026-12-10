@@ -46,6 +46,13 @@ pub fn run(ctx: &CliContext, args: InspectArgs) -> Result<()> {
             display_name,
             line_span,
         )?
+    } else if lang == "go" && matches!(args.layer, InspectLayer::Pdg { .. }) {
+        ParsedSourceFile::parse(&lang, source.as_bytes())?.build_pdg_inspection_cfg(
+            &lang,
+            source.as_bytes(),
+            display_name,
+            line_span,
+        )?
     } else if let Some((sl, el)) = line_span {
         ParsedSourceFile::parse(&lang, source.as_bytes())?.build_cfg_for_node_span(
             &lang,

@@ -528,6 +528,7 @@ if [[ "$RUN_TEST" -eq 1 ]]; then
   cargo test --features "${FEATURES}" -p rgctl-test-suite --test conformance -- \
     expect_conformance:: go_cfg_analysis::go_cfg_deferred_ \
     go_cfg_analysis::go_pdg_pointer_store go_taint::go_taint_pointer_store \
+    go_cfg_analysis::go_pdg_closure_capture \
     tier1_language_acceptance::go::reflection_calls_follow_proven_value_and_method_identity
   cargo test --features "${FEATURES}" --test cli_contracts -- \
     cli_output:: all_commands_sanity:: slicing:: reachability_lifecycle::
