@@ -49,9 +49,6 @@ pub fn run(ctx: &CliContext, args: InspectArgs) -> Result<()> {
     } else {
         build_cfg_for_function(&lang, &source, display_name)?
     };
-    let pdg = ProgramDependenceGraph::build(&cfg, source.as_bytes())?;
-    let dom = DominatorTree::build(&cfg);
-
     match args.layer {
         InspectLayer::Cfg { prune } => {
             if prune {
@@ -87,6 +84,7 @@ pub fn run(ctx: &CliContext, args: InspectArgs) -> Result<()> {
             edge_layer,
             def_use,
         } => {
+            let pdg = ProgramDependenceGraph::build(&cfg, source.as_bytes())?;
             let (data, control) = match edge_layer {
                 PdgEdgeLayer::All => (pdg.data_deps.len(), pdg.control_deps.len()),
                 PdgEdgeLayer::Data => (pdg.data_deps.len(), 0),
@@ -108,6 +106,7 @@ pub fn run(ctx: &CliContext, args: InspectArgs) -> Result<()> {
             }
         }
         InspectLayer::Dom { frontiers } => {
+            let dom = DominatorTree::build(&cfg);
             if ctx.format == OutputFormat::Json {
                 let response = inspect_dom_json(display_name, &cfg, &dom, frontiers)
                     .with_symbol_spans(node.start_byte, node.end_byte, node.name_byte_span());

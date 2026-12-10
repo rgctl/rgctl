@@ -29,39 +29,7 @@ impl DominatorTree {
     pub fn build(cfg: &ControlFlowGraph) -> Self {
         let reachable = cfg.reachable_blocks();
         let rpo = compute_rpo(cfg, &reachable);
-        let n = rpo.len();
-        let mut rpo_index: FxHashMap<BlockId, u32> =
-            FxHashMap::with_capacity_and_hasher(n, Default::default());
-        for (i, &id) in rpo.iter().enumerate() {
-            rpo_index.insert(id, i as u32);
-        }
-
-        // idom_rpo[i] = RPO index of the immediate dominator of rpo[i]. Entry is 0.
-        let mut idom_rpo = vec![0u32; n];
-        let mut changed = true;
-        while changed {
-            changed = false;
-            for i in 1..n {
-                let block_id = rpo[i];
-                let mut new_idom: Option<u32> = None;
-                for &pred in cfg.predecessors(block_id) {
-                    let Some(&pidx) = rpo_index.get(&pred) else {
-                        continue;
-                    };
-                    new_idom = Some(match new_idom {
-                        None => pidx,
-                        Some(cur) => intersect_rpo(&idom_rpo, cur, pidx),
-                    });
-                }
-                let Some(new_idom) = new_idom else {
-                    continue;
-                };
-                if idom_rpo[i] != new_idom {
-                    idom_rpo[i] = new_idom;
-                    changed = true;
-                }
-            }
-        }
+        let idom_rpo = solve_dominators(&rpo, |block| cfg.predecessors(block), None);
 
         let mut idom = HashMap::with_capacity(reachable.len());
         for (i, &block_id) in rpo.iter().enumerate() {
@@ -150,41 +118,186 @@ pub fn verify_idom_acyclic(idom: &HashMap<BlockId, BlockId>) -> bool {
     true
 }
 
-/// Reverse postorder from `cfg.entry` (entry first). Iterative to avoid deep-CFG stack overflow.
-fn compute_rpo(cfg: &ControlFlowGraph, reachable: &HashSet<BlockId>) -> Vec<BlockId> {
-    if !reachable.contains(&cfg.entry) {
-        return Vec::new();
-    }
-    let mut visited: FxHashSet<BlockId> =
-        FxHashSet::with_capacity_and_hasher(reachable.len(), Default::default());
-    let mut post_order = Vec::with_capacity(reachable.len());
-    struct Frame {
-        block: BlockId,
-        succ_i: usize,
-    }
-    visited.insert(cfg.entry);
-    let mut stack = vec![Frame {
-        block: cfg.entry,
-        succ_i: 0,
-    }];
-    while let Some(frame) = stack.last_mut() {
-        let succs = cfg.successors(frame.block);
-        if frame.succ_i < succs.len() {
-            let succ = succs[frame.succ_i];
-            frame.succ_i += 1;
-            if reachable.contains(&succ) && visited.insert(succ) {
-                stack.push(Frame {
-                    block: succ,
-                    succ_i: 0,
-                });
-            }
-        } else {
-            let Frame { block, .. } = stack.pop().expect("stack non-empty");
-            post_order.push(block);
+/// Iterative DFS. Visited blocks are marked complete on their way off the stack.
+struct CfgPostorder {
+    complete: FxHashMap<BlockId, bool>,
+    blocks: Vec<BlockId>,
+}
+
+impl CfgPostorder {
+    fn new(capacity: usize) -> Self {
+        Self {
+            complete: FxHashMap::with_capacity_and_hasher(capacity, Default::default()),
+            blocks: Vec::with_capacity(capacity),
         }
     }
-    post_order.reverse();
-    post_order
+
+    fn visit<'a>(
+        &mut self,
+        root: BlockId,
+        neighbors: impl Fn(BlockId) -> &'a [BlockId],
+        admit: impl Fn(BlockId) -> bool,
+        mut on_back_edge: impl FnMut(BlockId),
+    ) {
+        if !admit(root) || self.complete.contains_key(&root) {
+            return;
+        }
+        self.complete.insert(root, false);
+        let mut stack = vec![(root, neighbors(root).iter())];
+        while let Some((block, edges)) = stack.last_mut() {
+            if let Some(&next) = edges.next() {
+                if !admit(next) {
+                    continue;
+                }
+                match self.complete.entry(next) {
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        entry.insert(false);
+                        stack.push((next, neighbors(next).iter()));
+                    }
+                    std::collections::hash_map::Entry::Occupied(entry) => {
+                        if !*entry.get() {
+                            on_back_edge(*block);
+                        }
+                    }
+                }
+            } else {
+                self.complete.insert(*block, true);
+                self.blocks.push(*block);
+                stack.pop();
+            }
+        }
+    }
+}
+
+/// Reverse postorder from the CFG entry.
+fn compute_rpo(cfg: &ControlFlowGraph, reachable: &HashSet<BlockId>) -> Vec<BlockId> {
+    let mut order = CfgPostorder::new(reachable.len());
+    order.visit(
+        cfg.entry,
+        |block| cfg.successors(block),
+        |block| reachable.contains(&block),
+        |_| {},
+    );
+    order.blocks.reverse();
+    order.blocks
+}
+
+/// Immediate post-dominators over entry-reachable blocks. A missing parent
+/// denotes the virtual exit, which is never a block in the public CFG.
+pub(crate) fn immediate_post_dominators(
+    cfg: &ControlFlowGraph,
+) -> FxHashMap<BlockId, Option<BlockId>> {
+    let reachable = cfg.reachable_blocks();
+    let mut roots: FxHashSet<_> = cfg
+        .exits
+        .iter()
+        .copied()
+        .filter(|block| reachable.contains(block))
+        .collect();
+    roots.extend(
+        reachable
+            .iter()
+            .copied()
+            .filter(|&block| cfg.successors(block).is_empty()),
+    );
+    let mut ordered_roots: Vec<_> = roots.iter().copied().collect();
+    ordered_roots.sort_unstable();
+
+    let mut reverse = CfgPostorder::new(reachable.len());
+    for root in ordered_roots {
+        reverse.visit(
+            root,
+            |block| cfg.predecessors(block),
+            |block| reachable.contains(&block),
+            |_| {},
+        );
+    }
+
+    if reverse.blocks.len() < reachable.len() {
+        // The remaining blocks cannot reach a real exit. Model an exit at each
+        // back-edge source in these regions, including each continue path.
+        // Removing DFS back edges leaves an acyclic graph, so all remaining
+        // blocks can reach one of these analysis exits.
+        let mut forward = CfgPostorder::new(reachable.len());
+        let mut loop_exits = FxHashSet::default();
+        forward.visit(
+            cfg.entry,
+            |block| cfg.successors(block),
+            |_| true,
+            |block| {
+                if !reverse.complete.contains_key(&block) {
+                    loop_exits.insert(block);
+                }
+            },
+        );
+        let mut ordered_exits: Vec<_> = loop_exits.into_iter().collect();
+        ordered_exits.sort_unstable();
+        for root in ordered_exits {
+            roots.insert(root);
+            reverse.visit(
+                root,
+                |block| cfg.predecessors(block),
+                |block| reachable.contains(&block),
+                |_| {},
+            );
+        }
+    }
+
+    debug_assert_eq!(reverse.blocks.len(), reachable.len());
+    reverse.blocks.reverse();
+    let blocks = reverse.blocks;
+    let parents = solve_dominators(&blocks, |block| cfg.successors(block), Some(&roots));
+    blocks
+        .iter()
+        .copied()
+        .zip(
+            parents
+                .into_iter()
+                .skip(1)
+                .map(|parent| (parent as usize).checked_sub(1).map(|i| blocks[i])),
+        )
+        .collect()
+}
+
+/// CHK for either direction. The reverse graph reserves index zero for a
+/// virtual exit and uses the supplied real and analysis exits as its children.
+fn solve_dominators<'a>(
+    rpo: &[BlockId],
+    predecessors: impl Fn(BlockId) -> &'a [BlockId],
+    virtual_children: Option<&FxHashSet<BlockId>>,
+) -> Vec<u32> {
+    let offset = usize::from(virtual_children.is_some());
+    let rpo_index: FxHashMap<BlockId, u32> = rpo
+        .iter()
+        .enumerate()
+        .map(|(i, &block)| (block, (i + offset) as u32))
+        .collect();
+
+    let mut idom = vec![0; rpo.len() + offset];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (i, &block) in rpo.iter().enumerate().skip(1 - offset) {
+            let mut parent = virtual_children
+                .filter(|children| children.contains(&block))
+                .map(|_| 0);
+            for &pred in predecessors(block) {
+                let Some(&pred_index) = rpo_index.get(&pred) else {
+                    continue;
+                };
+                parent = Some(parent.map_or(pred_index, |current| {
+                    intersect_rpo(&idom, current, pred_index)
+                }));
+            }
+            if let Some(parent) = parent
+                && idom[i + offset] != parent
+            {
+                idom[i + offset] = parent;
+                changed = true;
+            }
+        }
+    }
+    idom
 }
 
 fn intersect_rpo(idom: &[u32], mut b1: u32, mut b2: u32) -> u32 {

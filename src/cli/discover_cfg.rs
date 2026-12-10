@@ -1310,34 +1310,29 @@ fn compute_from_cfg(
 
     let blocks = cfg_data.blocks.len();
 
-    let dom_start = stage.map(|_| Instant::now());
-    let dom_data = DominatorTree::build(&cfg_data);
-    if let (Some(stage), Some(start)) = (stage, dom_start) {
-        stage
-            .dominator_ns
-            .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    }
-
     let pdg_start = stage.map(|_| Instant::now());
     let pdg_opts = PdgBuildOptions {
         classify_loop_carried: dfg_loops,
     };
-    let pdg_data = ProgramDependenceGraph::build_with_dominator_options(
-        &cfg_data,
-        source.as_bytes(),
-        &dom_data,
-        pdg_opts,
-    )
-    .ok();
+    let pdg_data =
+        ProgramDependenceGraph::build_with_options(&cfg_data, source.as_bytes(), pdg_opts).ok();
     if let (Some(stage), Some(start)) = (stage, pdg_start) {
         stage
             .pdg_ns
             .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
-    let taint_start = stage.map(|_| Instant::now());
-    let (taint_data, flow_count, vulnerable_count) = if enable_taint {
-        if let Some(ref pdg) = pdg_data {
+    let (taint_data, flow_count, vulnerable_count) =
+        if let (true, Some(pdg)) = (enable_taint, &pdg_data) {
+            let dom_start = stage.map(|_| Instant::now());
+            let dom_data = DominatorTree::build(&cfg_data);
+            if let (Some(stage), Some(start)) = (stage, dom_start) {
+                stage
+                    .dominator_ns
+                    .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+
+            let taint_start = stage.map(|_| Instant::now());
             let mut analyzer = TaintAnalyzer::with_dominator(pdg, &cfg_data, dom_data);
             if let Some(rules) = taint_rules {
                 analyzer.detect_patterns_with_rules(language, rules.as_ref());
@@ -1348,18 +1343,15 @@ fn compute_from_cfg(
             let vulnerable = flows.iter().filter(|f| f.is_vulnerable()).count();
             let count = flows.len();
             let taint = if flows.is_empty() { None } else { Some(flows) };
+            if let (Some(stage), Some(start)) = (stage, taint_start) {
+                stage
+                    .taint_ns
+                    .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
             (taint, count, vulnerable)
         } else {
             (None, 0, 0)
-        }
-    } else {
-        (None, 0, 0)
-    };
-    if enable_taint && let (Some(stage), Some(start)) = (stage, taint_start) {
-        stage
-            .taint_ns
-            .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
-    }
+        };
 
     let (analysis_bytes, archive_bytes) = encode_analysis_and_archive_bytes(
         func_node.id,

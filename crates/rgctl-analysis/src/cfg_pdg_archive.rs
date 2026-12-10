@@ -29,6 +29,7 @@
 //! - **v21**: address-taken locals and deferred named results in Go procedures.
 //! - **v22**: lexical slots distinguish locally declared variables from captures.
 //! - **v23**: statement-level reaching definitions in PDGs.
+//! - **v24**: post-dominance control dependence in PDGs.
 
 use crate::cfg::ControlFlowGraph;
 use crate::hash_maps::FxHashMap;
@@ -52,7 +53,7 @@ static NEXT_ARCHIVE_TMP_ID: AtomicU64 = AtomicU64::new(1);
 /// Magic bytes for CFG/PDG archive files (`RBCP`).
 pub const ARCHIVE_MAGIC: [u8; 4] = *b"RBCP";
 /// Current archive format.
-pub const ARCHIVE_VERSION: u32 = 23;
+pub const ARCHIVE_VERSION: u32 = 24;
 /// Legacy monolithic bincode payload.
 pub const ARCHIVE_VERSION_V1: u32 = 1;
 /// Legacy header-TOC format.
