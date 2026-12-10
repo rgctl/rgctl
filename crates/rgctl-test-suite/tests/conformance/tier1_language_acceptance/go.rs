@@ -1412,3 +1412,88 @@ func Free() error { return Close() }
         exact_calls(&edges, function(&nodes, "Free", None), &[local]);
     }
 }
+
+#[test]
+fn reflection_calls_follow_proven_value_and_method_identity() {
+    let file = "reflection.go";
+    let source = r#"package demo
+import r "reflect"
+
+type Service struct{}
+func (Service) Ping() {}
+func (Service) Decoy() {}
+func (*Service) PointerOnly() {}
+type Other struct{}
+func (Other) Ping() {}
+
+func Chained() {
+    r.ValueOf(Service{}).MethodByName("\x50ing").Call(nil) // chained
+}
+func Split(value Service) {
+    method := r.ValueOf(value).MethodByName(`Ping`)
+    method.Call(nil) // split
+}
+func Pointer() {
+    r.ValueOf(&Service{}).MethodByName("PointerOnly").Call(nil) // pointer
+}
+func Dynamic(name string) {
+    r.ValueOf(Service{}).MethodByName(name).Call(nil)
+}
+func Rebound() {
+    method := r.ValueOf(Service{}).MethodByName("Ping")
+    method = r.ValueOf(Service{}).MethodByName("Decoy")
+    method.Call(nil)
+}
+func MissingPointer() {
+    r.ValueOf(Service{}).MethodByName("PointerOnly").Call(nil)
+}
+func Shadow(r PackageLike) {
+    r.ValueOf(Service{}).MethodByName("Ping").Call(nil)
+}
+
+type PackageLike struct{}
+func (PackageLike) ValueOf(Service) r.Value { return r.Value{} }
+"#;
+    let built = graph_with_facts(&[(file, source)]);
+    let ping = function(&built.nodes, "Ping", Some("Service"));
+    let pointer = function(&built.nodes, "PointerOnly", Some("Service"));
+    for (caller_name, invocation, target) in [
+        (
+            "Chained",
+            r#"r.ValueOf(Service{}).MethodByName("\x50ing").Call(nil)"#,
+            ping,
+        ),
+        ("Split", "method.Call(nil) // split", ping),
+        (
+            "Pointer",
+            r#"r.ValueOf(&Service{}).MethodByName("PointerOnly").Call(nil)"#,
+            pointer,
+        ),
+    ] {
+        let caller = function(&built.nodes, caller_name, None);
+        exact_calls(&built.edges, caller, &[target]);
+        let start = source.find(invocation).expect("invocation anchor");
+        let call = invocation.split(" //").next().unwrap();
+        let facts = call_facts_for_span(&built, file, start, start + call.len());
+        let [fact] = facts.as_slice() else {
+            panic!("expected one fact for {call}, got {facts:#?}");
+        };
+        assert!(!fact.indirect_call);
+        assert_eq!(
+            fact.call_site_start_byte,
+            Some((start + call.rfind("Call").unwrap()) as u32),
+        );
+        assert_eq!(fact.call_site_byte_len, Some(4));
+    }
+
+    for caller in ["Dynamic", "Rebound", "MissingPointer"] {
+        exact_calls(&built.edges, function(&built.nodes, caller, None), &[]);
+    }
+    let shadow = function(&built.nodes, "Shadow", None);
+    assert!(
+        !built.edges.iter().any(|edge| {
+            edge.edge_type == EdgeType::Calls && edge.from == shadow.id && edge.to == ping.id
+        }),
+        "a shadowing local must not stand for the reflect package"
+    );
+}

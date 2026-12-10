@@ -3,7 +3,7 @@ use rgctl_plugin_api::{CallNamespace, LanguageSemantics, no_additional_bindings}
 pub(crate) static SEMANTICS: LanguageSemantics = {
     let mut rules =
         LanguageSemantics::new("go", CallNamespace::Values, true, no_additional_bindings);
-    rules.version = 11;
+    rules.version = 12;
     rules.path_sensitive_facts = true;
     rules.dispatch_policy = rgctl_plugin_api::DispatchPolicy::EmbeddingPromotion;
     rules.signature_matcher = Some(|declaration, call| {
@@ -18,26 +18,60 @@ use tree_sitter::Node;
 /// File-local package aliases, preserving ambiguity instead of selecting a winner.
 pub(crate) struct Imports<'a> {
     index: ImportCallIndex<'a>,
+    reflect_import: Option<u32>,
     // A package's default name is declared in another file. Keep a source
     // anchor for selectors whose qualifier is unknown at per-file extraction.
     default_import: Option<u32>,
 }
 impl<'a> Imports<'a> {
     pub(crate) fn new(symbols: &'a [Symbol]) -> Self {
+        let mut reflect_import = None;
+        let mut default_import = None;
+        for symbol in symbols {
+            let (Some(binding), Some(start)) = (&symbol.import_binding, symbol.start_byte) else {
+                continue;
+            };
+            if reflect_import.is_none() && binding.module.as_deref() == Some("reflect") {
+                reflect_import = Some(start);
+            }
+            if default_import.is_none()
+                && symbol
+                    .metadata
+                    .get("import_alias")
+                    .and_then(|value| value.as_str())
+                    .is_none()
+            {
+                default_import = Some(start);
+            }
+            if reflect_import.is_some() && default_import.is_some() {
+                break;
+            }
+        }
         Self {
             index: ImportCallIndex::new(symbols),
-            default_import: symbols.iter().find_map(|s| {
-                s.import_binding.as_ref()?;
-                if s.metadata
-                    .get("import_alias")
-                    .and_then(|v| v.as_str())
-                    .is_some()
-                {
-                    return None;
-                }
-                s.start_byte
-            }),
+            reflect_import,
+            default_import,
         }
+    }
+
+    pub(crate) fn is_reflect_package(
+        &self,
+        name: &str,
+        at: usize,
+        bindings: &CallFileIndex<'_>,
+    ) -> bool {
+        let Some(reflect) = self.reflect_import else {
+            return false;
+        };
+        !bindings.go_binding_contains(name, at)
+            && u32::try_from(at)
+                .ok()
+                .and_then(|at| self.index.select(name, Some("ValueOf"), at))
+                .is_some_and(|import| !import.unresolved && import.binding_start == reflect)
+    }
+
+    pub(crate) fn has_reflect_package(&self) -> bool {
+        self.reflect_import.is_some()
     }
 
     pub(crate) fn annotate(

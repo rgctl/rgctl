@@ -549,6 +549,16 @@ pub fn extract_all_single_pass_in_repo(
             &mut signature,
             &mut relations[identity_relation_start..],
         );
+        if imports.has_reflect_package() {
+            dispatch.annotate_reflection(
+                pending.node,
+                source,
+                &call_file_index,
+                &imports,
+                &mut signature,
+                &mut relations[identity_relation_start..],
+            );
+        }
         // Record bare package values passed as arguments. Declaration resolution
         // in pass two distinguishes a callable reference from other Go values.
         if let (Some(package), Some(args)) = (
