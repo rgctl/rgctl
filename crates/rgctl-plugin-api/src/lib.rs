@@ -218,6 +218,10 @@ pub struct Symbol {
     #[serde(default, skip_serializing_if = "is_false")]
     pub package_initializer: bool,
 
+    /// Number of parent contracts in a methodless structural constraint.
+    #[serde(default)]
+    pub structural_contract_parents: Option<u32>,
+
     /// Exact declaring type when the callable QName encodes a trait/interface role.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch_owner: Option<Box<str>>,
@@ -431,6 +435,7 @@ impl Default for Symbol {
             override_capability: None,
             dispatch_kind: None,
             package_initializer: false,
+            structural_contract_parents: None,
             dispatch_owner: None,
             extension_receiver_type: None,
             extension_scope: None,

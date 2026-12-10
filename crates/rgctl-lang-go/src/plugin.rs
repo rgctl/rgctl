@@ -302,6 +302,7 @@ impl GoPlugin {
         let mut symbol = Symbol {
             name: name.clone(),
             symbol_type: SymbolType::Struct,
+            language: Some("go".into()),
             qualified_name: None,
             location: SourceLocation {
                 file: file_path.to_string(),
@@ -445,12 +446,14 @@ impl GoPlugin {
                 }
                 count += 1;
             }
-            Some(format!("0goBasicEmbeds_{count}").into_boxed_str())
+            Some(count)
         });
         let mut symbol = Symbol {
             name: name.clone(),
             symbol_type: SymbolType::Interface,
-            override_identity: empty_contract,
+            override_identity: empty_contract
+                .map(|count| format!("0goBasicEmbeds_{count}").into_boxed_str()),
+            structural_contract_parents: empty_contract,
             qualified_name: Some(name),
             location: SourceLocation {
                 file: file_path.to_string(),
@@ -707,6 +710,7 @@ impl GoPlugin {
                 }
             }),
             symbol_type: SymbolType::TypeAlias,
+            language: Some("go".into()),
             // A type definition has its own method set. Only an alias inherits
             // the identity and methods of its right-hand side.
             dispatch_kind: (type_spec.kind() == "type_spec").then_some(DispatchTypeKind::Class),

@@ -74,6 +74,7 @@ struct View {
     edges: Vec<(Uuid, Uuid, EdgeType)>,
     candidates: SnapshotProjection,
     combined: Option<GoReachability>,
+    symbolic: rgctl_graph::structural_membership::SymbolicMembership,
 }
 
 impl View {
@@ -109,6 +110,8 @@ impl View {
             edges,
             candidates,
             combined: None,
+            symbolic: rgctl_graph::structural_membership::SymbolicMembership::build(&store)
+                .unwrap(),
         }
     }
 
@@ -130,7 +133,10 @@ impl View {
     fn implements(&self, concrete: &str, interface: &str) -> bool {
         self.endpoint(concrete, false)
             .zip(self.endpoint(interface, false))
-            .is_some_and(|(from, to)| self.edges.contains(&(from, to, EdgeType::Implements)))
+            .is_some_and(|(from, to)| {
+                self.edges.contains(&(from, to, EdgeType::Implements))
+                    || self.symbolic.contains(from, to)
+            })
     }
 }
 
