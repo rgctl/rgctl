@@ -1101,7 +1101,7 @@ pub(crate) fn finalize_symbols(symbols: &mut [Symbol], path: &Path, source: &[u8
                 signature.go_build_constraint.clone_from(&constraint);
             }
         }
-        if symbol.go_package_initializer && symbol.name == "_" {
+        if symbol.package_initializer && symbol.name == "_" {
             blank_initializers.push(symbol);
         } else if symbol.symbol_type == SymbolType::Function
             && symbol.dispatch_owner.is_none()

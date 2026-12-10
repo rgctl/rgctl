@@ -289,10 +289,13 @@ impl GraphBuilder {
     pub(super) fn go_package_ids(&self) -> rustc_hash::FxHashMap<u32, u32> {
         let mut ids = rustc_hash::FxHashMap::default();
         let mut files = rustc_hash::FxHashMap::default();
-        for (&file, lang) in &self.import_file_languages {
-            if lang.as_ref() != "go" {
-                continue;
-            }
+        let mut go_files: Vec<_> = self
+            .import_file_languages
+            .iter()
+            .filter_map(|(&file, lang)| (lang.as_ref() == "go").then_some(file))
+            .collect();
+        go_files.sort_unstable();
+        for file in go_files {
             if let Some(dir) = self
                 .file_str(file)
                 .and_then(|path| std::path::Path::new(path).parent())

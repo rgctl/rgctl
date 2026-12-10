@@ -397,7 +397,23 @@ impl CrossRepoExportIndex {
         index
     }
 
-    fn resolve_parked(&self, rec: &ParkedRelationRecord, src_repo: usize) -> ResolveOutcome {
+    fn resolve_package_binding(
+        &self,
+        rec: &ParkedRelationRecord,
+        src_repo: usize,
+    ) -> Option<ResolveOutcome> {
+        use rgctl_plugin_api::DeferredBinding::{
+            DefaultPackageCallable, PackageCallable, PackageType,
+        };
+        if !matches!(
+            rec.binding,
+            PackageCallable | DefaultPackageCallable | PackageType
+        ) {
+            return None;
+        }
+        let Some(module) = rec.import_module_hint.as_deref() else {
+            return Some(ResolveOutcome::Unresolved);
+        };
         let source_imports = self
             .go_file_imports
             .get(&src_repo)
@@ -411,19 +427,8 @@ impl CrossRepoExportIndex {
             selected_directory(&package.path)
                 .is_none_or(|dir| package.directory.as_deref() == Some(dir))
         };
-        // A fully qualified Go function (import path + member) carries its
-        // binding across a source-free merge. For a default import the source
-        // qualifier has to agree with the destination package declaration.
-        if rec.relation_type == RelationType::Calls
-            && rec.from_file.ends_with(".go")
-            && let Some(module) = rec.import_module_hint.as_deref()
-            && rec
-                .to_qualified_hint
-                .as_deref()
-                .and_then(|q| q.rsplit_once('.'))
-                == Some((module, rec.to_name.as_str()))
-        {
-            let from_source = rec.to_type_hint.as_deref() == Some(module);
+        if matches!(rec.binding, PackageCallable | DefaultPackageCallable) {
+            let from_source = rec.binding == DefaultPackageCallable;
             let mut exact = smallvec::SmallVec::<[Uuid; 1]>::new();
             for target in self.by_name.get(&rec.to_name).into_iter().flatten() {
                 if target.repo_idx != src_repo
@@ -449,20 +454,15 @@ impl CrossRepoExportIndex {
                     exact.push(target.node_id);
                 }
             }
-            return match exact.as_slice() {
+            return Some(match exact.as_slice() {
                 [] => ResolveOutcome::Unresolved,
                 [id] => ResolveOutcome::Resolved(*id),
                 _ => ResolveOutcome::GoBuildAlternatives(exact),
-            };
+            });
         }
         // A Go import identifies a package independent of clone basenames.
         // Two modules can export the exact same package, type and file names.
-        if rec.from_file.ends_with(".go")
-            && matches!(
-                rec.relation_type,
-                RelationType::Extends | RelationType::Implements
-            )
-            && let Some(module) = rec.import_module_hint.as_deref()
+        if rec.binding == PackageType
             && let Some(candidates) = self.by_name.get(simple_name(&rec.to_name))
         {
             let mut exact = smallvec::SmallVec::<[Uuid; 1]>::new();
@@ -481,14 +481,24 @@ impl CrossRepoExportIndex {
                 }
             }
             match exact.as_slice() {
-                [id] => return ResolveOutcome::Resolved(*id),
+                [id] => return Some(ResolveOutcome::Resolved(*id)),
                 [] => {}
                 // Build-constrained source files may each declare the imported type.
-                _ => return ResolveOutcome::GoBuildAlternatives(exact),
+                _ => return Some(ResolveOutcome::GoBuildAlternatives(exact)),
             }
             if all_known || selected_directory(module).is_some() {
-                return ResolveOutcome::Unresolved;
+                return Some(ResolveOutcome::Unresolved);
             }
+        }
+        None
+    }
+
+    fn resolve_parked(&self, rec: &ParkedRelationRecord, src_repo: usize) -> ResolveOutcome {
+        if rec.binding.requires_source() {
+            return ResolveOutcome::Unresolved;
+        }
+        if let Some(result) = self.resolve_package_binding(rec, src_repo) {
+            return result;
         }
         // Tier 1 — exact cross-repo qualified hint.
         if let Some(hint) = rec.to_qualified_hint.as_deref()

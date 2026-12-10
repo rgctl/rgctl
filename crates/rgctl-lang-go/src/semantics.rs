@@ -3,8 +3,9 @@ use rgctl_plugin_api::{CallNamespace, LanguageSemantics, no_additional_bindings}
 pub(crate) static SEMANTICS: LanguageSemantics = {
     let mut rules =
         LanguageSemantics::new("go", CallNamespace::Values, true, no_additional_bindings);
-    rules.version = 9;
-    rules.dispatch_policy = rgctl_plugin_api::DispatchPolicy::GoPromotion;
+    rules.version = 11;
+    rules.path_sensitive_facts = true;
+    rules.dispatch_policy = rgctl_plugin_api::DispatchPolicy::EmbeddingPromotion;
     rules.signature_matcher = Some(|declaration, call| {
         rgctl_plugin_api::match_call(rgctl_plugin_api::SignatureDialect::Go, declaration, call)
     });
@@ -120,7 +121,22 @@ pub(crate) fn callable_signature(
         symbol.identity_discriminator_str().unwrap_or("")
     );
     let mut signature = CallableSignature::default();
-    if let Some(parameters) = node.child_by_field_name("type_parameters") {
+    let interface_parameters = (node.kind() == "method_elem")
+        .then(|| {
+            node.parent()?
+                .parent()?
+                .child_by_field_name("type_parameters")
+        })
+        .flatten();
+    if let Some(parameters) = node
+        .child_by_field_name("type_parameters")
+        .or(interface_parameters)
+    {
+        let scope = if interface_parameters.is_some() {
+            &mut signature.owner_type_parameters
+        } else {
+            &mut signature.type_parameters
+        };
         for declaration in parameters.named_children(&mut parameters.walk()) {
             let bounds = declaration
                 .child_by_field_name("type")
@@ -129,7 +145,7 @@ pub(crate) fn callable_signature(
                 .unwrap_or_default();
             for name in declaration.children_by_field_name("name", &mut declaration.walk()) {
                 if let Ok(name) = name.utf8_text(source) {
-                    signature.type_parameters.push(SignatureTypeParameter {
+                    scope.push(SignatureTypeParameter {
                         name: name.into(),
                         owner: owner.clone().into(),
                         bounds: bounds.clone(),

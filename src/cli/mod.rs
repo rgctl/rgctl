@@ -1693,7 +1693,7 @@ pub enum CommunitiesCommands {
 pub enum CpgCommands {
     /// Show L_proc archive readiness (CFG/PDG)
     Status,
-    /// Assess Go invocation reachability using symbol IDs from find
+    /// Assess runtime invocation reachability using symbol IDs from find
     Reachability {
         #[arg(long, value_name = "UUID")]
         from: uuid::Uuid,

@@ -1,6 +1,6 @@
 # `rgctl` Graph Analysis, CPG & Reachability Architecture
 
-This document specifies the **macro-level graph analytics and intra-procedural Code Property Graph (CPG) architecture** of `rgctl` (`crates/rgctl-analysis`). It details the three-tier memory model, CSR projection and topology residency, centrality and community detection algorithms, SCC-condensed blast-radius reachability, and the indexed v20 `cfg_pdg.archive.bin` archive. For the full byte-level specification of `rgctl`'s CSR layouts and zero-copy mmap readers, see [**CSR Topology & Zero-Copy Graph Architecture**](design/csr-topology-architecture.md).
+This document specifies the **macro-level graph analytics and intra-procedural Code Property Graph (CPG) architecture** of `rgctl` (`crates/rgctl-analysis`). It details the three-tier memory model, CSR projection and topology residency, centrality and community detection algorithms, SCC-condensed blast-radius reachability, and the indexed v22 `cfg_pdg.archive.bin` archive. For the full byte-level specification of `rgctl`'s CSR layouts and zero-copy mmap readers, see [**CSR Topology & Zero-Copy Graph Architecture**](design/csr-topology-architecture.md).
 
 ---
 
@@ -96,7 +96,7 @@ All constants below are verified directly against [`crates/rgctl-analysis/src/ce
 | `DEFAULT_HYPERBALL_ROUNDS` | `16` (`8` when $V > 500,000$) | `centrality_approx.rs` | Maximum diameter rounds for `HyperBallHarmonic` (`LARGE_GRAPH_HYPERBALL_ROUNDS = 8` above `LARGE_GRAPH_HYPERBALL_NODE_LIMIT = 500_000`). |
 | `HubStripPolicy::MeanPlusFourSigma` | $\mu + 4\sigma$ (`min_degree = 32`) | `community.rs` | Strips omnipresent utility hubs whose total degree exceeds $\max(32, \mu + 4\sigma)$ prior to Fast-Leiden community clustering, then re-attaches them by majority neighbor vote. |
 
-### 3.3 Hybrid CPG Archive v20 Binary Layout (`.rgctl/analysis/cfg_pdg.archive.bin`)
+### 3.3 Hybrid CPG Archive v22 Binary Layout (`.rgctl/analysis/cfg_pdg.archive.bin`)
 
 Implemented in [`crates/rgctl-analysis/src/cfg_pdg_archive.rs`](../crates/rgctl-analysis/src/cfg_pdg_archive.rs). Supports both whole-repo discovery (`rgctl discover --with-cfg`) and lazy single-function append (`ensure_cfg_pdg_for_source`).
 
@@ -144,7 +144,7 @@ rgctl inspect <symbol> cfg --prune -f json
 rgctl inspect <symbol> pdg --edge-layer all --def-use -f json
 rgctl inspect <symbol> dom --frontiers -f json
 
-# Program slicing (backward, forward, taint, chop) — lazily populates v20 cfg_pdg.archive.bin
+# Program slicing (backward, forward, taint, chop) — lazily populates v22 cfg_pdg.archive.bin
 rgctl slice <file_or_symbol> --line 42 --variable x -f json
 rgctl slice <file_or_symbol> --line 42 --taint -f json
 

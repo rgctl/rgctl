@@ -384,6 +384,9 @@ pub struct FunctionOperands {
     pub yields: Vec<ExpressionId>,
     /// Scoped native local keys, indexed by LocalSlotId.
     pub local_slots: Vec<OperandNameId>,
+    /// Slots declared by this body, in slot order. Captured writes use slots
+    /// too, but their declarations belong to an enclosing body.
+    pub declared_local_slots: Vec<LocalSlotId>,
     /// Exact local read occurrences and CFG positions.
     pub local_uses: Vec<LocalUseFact>,
     /// Exact local definitions, including incoming formals.
@@ -432,6 +435,11 @@ impl FunctionOperands {
                 .iter()
                 .all(|w| expr(w.receiver) && name(w.member) && expr(w.value))
             && self.local_slots.iter().all(|&id| name(id))
+            && self.declared_local_slots.iter().all(|&id| slot(id))
+            && self
+                .declared_local_slots
+                .windows(2)
+                .all(|ids| ids[0].0 < ids[1].0)
             && self
                 .local_uses
                 .iter()

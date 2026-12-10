@@ -51,8 +51,9 @@ impl GraphBuilder {
             builder.index_import_file(path);
             builder
                 .dispatch_policies
-                .insert(file, DispatchPolicy::GoPromotion);
+                .insert(file, DispatchPolicy::EmbeddingPromotion);
             if let Some(package) = node.get_property("go_package") {
+                builder.register_package_namespace(path, package);
                 builder.register_file_namespace(path, package.into());
             }
             // A saved GOPATH selection refers to the directory at discovery,
@@ -165,8 +166,8 @@ impl GraphBuilder {
                     }
                     if let Some(condition) = node.get_property("go_build_constraint") {
                         builder
-                            .override_resolver
-                            .add_go_conditional_method(node.id, condition);
+                            .go_structural
+                            .add_conditional_method(node.id, condition);
                     }
                     if let Some(params) = node.get_property("go_receiver_parameters") {
                         let signature = CallableSignature {

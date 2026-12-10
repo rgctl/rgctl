@@ -6,7 +6,7 @@ use super::inspect::{self, InspectArgs, suggest_function_names};
 use super::markup::markup_context_unsupported;
 use super::slice::{self, SliceArgs, normalize_function_selector};
 use anyhow::Result;
-use rgctl_analysis::go_reachability::{GoReachability, GoReachabilityResult};
+use rgctl_analysis::reachability::{ReachabilityAssessment, RuntimeReachability};
 use rgctl_analysis::{
     AstSkeletonArchive, CpgExportFormat, CpgExportScope, CpgFlowsArgs, MutationQuery,
     SliceDirection as AnalysisSliceDirection, cpg_calls, cpg_flows, cpg_function, cpg_mutations,
@@ -363,13 +363,14 @@ pub fn run(ctx: &CliContext, action: CpgAction) -> Result<()> {
 }
 
 fn run_reachability(ctx: &CliContext, from: Uuid, to: Uuid) -> Result<()> {
-    let result = GoReachability::open(&ctx.repo)?.map_or(GoReachabilityResult::Unknown, |query| {
-        query.assess(&[from], to)
-    });
+    let result = RuntimeReachability::open(&ctx.repo)?
+        .map_or(ReachabilityAssessment::Unknown, |query| {
+            query.assess(&[from], to)
+        });
     let assessment = match result {
-        GoReachabilityResult::Candidate => "candidate",
-        GoReachabilityResult::Excluded => "excluded",
-        GoReachabilityResult::Unknown => "unknown",
+        ReachabilityAssessment::Candidate => "candidate",
+        ReachabilityAssessment::Excluded => "excluded",
+        ReachabilityAssessment::Unknown => "unknown",
     };
     if ctx.format == OutputFormat::Json {
         return ctx.emit_json_value(&serde_json::json!({

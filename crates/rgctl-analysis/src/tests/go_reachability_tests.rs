@@ -4,7 +4,7 @@ use super::*;
 fn interface_supplies_follow_the_parameter_position_across_contracts() {
     let [method, first, second, unused, direct, inherited, wrong_slot] =
         [1, 2, 3, 4, 5, 6, 7].map(Uuid::from_u128);
-    let mut index = GoReachability::default().with_complete_callers();
+    let mut index = GoIndex::default().with_complete_callers();
     index
         .implemented_contracts
         .insert(method, vec![first, unused]);

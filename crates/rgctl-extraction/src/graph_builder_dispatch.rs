@@ -45,7 +45,7 @@ impl GraphBuilder {
                 .and_then(|s| s.strip_prefix("0goBasicEmbeds_"))
                 .and_then(|n| n.parse().ok())
         {
-            self.override_resolver.add_go_empty_interface(node.id, n);
+            self.go_structural.add_empty_interface(node.id, n);
         }
         let is_type = matches!(
             node.node_type,
@@ -280,7 +280,7 @@ impl GraphBuilder {
                 .any(|f| f != self.symbol_files.get(&list[0]))
             {
                 for &id in list {
-                    self.override_resolver.add_go_conditional_type(id);
+                    self.go_structural.add_conditional_type(id);
                 }
             }
         }
@@ -362,8 +362,8 @@ impl GraphBuilder {
                         .unwrap_or_else(|| rhs.into())
                     })
                     .collect();
-                self.override_resolver
-                    .add_go_build_alias(format!("0goAlias_{package}_{name}").into(), normalized);
+                self.go_structural
+                    .add_build_alias(format!("0goAlias_{package}_{name}").into(), normalized);
             }
         }
         for method in pending {
@@ -373,7 +373,8 @@ impl GraphBuilder {
             let owner = if let Some(owners) = owners {
                 owners
                     .iter()
-                    .find(|id| self.symbol_files.get(id) == Some(&method.file))
+                    .filter(|id| self.symbol_files.get(id) == Some(&method.file))
+                    .min()
                     .or_else(|| owners.iter().min())
                     .copied()
             } else {
@@ -403,7 +404,7 @@ impl GraphBuilder {
                     break;
                 };
                 self.override_resolver
-                    .add_go_alternative_owner(base, method.id);
+                    .add_alternative_owner(base, method.id);
                 alias_owner = base;
             }
             if matches!(
@@ -423,7 +424,7 @@ impl GraphBuilder {
             {
                 for &alternative in owners.iter().filter(|&&id| id != owner) {
                     self.override_resolver
-                        .add_go_alternative_owner(alternative, method.id);
+                        .add_alternative_owner(alternative, method.id);
                 }
             }
             if package.is_some()
@@ -440,8 +441,8 @@ impl GraphBuilder {
                     method.file,
                     parameters,
                 ) {
-                    self.override_resolver
-                        .add_go_alias_contract(method.id, expanded.into_boxed_str());
+                    self.go_structural
+                        .add_alias_contract(method.id, expanded.into_boxed_str());
                 }
             }
             self.override_resolver.add_method(OverrideMethod {
@@ -739,7 +740,7 @@ impl GraphBuilder {
             // A present but ambiguous/inapplicable family remains terminal.
             return relation.extension_receiver_type.is_none().then_some(None);
         }
-        if self.override_resolver.policy(start) == Some(DispatchPolicy::GoPromotion)
+        if self.override_resolver.policy(start) == Some(DispatchPolicy::EmbeddingPromotion)
             && candidates.len() != 1
         {
             // Go selector ambiguity cannot be resolved by choosing argument types.

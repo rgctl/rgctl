@@ -1,4 +1,4 @@
-use crate::runtime_reachability_conformance::{View, command_output, copy_fixture};
+use crate::reachability_lifecycle::{View, command_output, copy_fixture};
 
 fn discover_lifecycle(root: &std::path::Path, flags: &[&str]) {
     command_output(
@@ -14,7 +14,7 @@ fn structural_witness(root: &std::path::Path, body: &str) -> (bool, bool) {
     let method = view.endpoint("I.M", true).unwrap();
     let body = view.endpoint(body, true).unwrap();
     (
-        view.implementation_check("W", "I").represented,
+        view.implements("W", "I"),
         view.edges
             .contains(&(body, method, rgctl_graph::schema::EdgeType::Overrides)),
     )
@@ -23,9 +23,9 @@ fn structural_witness(root: &std::path::Path, body: &str) -> (bool, bool) {
 fn contract_candidate(
     root: &std::path::Path,
     body: &str,
-) -> rgctl_analysis::go_reachability::GoReachabilityResult {
+) -> rgctl_analysis::reachability::ReachabilityAssessment {
     let view = View::load(&root.join(".rgctl").join(rgctl_graph::SNAPSHOT_FILE));
-    let query = rgctl_analysis::go_reachability::GoReachability::open(root)
+    let query = rgctl_analysis::reachability::RuntimeReachability::open(root)
         .unwrap()
         .unwrap();
     query.assess(
@@ -36,15 +36,15 @@ fn contract_candidate(
 
 #[test]
 fn incremental_new_go_import_rebuilds_downstream_embedded_method_set() {
-    use rgctl_analysis::go_reachability::GoReachabilityResult::Candidate;
-    let warm = copy_fixture("review_lifecycle/new_import");
-    let cold = copy_fixture("review_lifecycle/new_import");
+    use rgctl_analysis::reachability::ReachabilityAssessment::Candidate;
+    let warm = copy_fixture("new_import");
+    let cold = copy_fixture("new_import");
     let middle = warm.path().join("middle/main.go");
     std::fs::write(&middle, "package middle\ntype V struct{}\n").unwrap();
-    discover_lifecycle(warm.path(), &["--with-cfg"]);
+    discover_lifecycle(warm.path(), &["--with-operands"]);
     assert_eq!(structural_witness(warm.path(), "Leaf.M"), (false, false));
     std::fs::copy(cold.path().join("middle/main.go"), &middle).unwrap();
-    discover_lifecycle(cold.path(), &["--with-cfg"]);
+    discover_lifecycle(cold.path(), &["--with-operands"]);
     let expected = (true, true, Candidate);
     let (implements, overrides) = structural_witness(cold.path(), "Leaf.M");
     assert_eq!(
@@ -57,7 +57,7 @@ fn incremental_new_go_import_rebuilds_downstream_embedded_method_set() {
     );
     discover_lifecycle(warm.path(), &["--files", "middle/main.go"]);
     let (implements, overrides) = structural_witness(warm.path(), "Leaf.M");
-    discover_lifecycle(warm.path(), &["--with-cfg"]);
+    discover_lifecycle(warm.path(), &["--with-operands"]);
     assert_eq!(
         (
             implements,
@@ -70,12 +70,12 @@ fn incremental_new_go_import_rebuilds_downstream_embedded_method_set() {
 
 #[test]
 fn merging_go_snapshots_composes_cross_module_method_sets() {
-    use rgctl_analysis::go_reachability::GoReachabilityResult::Candidate;
-    let repos = copy_fixture("review_lifecycle/cross_module");
+    use rgctl_analysis::reachability::ReachabilityAssessment::Candidate;
+    let repos = copy_fixture("cross_module");
     let app = repos.path().join("app");
     let dep = repos.path().join("dep");
     for repo in [&app, &dep] {
-        discover_lifecycle(repo, &["--with-cfg"]);
+        discover_lifecycle(repo, &["--with-operands"]);
     }
     let output = tempfile::tempdir().unwrap();
     // Merge consumes published graph artifacts; a source checkout is optional.
@@ -104,7 +104,7 @@ fn merging_go_snapshots_composes_cross_module_method_sets() {
             .join(".rgctl")
             .join(rgctl_graph::SNAPSHOT_FILE),
     );
-    assert!(!view.implementation_check("Other", "I").represented);
+    assert!(!view.implements("Other", "I"));
     assert!(!view.edges.contains(&(
         view.endpoint("Other.M", true).unwrap(),
         view.endpoint("I.M", true).unwrap(),
@@ -114,9 +114,9 @@ fn merging_go_snapshots_composes_cross_module_method_sets() {
 
 #[test]
 fn staged_merge_retries_the_go_embedding_whose_module_arrives_last() {
-    use rgctl_analysis::go_reachability::GoReachabilityResult::Candidate;
+    use rgctl_analysis::reachability::ReachabilityAssessment::Candidate;
 
-    let inputs = copy_fixture("review_lifecycle/cross_module");
+    let inputs = copy_fixture("cross_module");
     let app = inputs.path().join("app");
     let dep = inputs.path().join("dep");
     let other = inputs.path().join("unrelated");
@@ -124,7 +124,7 @@ fn staged_merge_retries_the_go_embedding_whose_module_arrives_last() {
     std::fs::write(other.join("other.go"), "package other\nfunc Other() {}\n").unwrap();
     std::fs::write(app.join("main.go"), "package main\nimport \"example.org/project/dep\"\ntype I interface{ M(); Mark() }\ntype Outer struct{ dep.W }\nfunc(Outer) Mark() {}\nfunc main(){ var i I = Outer{}; i.M() }\n").unwrap();
     for root in [&app, &other, &dep] {
-        discover_lifecycle(root, &["--with-cfg"]);
+        discover_lifecycle(root, &["--with-operands"]);
     }
     let merge = |repos: &[&std::path::Path]| {
         let output = tempfile::tempdir().unwrap();
@@ -146,7 +146,7 @@ fn staged_merge_retries_the_go_embedding_whose_module_arrives_last() {
         let method = view.endpoint("I.M", true).unwrap();
         assert_eq!(
             (
-                view.implementation_check("Outer", "I").represented,
+                view.implements("Outer", "I"),
                 view.edges
                     .contains(&(body, method, rgctl_graph::schema::EdgeType::Overrides)),
                 contract_candidate(graph, "W.M")
@@ -170,7 +170,7 @@ fn staged_merge_retries_the_go_embedding_whose_module_arrives_last() {
         "package dep\ntype W struct{}\nfunc (W) Decoy() {}\n",
     )
     .unwrap();
-    discover_lifecycle(&decoy, &["--with-cfg"]);
+    discover_lifecycle(&decoy, &["--with-operands"]);
     let wrong_only = merge(&[&app, &decoy]);
     let both = merge(&[&app, &decoy, &dep]);
     let embedded_owners = |root: &std::path::Path| {
@@ -206,15 +206,15 @@ fn staged_merge_retries_the_go_embedding_whose_module_arrives_last() {
 #[test]
 fn source_free_merge_retains_each_build_selected_embedding() {
     use rgctl_graph::schema::EdgeType;
-    let parts = copy_fixture("review_lifecycle/tagged_merge");
-    let joint = copy_fixture("review_lifecycle/tagged_merge");
+    let parts = copy_fixture("tagged_merge");
+    let joint = copy_fixture("tagged_merge");
     let app = parts.path().join("app");
     let dep = parts.path().join("dep");
     let joint_app = joint.path().join("app");
     std::fs::rename(joint.path().join("dep"), joint_app.join("dep")).unwrap();
     std::fs::remove_file(joint_app.join("dep/go.mod")).unwrap();
     for repo in [&joint_app, &app, &dep] {
-        discover_lifecycle(repo, &["--with-cfg"]);
+        discover_lifecycle(repo, &["--with-operands"]);
     }
     for repo in [&app, &dep] {
         for file in std::fs::read_dir(repo).unwrap() {
@@ -240,7 +240,7 @@ fn source_free_merge_retains_each_build_selected_embedding() {
     let staged = merge(&[partial.path(), &dep]);
     for root in [joint_app.as_path(), direct.path(), staged.path()] {
         let view = View::load(&root.join(".rgctl").join(rgctl_graph::SNAPSHOT_FILE));
-        let query = rgctl_analysis::go_reachability::GoReachability::open(root)
+        let query = rgctl_analysis::reachability::RuntimeReachability::open(root)
             .unwrap()
             .unwrap();
         let mut actual = std::collections::BTreeSet::new();
@@ -263,11 +263,11 @@ fn source_free_merge_retains_each_build_selected_embedding() {
             actual.insert((file.to_str().unwrap(), body_name, name));
             assert_eq!(
                 query.assess(&[*contract], *body),
-                rgctl_analysis::go_reachability::GoReachabilityResult::Candidate
+                rgctl_analysis::reachability::ReachabilityAssessment::Candidate
             );
         }
         assert_eq!(
-            (view.implementation_check("Outer", "I").represented, actual),
+            (view.implements("Outer", "I"), actual),
             (
                 true,
                 std::collections::BTreeSet::from([
@@ -321,10 +321,7 @@ fn incremental_go_marker_contract_and_new_concrete_type_match_cold_discovery() {
         discover_lifecycle(path, &["--files", changed]);
         let memberships = || {
             let view = View::load(&path.join(".rgctl").join(rgctl_graph::SNAPSHOT_FILE));
-            (
-                view.implementation_check("W", "I").represented,
-                view.implementation_check("W", "Numeric").represented,
-            )
+            (view.implements("W", "I"), view.implements("W", "Numeric"))
         };
         let incremental = memberships();
         std::fs::remove_dir_all(path.join(".rgctl")).unwrap();
@@ -361,7 +358,7 @@ fn incremental_go_marker_contract_and_new_concrete_type_match_cold_discovery() {
 
 #[test]
 fn go_signature_uses_the_imported_package_declaration_as_its_default_qualifier() {
-    let repos = copy_fixture("review_lifecycle/cross_module");
+    let repos = copy_fixture("cross_module");
     let app = repos.path().join("app");
     let dep = repos.path().join("dep");
     std::fs::write(app.join("go.mod"),
@@ -394,7 +391,7 @@ fn go_signature_uses_the_imported_package_declaration_as_its_default_qualifier()
     std::fs::create_dir(&decoy).unwrap();
     std::fs::write(decoy.join("b.go"), "package decoy\nfunc B(){}\n").unwrap();
     for root in [joint.path(), &app, &dep] {
-        discover_lifecycle(root, &["--with-cfg"]);
+        discover_lifecycle(root, &["--with-operands"]);
     }
     for (root, file) in [(&app, "main.go"), (&dep, "w.go"), (&dep, "token.go")] {
         std::fs::remove_file(root.join(file)).unwrap();
@@ -447,7 +444,7 @@ fn go_signature_uses_the_imported_package_declaration_as_its_default_qualifier()
                 "GOPATH",
                 std::env::join_paths([roots.path().join("empty"), gopath]).unwrap(),
             )
-            .args(["discover", ".", "-l", "go", "--with-cfg"]),
+            .args(["discover", ".", "-l", "go", "--with-operands"]),
     );
     assert_eq!(
         structural_witness(&src, "W.M"),
@@ -506,7 +503,7 @@ fn go_signature_uses_the_imported_package_declaration_as_its_default_qualifier()
                     "GOPATH",
                     std::env::join_paths([&other_root, original_root]).unwrap(),
                 )
-                .args(["discover", ".", "-l", "go", "--with-cfg"]),
+                .args(["discover", ".", "-l", "go", "--with-operands"]),
         );
     }
     std::fs::remove_file(consumer.path().join("main.go")).unwrap();

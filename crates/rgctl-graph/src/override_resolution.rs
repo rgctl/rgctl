@@ -7,10 +7,6 @@ use rgctl_plugin_api::{DispatchPolicy, DispatchTypeKind, HeritageKind, OverrideC
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
 use uuid::Uuid;
 
-#[path = "go_structural.rs"]
-mod go_structural;
-pub use go_structural::GoMethodSets;
-
 const MAX_HIERARCHY_DEPTH: usize = 2048;
 
 /// Restriction supplied by the source declaration, such as a Rust trait impl.
@@ -70,14 +66,8 @@ impl TypeFacts {
 pub struct OverrideResolver {
     types: HashMap<Uuid, TypeFacts>,
     methods: HashMap<Uuid, OverrideMethod>,
-    // One Go method declaration can belong to several build-alternative receiver types.
-    go_alternative_owners: Vec<(Uuid, Uuid)>,
-    go_alias_contracts: HashMap<Uuid, Box<str>>,
-    go_empty_embeddings: HashMap<Uuid, usize>,
-    go_conditional_types: HashSet<Uuid>,
-    go_build_aliases: HashMap<Box<str>, Vec<Box<str>>>,
-    go_conditional_methods: HashMap<Uuid, usize>,
-    go_conditions: HashMap<Box<str>, usize>,
+    // A declaration can belong to more than one source owner.
+    additional_owners: Vec<(Uuid, Uuid)>,
     invalid: HashSet<Uuid>,
     prepared: bool,
 }
@@ -123,43 +113,38 @@ impl OverrideResolver {
         self.prepared = false;
     }
 
-    /// Additional structural signature when the declaring package resolves a Go alias.
-    pub fn add_go_alias_contract(&mut self, id: Uuid, identity: Box<str>) {
-        self.go_alias_contracts.insert(id, identity);
+    /// Borrow the type inventory for an extraction policy.
+    pub fn types(&self) -> impl Iterator<Item = (Uuid, DispatchTypeKind, DispatchPolicy)> + '_ {
+        self.types
+            .iter()
+            .map(|(&id, facts)| (id, facts.kind, facts.policy))
     }
 
-    /// Number of named interface embeddings to resolve before treating this basic interface as universal.
-    pub fn add_go_empty_interface(&mut self, id: Uuid, embeddings: usize) {
-        self.go_empty_embeddings.insert(id, embeddings);
+    /// Borrow exact direct bases in source declaration order.
+    pub fn bases(&self, owner: Uuid) -> &[(Uuid, HeritageKind)] {
+        self.types
+            .get(&owner)
+            .map_or(&[], |facts| facts.bases.as_slice())
     }
 
-    /// This source declaration is one of several build alternatives for a package type.
-    pub fn add_go_conditional_type(&mut self, id: Uuid) {
-        self.go_conditional_types.insert(id);
+    /// Borrow indexed method families on this exact owner.
+    pub fn method_families(&self, owner: Uuid) -> impl Iterator<Item = (&str, &[Uuid])> + '_ {
+        self.types.get(&owner).into_iter().flat_map(|facts| {
+            facts
+                .methods
+                .iter()
+                .map(|(name, methods)| (name.as_ref(), methods.as_slice()))
+        })
     }
 
-    /// Alternative underlying types for a package alias in a source union.
-    pub fn add_go_build_alias(&mut self, alias: Box<str>, options: Vec<Box<str>>) {
-        self.go_build_aliases.insert(alias, options);
+    /// Retrieve the exact kind of a recorded source owner.
+    pub fn type_kind(&self, owner: Uuid) -> Option<DispatchTypeKind> {
+        self.types.get(&owner).map(|facts| facts.kind)
     }
 
-    /// Intern source conditions once across declarations in the same build.
-    pub fn add_go_conditional_method(&mut self, method: Uuid, condition: &str) {
-        let condition_id = self
-            .go_conditions
-            .get(condition)
-            .copied()
-            .unwrap_or_else(|| {
-                let id = self.go_conditions.len();
-                self.go_conditions.insert(condition.into(), id);
-                id
-            });
-        self.go_conditional_methods.insert(method, condition_id);
-    }
-
-    /// Attach an existing source method to another declaration of its Go receiver.
-    pub fn add_go_alternative_owner(&mut self, owner: Uuid, method: Uuid) {
-        self.go_alternative_owners.push((owner, method));
+    /// Attach an existing source method to another declaration of its receiver.
+    pub fn add_alternative_owner(&mut self, owner: Uuid, method: Uuid) {
+        self.additional_owners.push((owner, method));
         self.prepared = false;
     }
 
@@ -185,7 +170,7 @@ impl OverrideResolver {
                     .push(method.id);
             }
         }
-        for &(owner, id) in &self.go_alternative_owners {
+        for &(owner, id) in &self.additional_owners {
             if let Some(facts) = self.types.get_mut(&owner)
                 && let Some(method) = self.methods.get(&id)
             {
@@ -219,6 +204,7 @@ impl OverrideResolver {
                     });
                 }
                 family.sort_unstable();
+                family.dedup();
             }
         }
         let mut ids: Vec<_> = self.types.keys().copied().collect();
@@ -275,7 +261,7 @@ impl OverrideResolver {
         match facts.policy {
             DispatchPolicy::PythonC3
             | DispatchPolicy::CppLeftmost
-            | DispatchPolicy::GoPromotion => facts.bases.iter().map(|(id, _)| *id).collect(),
+            | DispatchPolicy::EmbeddingPromotion => facts.bases.iter().map(|(id, _)| *id).collect(),
             DispatchPolicy::RubyModules | DispatchPolicy::RightmostMixins => {
                 let mut mixins = Vec::new();
                 let mut others = Vec::new();
@@ -343,7 +329,7 @@ impl OverrideResolver {
                 return result;
             };
             result.extend(merged);
-        } else if policy == DispatchPolicy::GoPromotion {
+        } else if policy == DispatchPolicy::EmbeddingPromotion {
             let mut seen = HashSet::from_iter([id]);
             let mut frontier = bases;
             for _ in 0..MAX_HIERARCHY_DEPTH {
@@ -406,7 +392,7 @@ impl OverrideResolver {
         if self.invalid.contains(&owner) || !self.prepared {
             return Vec::new();
         }
-        if facts.policy != DispatchPolicy::GoPromotion {
+        if facts.policy != DispatchPolicy::EmbeddingPromotion {
             for ancestor in self.chain(owner).iter().skip(usize::from(skip_self)) {
                 let methods = self.direct_methods(*ancestor, name);
                 if !methods.is_empty() {
@@ -513,7 +499,9 @@ impl OverrideResolver {
                 if depth >= MAX_HIERARCHY_DEPTH || !seen.insert((ancestor, kind as u8)) {
                     continue;
                 }
-                if owner.policy == DispatchPolicy::GoPromotion && kind == HeritageKind::Embedding {
+                if owner.policy == DispatchPolicy::EmbeddingPromotion
+                    && kind == HeritageKind::Embedding
+                {
                     continue;
                 }
                 let matches = self.matching(child, ancestor, own_len);

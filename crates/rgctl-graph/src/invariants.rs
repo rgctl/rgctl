@@ -209,8 +209,10 @@ fn check_inv3_endpoint_legality(col: &ColumnarGraphMmap) -> Result<()> {
                         | NodeType::AnsibleTask
                         | NodeType::AnsibleHandler
                 );
-                // A Go package variable owns the evaluation of its initializer.
-                let from_ok = from_ok || (from_type==NodeType::Variable && col.materialize_node_at(from_idx)?.labels.iter().any(|label|label=="go_package_initializer"));
+                // A package variable can own the evaluation of its initializer.
+                let from_ok = from_ok
+                    || (from_type == NodeType::Variable
+                        && col.node_is_package_initializer_at(from_idx)?);
                 let to_ok = matches!(
                     to_type,
                     NodeType::Function

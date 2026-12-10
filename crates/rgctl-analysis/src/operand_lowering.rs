@@ -419,6 +419,11 @@ pub(crate) fn lower_operand_roots(
             lowerer.return_site(tail, true)?;
         }
     }
+    lowerer
+        .facts
+        .go_address_taken
+        .sort_unstable_by_key(|name| name.0);
+    lowerer.facts.go_address_taken.dedup();
     Ok(lowerer.facts)
 }
 

@@ -86,3 +86,54 @@ jobs:
 
       - name: Run Tier 2 preflight (unit + core integration contracts)
         run: ./scripts/preflight-pr.sh --tier2 --features "${{ env.FEATURES }}"
+
+  go-conformance:
+    name: External Go conformance scorecards
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'pull_request' &&
+       (contains(github.event.pull_request.labels.*.name, 'ci') ||
+        contains(github.event.pull_request.labels.*.name, 'ci:test')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: true
+          persist-credentials: false
+
+      - uses: actions/checkout@v4
+        with:
+          repository: rgctl/ckg-correctness
+          ref: 132af77e42010e45834208adc7a0874494532c17
+          path: external-ckg-correctness
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24'
+
+      - name: Build rgctl
+        run: cargo build --locked --release --bin rgctl
+
+      - name: Evaluate the public CLI
+        working-directory: external-ckg-correctness
+        env:
+          RGCTL_BIN: ${{ github.workspace }}/target/release/rgctl
+          CONFORMANCE_REVISION: 132af77e42010e45834208adc7a0874494532c17
+        run: |
+          cargo build --locked --release --bin rgctl-adapter --bin ckg-conformance
+          mkdir -p scorecards
+          for track in cpg reachability witness; do
+            target/release/rgctl-adapter "$track" --root "$PWD" --language go --out "scorecards/$track.submission.json"
+            target/release/ckg-conformance "$track" eval --root "$PWD" --conformance-version "$CONFORMANCE_REVISION" --format json --out "scorecards/$track.scorecard.json" "scorecards/$track.submission.json"
+          done
+          target/release/ckg-conformance report --merge scorecards/*.scorecard.json --format markdown >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: external-go-conformance
+          path: external-ckg-correctness/scorecards/*.scorecard.json

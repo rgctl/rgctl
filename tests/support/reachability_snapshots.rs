@@ -268,6 +268,7 @@ fn merge_keeps_colliding_parked_callers_and_nested_source_paths_distinct() {
         let stub =
             body("pending", "<external>").with_property("is_external_stub".into(), "true".into());
         let call = ParkedRelationRecord {
+            binding: rgctl_plugin_api::DeferredBinding::Hints,
             from_node_id: caller.id,
             from_qualified_name: "Entry".into(),
             from_file: "src.go".into(),
@@ -518,7 +519,8 @@ fn interface_paths_reload_with_unobserved_conformers() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path();
     let src = root.join("main.go");
-    fs::copy(super::fixture_root().join("interface/main.go"), &src).unwrap();
+    let fixture = super::copy_fixture("interface");
+    fs::copy(fixture.path().join("main.go"), &src).unwrap();
     let snap = snapshot_path(root);
     configured_pipeline(1, false)
         .process_files_to_snapshot(root, &[src], &snap, None)
@@ -533,7 +535,7 @@ fn interface_paths_reload_with_unobserved_conformers() {
     );
     for implementer in ["SQLStore", "MemoryStore", "UnusedStore"] {
         let target = id(&view, &format!("{implementer}.Save"));
-        assert!(view.implementation_check(implementer, "Store").represented);
+        assert!(view.implements(implementer, "Store"));
         assert!(
             view.candidates
                 .edges

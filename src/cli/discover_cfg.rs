@@ -743,19 +743,15 @@ fn group_work_items_from_columnar(
         let Ok(nt) = col.node_type_at(idx) else {
             continue;
         };
-        if nt != NodeType::Function && nt != NodeType::Variable {
+        if nt != NodeType::Function
+            && !(nt == NodeType::Variable
+                && col.node_is_package_initializer_at(idx).unwrap_or(false))
+        {
             continue;
         }
         let Ok(Some(file_path)) = col.node_file_path_str(idx) else {
             continue;
         };
-        // Go extraction assigns a body hash to a Variable only for a package
-        // initializer. Group its hot row here and decode it with its file.
-        if nt == NodeType::Variable
-            && !(file_path.ends_with(".go") && col.node_code_hash_str(idx).ok().flatten().is_some())
-        {
-            continue;
-        }
         if let Some(group) = by_file.get_mut(file_path) {
             group.func_indices.push(idx);
             continue;
@@ -1052,8 +1048,6 @@ fn compute_function_cfg(
     let total_start = timings.is_some().then(Instant::now);
 
     let build_start = stage.map(|_| Instant::now());
-    // Go combined reachability binds dynamic invocations to the archived operands.
-    let with_operands = with_operands || language == "go";
     let bytes = source.as_bytes();
     let exact_bytes = func_node
         .start_byte

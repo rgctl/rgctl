@@ -245,7 +245,7 @@ impl MroIndex {
         }
         for (index, bases) in self.graph.bases.iter().enumerate() {
             for &(base, interface) in bases {
-                let kind = if policies[index] == DispatchPolicy::GoPromotion && !interface {
+                let kind = if policies[index] == DispatchPolicy::EmbeddingPromotion && !interface {
                     HeritageKind::Embedding
                 } else if kinds[base as usize] == DispatchTypeKind::Mixin
                     || (policies[index] == DispatchPolicy::RubyModules

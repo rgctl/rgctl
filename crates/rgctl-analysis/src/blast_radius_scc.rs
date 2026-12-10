@@ -181,15 +181,17 @@ impl BlastRadiusEngine {
             if ty != EdgeType::Calls {
                 return;
             }
-            if let (Some(from), Some(to)) = (view.get_uuid(src), view.get_uuid(dst)) {
-                incoming_calls.push((to, from));
-            }
             let from_scc = node_to_scc_idx[src.index()];
             let to_scc = node_to_scc_idx[dst.index()];
             if from_scc == usize::MAX || to_scc == usize::MAX {
                 return;
             }
 
+            if src != dst
+                && let (Some(from), Some(to)) = (view.get_uuid(src), view.get_uuid(dst))
+            {
+                incoming_calls.push((to, from));
+            }
             if from_scc != to_scc {
                 let edge_key = (from_scc, to_scc);
                 added_edges.entry(edge_key).or_insert_with(|| {

@@ -53,6 +53,8 @@ pub(crate) const NODE_TYPE_MASK: u16 = 0x0FFF;
 pub(crate) const NODE_DECLARATION_BIT: u16 = 1 << 12;
 /// Bit offset of the visibility bits inside `NodeRow.node_type`.
 const NODE_VISIBILITY_SHIFT: u16 = 14;
+const NODE_PACKAGE_INITIALIZER_BIT: u16 = 1 << 13;
+const PACKAGE_INITIALIZER_LABEL: &str = "package_initializer";
 
 const HEADER_SIZE: usize = 136;
 const NODE_ROW_SIZE: usize = 64;
@@ -1142,6 +1144,11 @@ impl ColumnarGraphMmap {
         Ok(self.node_row_at(idx)?.node_type & NODE_DECLARATION_BIT != 0)
     }
 
+    /// Whether this row represents an executable package initializer.
+    pub fn node_is_package_initializer_at(&self, idx: usize) -> Result<bool> {
+        Ok(self.node_row_at(idx)?.node_type & NODE_PACKAGE_INITIALIZER_BIT != 0)
+    }
+
     /// Normalized visibility bits packed in the `NodeRow.node_type` high bits
     /// (hot column read — no `NodeExtension` decode). Snapshots written
     /// before v4 carry zero bits, i.e. [`SymbolVisibility::Unknown`].
@@ -2133,13 +2140,12 @@ pub(crate) fn node_type_from_u16(v: u16) -> Result<NodeType> {
         34 => NodeType::PuppetFact,
         35 => NodeType::Annotation,
         // Retired KantraRuleset (36) / KantraRule (37) — reserved slots; PuppetNode stays 38.
-        36 | 37 => {
+        36 | 37 | 39 => {
             return Err(Error::SerdeError(format!(
                 "retired node type code {v} (former KantraRuleset/KantraRule)"
             )));
         }
         38 => NodeType::PuppetNode,
-        39 => NodeType::CallableSet,
         _ => return Err(Error::SerdeError(format!("unknown node type code {v}"))),
     })
 }
@@ -2261,10 +2267,20 @@ fn node_to_row(
     let name_rel_offset = node.name_rel_offset.unwrap_or(NodeRow::NAME_REL_NONE);
     let start_byte = node.start_byte.unwrap_or(NodeRow::START_BYTE_NONE);
     let declaration_bit = u16::from(node.get_property("callable_role") == Some("declaration"));
+    let initializer_bit = if node
+        .labels
+        .iter()
+        .any(|label| label == PACKAGE_INITIALIZER_LABEL)
+    {
+        NODE_PACKAGE_INITIALIZER_BIT
+    } else {
+        0
+    };
     NodeRow {
         id: *node.id.as_bytes(),
         node_type: node_type_to_u16(node.node_type)
             | (declaration_bit << 12)
+            | initializer_bit
             | ((node.visibility as u16) << NODE_VISIBILITY_SHIFT),
         name_rel_offset,
         name_off: name_off.off,

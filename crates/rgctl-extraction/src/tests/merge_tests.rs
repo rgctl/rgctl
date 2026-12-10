@@ -16,6 +16,7 @@ fn merge_preserves_callable_evidence_and_never_falls_back_to_another_overload() 
         &["caller".into(), "library".into()],
     );
     let mut record = ParkedRelationRecord {
+        binding: rgctl_plugin_api::DeferredBinding::Hints,
         from_node_id: Uuid::new_v4(),
         from_qualified_name: "caller".into(),
         from_file: "main.cs".into(),
@@ -173,6 +174,7 @@ fn merge_three_repos_tier2_and_ambiguous() {
 
     let parked = vec![
         ParkedRelationRecord {
+            binding: rgctl_plugin_api::DeferredBinding::Hints,
             from_node_id: from_id_orig,
             from_qualified_name: "checkout".into(),
             from_file: "src/checkout.ts".into(),
@@ -185,6 +187,7 @@ fn merge_three_repos_tier2_and_ambiguous() {
             stub_node_id: Some(stub_id),
         },
         ParkedRelationRecord {
+            binding: rgctl_plugin_api::DeferredBinding::Hints,
             from_node_id: from_id_orig,
             from_qualified_name: "checkout".into(),
             from_file: "src/checkout.ts".into(),
@@ -197,6 +200,7 @@ fn merge_three_repos_tier2_and_ambiguous() {
             stub_node_id: None,
         },
         ParkedRelationRecord {
+            binding: rgctl_plugin_api::DeferredBinding::Hints,
             from_node_id: from_id_orig,
             from_qualified_name: "checkout".into(),
             from_file: "src/checkout.ts".into(),

@@ -1,6 +1,6 @@
 //! Serialized SCC blast-radius engine for mmap reload without recomputation.
 //!
-//! Format v2 stores sparse, zstd-compressed reachability rows. Trivial rows (only
+//! Format v4 stores sparse, zstd-compressed reachability rows. Trivial rows (only
 //! the SCC itself reachable) are omitted and reconstructed on load. At query time
 //! only the requested SCC row is decompressed ([`ReachabilityStore::row_bitset`]).
 
@@ -22,11 +22,11 @@ pub const BLAST_SNAPSHOT_MAGIC: [u8; 4] = *b"RBSE";
 /// Legacy dense reachability format.
 pub const BLAST_SNAPSHOT_VERSION_V1: u32 = 1;
 /// Sparse reachability plus original direct-call endpoints.
-pub const BLAST_SNAPSHOT_VERSION: u32 = 3;
+pub const BLAST_SNAPSHOT_VERSION: u32 = 4;
 /// Default blast engine snapshot filename under `.rgctl/`.
 pub const BLAST_SNAPSHOT_FILE: &str = "blast_engine.snapshot.bin";
 
-/// One sparse reachability row (v2).
+/// One sparse reachability row (v4).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReachabilityRow {
     /// SCC index for this row.
@@ -55,13 +55,13 @@ pub struct BlastEngineSnapshot {
     /// v1 dense reachability (legacy).
     #[serde(default)]
     pub reachability_words: Vec<Vec<u64>>,
-    /// v2 sparse compressed reachability rows.
+    /// v4 sparse compressed reachability rows.
     #[serde(default)]
     pub reachability_rows: Vec<ReachabilityRow>,
 }
 
 impl BlastEngineSnapshot {
-    /// Write snapshot file with v2 header.
+    /// Write snapshot file with v4 header.
     pub fn write_to_path(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
@@ -271,7 +271,7 @@ impl ReachabilityStore {
         }
     }
 
-    /// Load v2 snapshots lazily; expand v1 dense snapshots eagerly; fall back to DAG on-demand.
+    /// Load v4 snapshots lazily; expand v1 dense snapshots eagerly; fall back to DAG on-demand.
     pub fn from_snapshot(snapshot: &BlastEngineSnapshot) -> Result<Self> {
         let scc_count = snapshot.scc_count;
         if !snapshot.reachability_rows.is_empty() {

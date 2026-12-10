@@ -544,16 +544,6 @@ impl GoPlugin {
                     symbol.callable_signature = Some(Box::new(
                         crate::semantics::callable_signature(child, source, &symbol),
                     ));
-                    if let Some(owner) = interface_type.parent()
-                        && owner.child_by_field_name("type_parameters").is_some()
-                    {
-                        let parameters =
-                            crate::semantics::callable_signature(owner, source, &symbol)
-                                .type_parameters;
-                        if let Some(signature) = symbol.callable_signature.as_mut() {
-                            signature.owner_type_parameters = parameters;
-                        }
-                    }
                     symbol.override_identity =
                         Some(crate::dispatch::contract(child, source).into());
                     symbol.dispatch_owner = Some(iface_name.into());
@@ -945,7 +935,7 @@ impl GoPlugin {
                     let mut symbol = Symbol {
                         name: name.clone(),
                         symbol_type: SymbolType::Variable,
-                        go_package_initializer: var_decl
+                        package_initializer: var_decl
                             .parent()
                             .is_some_and(|p| p.kind() == "source_file")
                             && node.child_by_field_name("value").is_some(),
@@ -973,9 +963,12 @@ impl GoPlugin {
                     out.push(symbol);
                 }
             }
-            let mut c = node.walk();
-            for ch in node.children(&mut c) {
-                stack.push(ch);
+            if matches!(node.kind(), "var_declaration" | "var_spec_list") {
+                let mut cursor = node.walk();
+                stack.extend(
+                    node.named_children(&mut cursor)
+                        .filter(|child| matches!(child.kind(), "var_spec" | "var_spec_list")),
+                );
             }
         }
         Ok(out)
@@ -1115,6 +1108,13 @@ impl LanguagePlugin for GoPlugin {
     fn semantics(&self) -> Option<&'static rgctl_plugin_api::LanguageSemantics> {
         Some(&crate::semantics::SEMANTICS)
     }
+
+    fn deferred_binding_policy(&self) -> Option<rgctl_plugin_api::DeferredBindingPolicy> {
+        Some(rgctl_plugin_api::DeferredBindingPolicy::DeclaredPackages {
+            is_exported: |member| member.starts_with(char::is_uppercase),
+        })
+    }
+
     fn language_id(&self) -> &str {
         "go"
     }

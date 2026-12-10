@@ -1,6 +1,6 @@
 //! Indexed import resolution shared by serial and parallel graph construction.
 use super::*;
-use rgctl_plugin_api::ImportBinding;
+use rgctl_plugin_api::{DeferredBinding, ImportBinding};
 
 #[derive(Default)]
 pub(super) struct GoFileImports {
@@ -404,14 +404,14 @@ impl GraphBuilder {
             }
         }
         if to_id.is_none()
-            && relation.language_str() == Some("go")
             && relation.relation_type == RelationType::Calls
+            && let Some(file) = self.lookup_file_id(&relation.location.file)
+            && let Some(policy) = self.deferred_binding_policies.get(&file)
             && let Some(call) = relation.import_call.as_deref()
             && let Some(member) = call
                 .member
                 .as_deref()
-                .filter(|m| m.starts_with(char::is_uppercase))
-            && let Some(file) = self.lookup_file_id(&relation.location.file)
+                .filter(|member| policy.exported_member(member))
         {
             let binding = binding_id.and_then(|id| {
                 self.source_imports
@@ -431,12 +431,19 @@ impl GraphBuilder {
                     b.fact
                         .module
                         .as_deref()
-                        .map(|module| (module, b.default_go_name))
+                        .map(|module| (module, b.default_go_name, DeferredBinding::PackageCallable))
                 })
-                .or_else(|| deferred.then_some((call.local.as_ref(), true)));
-            if let Some((module, verify_qualifier)) = import {
+                .or_else(|| {
+                    deferred.then_some((
+                        call.local.as_ref(),
+                        true,
+                        DeferredBinding::DefaultPackageCallable,
+                    ))
+                });
+            if let Some((module, verify_qualifier, binding)) = import {
                 self.parked_relations
                     .push(crate::parked_relations::ParkedRelationRecord {
+                        binding,
                         from_node_id: from,
                         from_qualified_name: relation.from.clone(),
                         from_file: relation.location.file.clone(),
