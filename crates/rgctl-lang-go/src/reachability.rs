@@ -164,8 +164,10 @@ impl GoIndex {
                 decl.files.insert(id, file);
             }
             if kind == NodeType::Function {
-                if let Some(signature) = col.node_signature_str(row)? {
-                    contracts.record(id, name, file, signature);
+                if !name.starts_with("$lambda$")
+                    && let Some(role) = col.node_callable_member_kind_at(row)?
+                {
+                    contracts.record(id, name, file, col.node_visibility_at(row)?, role);
                 }
                 decl.files.insert(id, file);
                 decl.names.insert(id, name);
