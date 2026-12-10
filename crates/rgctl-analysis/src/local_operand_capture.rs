@@ -82,6 +82,18 @@ impl CfgBuilder<'_> {
         };
         let slot = LocalSlotId(checked_index(self.cfg.operands.local_slots.len())?);
         self.cfg.operands.local_slots.push(name);
+        if self.language == "go" {
+            let bare = scoped.split_once('#').map_or(scoped, |(bare, _)| bare);
+            if self
+                .scope_frames
+                .iter()
+                .rev()
+                .find_map(|frame| frame.get(bare))
+                .is_some_and(|binding| binding == scoped)
+            {
+                self.cfg.operands.declared_local_slots.push(slot);
+            }
+        }
         self.operand_anchors.slots.insert(scoped.into(), slot);
         Ok(slot)
     }

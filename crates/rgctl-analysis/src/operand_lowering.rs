@@ -30,6 +30,17 @@ fn native_operand_children(node: Node<'_>) -> smallvec::SmallVec<[Node<'_>; 8]> 
         .collect()
 }
 
+// Parentheses preserve Go addressability. Trivia is not the addressed operand.
+fn unparenthesized_operand(mut node: Node<'_>) -> Node<'_> {
+    while node.kind() == "parenthesized_expression" {
+        let Some(inner) = native_operand_children(node).first().copied() else {
+            break;
+        };
+        node = inner;
+    }
+    node
+}
+
 pub(crate) fn lower_function_operands(
     language: &str,
     function: Node<'_>,
@@ -112,9 +123,21 @@ pub(crate) fn lower_operand_roots(
     {
         lowerer.facts.generator = true;
     }
+    if language == OperandLanguage::Go && function.kind() == "function_declaration" {
+        lowerer.facts.go_package_function = true;
+        lowerer.facts.go_simple_calls = simple_go_calls(function, body);
+    }
     if function.has_error() {
         lowerer.diagnostic(function, OperandDiagnosticKind::MalformedSyntax)?;
     }
+    let named_go_results = language == OperandLanguage::Go
+        && function
+            .child_by_field_name("result")
+            .is_some_and(|results| {
+                results
+                    .named_children(&mut results.walk())
+                    .any(|p| p.child_by_field_name("name").is_some())
+            });
     lowerer.parameters(function)?;
     let mut stack: Vec<_> = roots.iter().rev().copied().collect();
     while let Some(node) = stack.pop() {
@@ -155,6 +178,26 @@ pub(crate) fn lower_operand_roots(
                         position: checked_operand_index(position)?,
                     },
                     inputs,
+                });
+                lowerer.facts.assignment_values.push(AssignmentValueFact {
+                    target: native_operand_span(target)?,
+                    value,
+                });
+            }
+        }
+        if language == OperandLanguage::Go
+            && node.kind() == "var_spec"
+            && node.child_by_field_name("value").is_none()
+        {
+            // Go initializes a present local declaration to its type's zero
+            // value. Capture that value independently of an absent RHS token;
+            // otherwise the local flow treats a known nil callable as opaque.
+            for target in node.children_by_field_name("name", &mut node.walk()) {
+                let value = ExpressionId(checked_operand_index(lowerer.facts.expressions.len())?);
+                lowerer.facts.expressions.push(ExpressionFact {
+                    span: None,
+                    kind: ExpressionKind::Literal,
+                    inputs: OperandRange::default(),
                 });
                 lowerer.facts.assignment_values.push(AssignmentValueFact {
                     target: native_operand_span(target)?,
@@ -205,6 +248,45 @@ pub(crate) fn lower_operand_roots(
                     }
                 }
             }
+        }
+        if language == OperandLanguage::Go
+            && node.kind() == "range_clause"
+            && let Some(right) = node.child_by_field_name("right")
+        {
+            let iter = lowerer.expression(right, 0)?;
+            lowerer.facts.go_ranges.push(iter);
+        }
+        if named_go_results && node.kind() == "defer_statement" {
+            lowerer.facts.go_deferred_results = true;
+        }
+        if language == OperandLanguage::Go
+            && node.kind() == "unary_expression"
+            && node
+                .child_by_field_name("operator")
+                .is_some_and(|op| op.kind() == "&")
+            && let Some(target) = node.child_by_field_name("operand")
+        {
+            let target = unparenthesized_operand(target);
+            if target.kind() == "identifier" {
+                let name = lowerer.node_name(target)?;
+                lowerer.facts.go_address_taken.push(name);
+            }
+        }
+        if language == OperandLanguage::Go
+            && node.kind() == "selector_expression"
+            && let Some(receiver) = node.child_by_field_name("operand")
+        {
+            // Evaluating a method value can implicitly take the address of an
+            // addressable receiver, whether it is invoked now, stored, returned,
+            // or deferred. Selection alone is not an invocation edge.
+            let receiver = unparenthesized_operand(receiver);
+            if receiver.kind() == "identifier" {
+                let name = lowerer.node_name(receiver)?;
+                lowerer.facts.go_address_taken.push(name);
+            }
+        }
+        if go_indexed_invocation(node, language) {
+            lowerer.expression(node, 0)?;
         }
         if language == OperandLanguage::Go
             && node.kind() == "send_statement"
@@ -337,7 +419,55 @@ pub(crate) fn lower_operand_roots(
             lowerer.return_site(tail, true)?;
         }
     }
+    lowerer
+        .facts
+        .go_address_taken
+        .sort_unstable_by_key(|name| name.0);
+    lowerer.facts.go_address_taken.dedup();
     Ok(lowerer.facts)
+}
+
+// A restricted syntax proof for negative answers. Every nontrivia child must
+// be accounted for. Parameter/result bindings could shadow a package name.
+fn simple_go_calls(function: Node<'_>, body: Node<'_>) -> Option<u32> {
+    if function.has_error()
+        || body.kind() != "block"
+        || function.child_by_field_name("result").is_some()
+        || function.child_by_field_name("type_parameters").is_some()
+        || function
+            .child_by_field_name("parameters")?
+            .named_child_count()
+            != 0
+    {
+        return None;
+    }
+    let mut count = 0u32;
+    for list in body
+        .named_children(&mut body.walk())
+        .filter(|n| !n.is_extra())
+    {
+        if list.kind() != "statement_list" {
+            return None;
+        }
+        for stmt in list
+            .named_children(&mut list.walk())
+            .filter(|n| !n.is_extra())
+        {
+            if stmt.kind() != "expression_statement" || stmt.named_child_count() != 1 {
+                return None;
+            }
+            let call = stmt.named_child(0)?;
+            if call.kind() != "call_expression"
+                || call.child_by_field_name("function")?.kind() != "identifier"
+                || call.child_by_field_name("type_arguments").is_some()
+                || call.child_by_field_name("arguments")?.named_child_count() != 0
+            {
+                return None;
+            }
+            count = count.checked_add(1)?;
+        }
+    }
+    Some(count)
 }
 
 struct Lowerer<'a> {
@@ -840,6 +970,12 @@ impl<'a> Lowerer<'a> {
             }
         };
         if names.is_empty() {
+            if self.facts.language == OperandLanguage::Go {
+                // An unnamed parameter still consumes one native argument slot,
+                // including an unnamed variadic parameter. It has no read token.
+                self.formal("", None, kind, None)?;
+                return Ok(());
+            }
             self.diagnostic(param, OperandDiagnosticKind::ParameterPattern)?;
         }
         let default = param
@@ -1038,6 +1174,9 @@ impl<'a> Lowerer<'a> {
         ) || matches!(
             (self.facts.language, kind),
             (OperandLanguage::Puppet, "class_identifier")
+                // Go's universe bindings are identifiers and can be shadowed
+                // by local, parameter, package, or dot-imported declarations.
+                | (OperandLanguage::Go, "nil" | "true" | "false" | "iota")
                 | (OperandLanguage::Ruby, "constant" | "global_variable")
                 | (OperandLanguage::Elixir, "alias")
         ) {
@@ -1196,6 +1335,10 @@ impl<'a> Lowerer<'a> {
                 | "null"
                 | "nil"
                 | "integer_literal"
+                | "int_literal"
+                | "float_literal"
+                | "imaginary_literal"
+                | "rune_literal"
                 | "decimal_integer_literal"
                 | "hex_integer_literal"
                 | "floating_point_literal"
@@ -1541,6 +1684,7 @@ fn may_have_local_write_sources(kind: &str) -> bool {
             | "assignment_statement"
             | "binary_operator"
             | "short_var_declaration"
+            | "receive_statement"
     )
 }
 
@@ -1658,7 +1802,8 @@ pub(crate) fn local_write_sources(node: Node<'_>) -> Vec<(Node<'_>, Option<Node<
             | "assignment_expression"
             | "assignment_statement"
             | "binary_operator"
-            | "short_var_declaration" => {
+            | "short_var_declaration"
+            | "receive_statement" => {
                 if root.kind() == "binary_operator"
                     && !root
                         .child_by_field_name("operator")

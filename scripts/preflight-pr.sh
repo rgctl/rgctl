@@ -527,7 +527,7 @@ if [[ "$RUN_TEST" -eq 1 ]]; then
   cargo test --features "${FEATURES}" -p rgctl-test-suite --test conformance -- \
     expect_conformance::
   cargo test --features "${FEATURES}" --test cli_contracts -- \
-    cli_output:: all_commands_sanity:: slicing::
+    cli_output:: all_commands_sanity:: slicing:: reachability_lifecycle::
   pass "Tier 2 unit & core integration tests passed"
 fi
 

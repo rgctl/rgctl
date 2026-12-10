@@ -148,7 +148,7 @@ func Forward[U any](value U) U { return Identity(value) }
         ("StringUse", "Identity[string](\"x\")", Some(1)),
         ("Forward", "Identity(value)", None),
     ] {
-        prove_generic_site(
+        assert_call_site(
             &built,
             "generic.go",
             source,
@@ -220,9 +220,8 @@ func (WrongReturn) Read(value int) string { return "" }
 
 #[test]
 fn if_initializer_shadowing_ends_after_the_if_statement() {
-    let (nodes, edges) = graph(&[(
-        "shadow.go",
-        r#"package demo
+    let file = "shadow.go";
+    let source = r#"package demo
 func helper() {}
 func Shadowed(callback func()) {
     if helper := callback; helper != nil { helper() }
@@ -231,11 +230,29 @@ func Restored(callback func()) {
     if helper := callback; helper != nil { helper() }
     helper()
 }
-"#,
-    )]);
-    let helper = function(&nodes, "helper", None);
-    exact_calls(&edges, function(&nodes, "Shadowed", None), &[]);
-    exact_calls(&edges, function(&nodes, "Restored", None), &[helper]);
+"#;
+    let graph = graph_with_facts(&[(file, source)]);
+    let helper = function(&graph.nodes, "helper", None);
+    let restored = function(&graph.nodes, "Restored", None);
+    for name in ["Shadowed", "Restored"] {
+        let marker = format!(
+            "func {name}(callback func()) {{\n    if helper := callback; helper != nil {{ helper() }}"
+        );
+        assert_call_site(
+            &graph,
+            file,
+            source,
+            (&marker, "helper()", true, None),
+            (function(&graph.nodes, name, None), &[helper]),
+        );
+    }
+    assert_call_site(
+        &graph,
+        file,
+        source,
+        ("    helper()\n}", "helper()", false, None),
+        (restored, &[helper]),
+    );
 }
 
 #[test]
@@ -526,7 +543,7 @@ fn package_import_aliases_are_file_local_even_inside_one_consumer_package() {
 }
 
 // Public native facts identify each invocation before GraphBuilder resolves it.
-fn prove_generic_site(
+fn assert_call_site(
     graph: &AcceptanceGraph,
     file: &str,
     source: &str,
@@ -543,7 +560,7 @@ fn prove_generic_site(
     assert_eq!(
         facts.len(),
         1,
-        "missing or duplicate native generic/index call at {marker}: {facts:#?}"
+        "missing or duplicate native call at {marker}: {facts:#?}"
     );
     assert_eq!(
         facts[0].from,
@@ -561,8 +578,14 @@ fn prove_generic_site(
         facts[0].explicit_generic_arity, arity,
         "written type arguments at {marker}: {facts:#?}"
     );
-    let (_, edges) = graph_from_call_sites(graph, file, &[at]);
-    exact_calls(&edges, caller, targets);
+    let (nodes, edges) = graph_from_call_sites(graph, file, &[at]);
+    if !indirect {
+        exact_calls(&edges, caller, targets);
+        return;
+    }
+
+    assert!(nodes.iter().all(|node| node.node_type != NodeType::CallableSet));
+    exact_calls(&edges, caller, &[]);
 }
 
 #[test]
@@ -620,7 +643,7 @@ func Both() string {
             None,
         ),
     ] {
-        prove_generic_site(
+        assert_call_site(
             &graph,
             "pair.go",
             source,
@@ -648,24 +671,24 @@ func Inferred() int { return Identity(3) }
     let nodes = &graph.nodes;
     let identity = function(nodes, "Identity", None);
     let indexed = function(nodes, "Indexed", None);
-    prove_generic_site(
+    assert_call_site(
         &graph,
         "indexed.go",
         source,
         ("return Identity[0](1)", "Identity[0](1)", true, None),
-        (indexed, &[]),
+        (indexed, &[identity]),
     );
     // The index spelling is also a built-in type name, but both identifiers
     // here denote parameter values, so syntax alone cannot prove instantiation.
     let identifier_indexed = function(nodes, "IndexedIdentifier", None);
-    prove_generic_site(
+    assert_call_site(
         &graph,
         "indexed.go",
         source,
         ("return Identity[int](1)", "Identity[int](1)", true, None),
-        (identifier_indexed, &[]),
+        (identifier_indexed, &[identity]),
     );
-    prove_generic_site(
+    assert_call_site(
         &graph,
         "indexed.go",
         source,
@@ -677,7 +700,7 @@ func Inferred() int { return Identity(3) }
         ),
         (function(nodes, "Direct", None), &[identity]),
     );
-    prove_generic_site(
+    assert_call_site(
         &graph,
         "indexed.go",
         source,

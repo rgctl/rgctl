@@ -369,10 +369,24 @@ pub struct FunctionOperands {
     pub element_writes: Vec<ElementWriteFact>,
     /// This native callable has generator semantics, including delegated/empty yields.
     pub generator: bool,
+    /// Go package function declaration (excludes methods and literals).
+    pub go_package_function: bool,
+    /// Count of simple bare nullary invocations when these exhaust the entire
+    /// body of a parameterless Go package function. None means open coverage.
+    pub go_simple_calls: Option<u32>,
+    /// Go range operands that can select an iterator at runtime.
+    pub go_ranges: Vec<ExpressionId>,
+    /// Local variables whose values can change through an indirect write.
+    pub go_address_taken: Vec<OperandNameId>,
+    /// A deferred invocation can modify named results after return evaluation.
+    pub go_deferred_results: bool,
     /// Explicit yielded values, separate from terminal return values.
     pub yields: Vec<ExpressionId>,
     /// Scoped native local keys, indexed by LocalSlotId.
     pub local_slots: Vec<OperandNameId>,
+    /// Slots declared by this body, in slot order. Captured writes use slots
+    /// too, but their declarations belong to an enclosing body.
+    pub declared_local_slots: Vec<LocalSlotId>,
     /// Exact local read occurrences and CFG positions.
     pub local_uses: Vec<LocalUseFact>,
     /// Exact local definitions, including incoming formals.
@@ -405,6 +419,8 @@ impl FunctionOperands {
                     _ => true,
                 }
         }) && (self.yields.is_empty() || self.generator)
+            && self.go_address_taken.iter().all(|&id| name(id))
+            && self.go_ranges.iter().all(|&value| expr(value))
             && self.yields.iter().all(|&value| expr(value))
             && self
                 .assignment_values
@@ -419,6 +435,11 @@ impl FunctionOperands {
                 .iter()
                 .all(|w| expr(w.receiver) && name(w.member) && expr(w.value))
             && self.local_slots.iter().all(|&id| name(id))
+            && self.declared_local_slots.iter().all(|&id| slot(id))
+            && self
+                .declared_local_slots
+                .windows(2)
+                .all(|ids| ids[0].0 < ids[1].0)
             && self
                 .local_uses
                 .iter()

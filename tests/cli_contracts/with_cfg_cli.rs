@@ -1,5 +1,8 @@
 //! CLI coverage for discover `--with-cfg` / `--with-taint` / `--with-security` (#34).
 
+#[path = "../support/cfg_cache_fixture.rs"]
+mod cfg_cache_fixture;
+
 use crate::dashboard_harness;
 
 use dashboard_harness::{copy_dir_all, rgctl_bin};
@@ -162,29 +165,23 @@ fn cfg_cache_distinguishes_owners_and_rebuilds_identity_changes() {
 
     let tmp = tempfile::tempdir().unwrap();
     let repo = tmp.path();
-    let source = |owner: &str, value: u8| {
-        format!(
-            "class {owner} {{ int score(int v) {{ return v; }} }}\n\
-         class Second {{ int score(int v) {{ return v; }} }}\n\
-         class Trigger {{ int touch() {{ return {value}; }} }}\n"
-        )
-    };
-    let write =
-        |owner, value| std::fs::write(repo.join("Library.java"), source(owner, value)).unwrap();
-    let discover = |flags: &[&str]| {
-        let mut args = flags.to_vec();
-        args.push("-v");
-        let output = run_discover(repo, &args);
-        assert_ok(&output, "owner cache discover");
-        String::from_utf8(output.stdout).unwrap()
-    };
-    let check_coverage = || {
+    let file = repo.join("Library.java");
+    for (case, source, _) in cfg_cache_fixture::revisions() {
+        if std::fs::read_to_string(&file).ok().as_ref() != Some(&source) {
+            std::fs::write(&file, &source).unwrap();
+            assert_ok(&run_discover(repo, &["--with-fields"]), case);
+        }
+        assert_ok(
+            &run_discover(repo, &["--with-cfg", "--with-operands"]),
+            case,
+        );
         let store = SnapshotNodeStore::open(&repo.join(".rgctl/graph.snapshot.bin")).unwrap();
         let col = store.columnar().unwrap();
         let archive = CfgPdgArchiveMmap::open(&CfgPdgArchive::default_path(repo)).unwrap();
         let storage = AnalysisStorage::new(repo.join(".rgctl/analysis"));
         let index = storage.load_analysis_index().unwrap();
         assert_eq!(index.len(), 3);
+        let mut seen = std::collections::BTreeSet::new();
         for row in 0..col.node_count() {
             let node = col.materialize_node_at(row).unwrap();
             if node.node_type != NodeType::Function {
@@ -196,38 +193,25 @@ fn cfg_cache_distinguishes_owners_and_rebuilds_identity_changes() {
             assert_eq!(analysis.function_id, node.id);
             assert_eq!(analysis.code_hash.as_deref(), node.code_hash.as_deref());
             assert_eq!(Some(record.code_hash.as_str()), node.code_hash.as_deref());
-            assert!(index.values().any(|entry| entry.function_id == node.id));
-            assert!(
-                index
-                    .values()
-                    .any(|entry| { entry.function_id == node.id && entry.matches_source(&node) })
-            );
+            let entry = &index[&analysis.stable_key().unwrap()];
+            assert_eq!(entry.function_id, node.id, "{case}");
+            assert!(entry.matches_source(&node), "{case}");
+            let line = node.start_line.unwrap();
+            assert!(seen.insert(line), "{case}: two methods on line {line}");
+            let declaration = source.lines().nth(line - 1).unwrap();
+            let (start, end) = node.start_byte.zip(node.end_byte).unwrap();
+            let method = declaration
+                .split_once("{ ")
+                .unwrap()
+                .1
+                .strip_suffix(" }")
+                .unwrap();
+            assert_eq!(&source[start as usize..end as usize], method, "{case}");
+            for cfg in [&record.cfg, analysis.cfg.as_ref().unwrap()] {
+                let span = cfg.operands.span.unwrap();
+                assert_eq!((span.start, span.end), (start, end), "{case}: {method}");
+            }
         }
-    };
-    write("First", 0);
-    discover(&["--with-cfg"]);
-    check_coverage();
-    let warm = discover(&["--with-cfg"]);
-    assert!(
-        warm.contains("CFG cache: 3 reused (3 unchanged), 0 recomputed"),
-        "{warm}"
-    );
-    write("First", 1);
-    discover(&["--with-fields"]);
-    let edited = discover(&["--with-cfg"]);
-    assert!(
-        edited.contains("CFG cache: 2 reused (2 unchanged), 1 recomputed"),
-        "{edited}"
-    );
-    check_coverage();
-    write("Renamed", 1);
-    discover(&["--with-fields"]);
-    let renamed = discover(&["--with-cfg"]);
-    // The longer owner spelling moves the other two methods' absolute spans.
-    // Their unchanged bodies do not make their stored source positions reusable.
-    assert!(
-        renamed.contains("CFG cache: 0 reused (0 unchanged), 3 recomputed"),
-        "{renamed}"
-    );
-    check_coverage();
+        assert_eq!(seen, [1, 2, 3].into(), "{case}");
+    }
 }
