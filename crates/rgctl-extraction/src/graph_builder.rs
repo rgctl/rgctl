@@ -26,10 +26,16 @@ use imports::RegisteredImport;
 mod calls;
 #[path = "graph_builder_dispatch.rs"]
 mod dispatch;
+#[path = "graph_builder_go_structural.rs"]
+mod go_structural;
+#[path = "graph_builder_go_values.rs"]
+mod go_values;
 #[path = "graph_builder_import_identity.rs"]
 mod import_identity;
 #[path = "graph_builder_includes.rs"]
 mod includes;
+#[path = "graph_builder_merge_go.rs"]
+mod merge_go;
 
 fn is_puppet_class_relation(relation: &Relation) -> bool {
     matches!(
@@ -180,9 +186,16 @@ pub(crate) enum NonInheritancePlan {
     },
 }
 
+// A multi-name Go variable declaration shares a single start byte.
+type GoBodiesAtOffset = SmallVec<[(Box<str>, Uuid); 1]>;
+
 /// Builds graph nodes and edges from extracted data.
 #[derive(Default)]
 pub struct GraphBuilder {
+    has_go_types: bool,
+    go_embedded_fields: Vec<(Uuid, u32, Box<str>)>,
+    go_aliases: Vec<(Uuid, u32, Box<str>)>,
+    go_body_offsets: FxHashMap<(u32, u32), GoBodiesAtOffset>,
     symbol_index: FxHashMap<(u32, Box<str>, NodeType), Uuid>,
     /// First callable `(signature_hash, line_span)` keyed by first node `Uuid`
     /// for non-discriminated `symbol_index` keys (zero duplicate key `String` clones).
@@ -259,6 +272,7 @@ pub struct GraphBuilder {
     declaration_ids: FxHashSet<Uuid>,
     callable_parameters: FxHashMap<Uuid, String>,
     override_resolver: rgctl_graph::override_resolution::OverrideResolver,
+    go_structural: go_structural::GoStructural,
     dispatch_policies: FxHashMap<u32, rgctl_plugin_api::DispatchPolicy>,
     dispatch_type_names: FxHashMap<Uuid, Box<str>>,
     dispatch_type_kinds: FxHashMap<Uuid, rgctl_plugin_api::DispatchTypeKind>,
@@ -269,6 +283,7 @@ pub struct GraphBuilder {
     dispatch_ready: bool,
     callable_signatures: FxHashMap<Uuid, Box<rgctl_plugin_api::CallableSignature>>,
     signature_matchers: FxHashMap<u32, rgctl_plugin_api::SignatureMatcher>,
+    deferred_binding_policies: FxHashMap<u32, rgctl_plugin_api::DeferredBindingPolicy>,
     /// Shared dispatch contracts, available even when graph nodes spill to disk.
     method_identities: FxHashMap<Uuid, String>,
     /// Type members cannot be selected as free functions by lexical fallback.
@@ -282,6 +297,9 @@ pub struct GraphBuilder {
     export_imports: FxHashMap<u32, FxHashMap<Box<str>, Vec<u32>>>,
     ecmascript_local_imports: FxHashMap<u32, FxHashMap<Box<str>, Vec<u32>>>,
     import_paths: FxHashMap<String, SmallVec<[u32; 1]>>,
+    /// A Go import path can name a package independently of its final path segment.
+    go_import_package_names: FxHashMap<Box<str>, FxHashSet<Box<str>>>,
+    go_file_imports: FxHashMap<u32, imports::GoFileImports>,
     import_callable_names: FxHashMap<u32, FxHashMap<String, Vec<Uuid>>>,
     import_file_languages: FxHashMap<u32, Box<str>>,
     import_file_modules: FxHashMap<u32, Box<str>>,
@@ -361,14 +379,48 @@ impl GraphBuilder {
         self.callable_identities.reserve(est_symbols / 4);
     }
 
+    pub(crate) fn register_deferred_binding_policy(
+        &mut self,
+        file: &str,
+        policy: rgctl_plugin_api::DeferredBindingPolicy,
+    ) {
+        let file = self.intern_file(file);
+        self.deferred_binding_policies.insert(file, policy);
+    }
+
     pub(crate) fn register_file_namespace(&mut self, file: &str, namespace: Box<str>) {
         let file_id = self.intern_file(file);
+        if self
+            .deferred_binding_policies
+            .get(&file_id)
+            .is_some_and(|policy| policy.declared_packages())
+        {
+            self.register_package_namespace(file, &namespace);
+        }
         self.import_file_modules.entry(file_id).or_insert(namespace);
     }
 
     /// When true, materialize `Symbol.fields` as `Variable` graph nodes (CPG / `--with-cfg`).
     pub fn set_materialize_fields(&mut self, materialize: bool) {
         self.materialize_fields = materialize;
+    }
+
+    fn register_package_namespace(&mut self, file: &str, namespace: &str) {
+        if let Some(dir) = Path::new(file).parent() {
+            self.register_go_import_package(&format!("{}/", dir.display()), namespace);
+        }
+    }
+
+    fn deferred_binding_for(
+        &self,
+        relation: &Relation,
+        imported_package: bool,
+    ) -> rgctl_plugin_api::DeferredBinding {
+        self.lookup_file_id(&relation.location.file)
+            .and_then(|id| self.deferred_binding_policies.get(&id))
+            .map_or(rgctl_plugin_api::DeferredBinding::Hints, |policy| {
+                policy.relation(relation, imported_package)
+            })
     }
 
     /// Whether field members are emitted as graph nodes.
@@ -734,6 +786,16 @@ impl GraphBuilder {
 
     /// Ensure a file node exists, optionally recording full-file content hash / blob ref.
     pub fn ensure_file_node_with_source(&mut self, path: &Path, source: Option<&[u8]>) -> Uuid {
+        self.ensure_source_file(path, source, None, false)
+    }
+
+    pub(crate) fn ensure_source_file(
+        &mut self,
+        path: &Path,
+        source: Option<&[u8]>,
+        go_import_path: Option<String>,
+        go_gopath: bool,
+    ) -> Uuid {
         let file_path = path.to_string_lossy().to_string();
         if let Some(id) = self.file_nodes.get(&file_path) {
             return *id;
@@ -741,6 +803,28 @@ impl GraphBuilder {
 
         let mut node =
             Node::new(NodeType::File, file_path.clone()).with_file_path(file_path.clone());
+        if file_path.ends_with(".go") {
+            if let Some(package) = self
+                .file_intern_map
+                .get(&file_path)
+                .and_then(|f| self.import_file_modules.get(f))
+            {
+                node.properties
+                    .insert("go_package".into(), package.to_string());
+            }
+            if go_gopath && let Some(dir) = path.parent() {
+                node.properties.insert(
+                    "go_gopath_directory".into(),
+                    normalize_file_key(&dir.to_string_lossy()),
+                );
+            }
+            if let Some(import) = go_import_path {
+                if let Some(package) = node.get_property("go_package") {
+                    self.register_go_import_package(&import, package);
+                }
+                node.properties.insert("go_import_path".into(), import);
+            }
+        }
         if let Some(bytes) = source {
             let content_hash = hash_bytes(bytes);
             node = node
@@ -1012,6 +1096,11 @@ impl GraphBuilder {
             prep,
             metrics.as_ref(),
         );
+        if symbol.language_str() == Some("go")
+            && let Some(sig) = owned_signature.as_deref()
+        {
+            merge_go::persist_go_signature(&mut node, sig);
+        }
         if self.spill.is_none() {
             let capability = dispatch::capability(symbol);
             if capability != rgctl_plugin_api::OverrideCapability::ALL {
@@ -1129,6 +1218,39 @@ impl GraphBuilder {
         file_intern: u32,
         owned_signature: Option<Box<rgctl_plugin_api::CallableSignature>>,
     ) {
+        if node_type == NodeType::Struct && symbol.location.file.ends_with(".go") {
+            self.go_embedded_fields.extend(
+                merge_go::embedded_selectors(symbol).map(|ty| (id, file_intern, ty.into())),
+            );
+        }
+        if node_type == NodeType::TypeAlias
+            && symbol.language_str() == Some("go")
+            && symbol.dispatch_kind.is_none()
+            && let Some(rhs) = symbol
+                .override_identity_str()
+                .or(symbol.return_type.as_deref())
+        {
+            self.go_aliases.push((id, file_intern, rhs.into()));
+        }
+        if symbol.language_str() == Some("go")
+            && (symbol.name == "init"
+                || symbol.name.starts_with("$lambda$")
+                || symbol.package_initializer)
+            && let Some(offset) = symbol.start_byte
+        {
+            self.go_body_offsets
+                .entry((file_intern, offset))
+                .or_default()
+                .push((symbol.name.as_str().into(), id));
+        }
+        if symbol.language_str() == Some("go")
+            && matches!(
+                node_type,
+                NodeType::Interface | NodeType::Class | NodeType::Struct | NodeType::TypeAlias
+            )
+        {
+            self.has_go_types = true;
+        }
         if node_type == NodeType::Function
             && let Some(receiver) = symbol.extension_receiver_type.as_deref()
         {
@@ -1170,6 +1292,9 @@ impl GraphBuilder {
             );
         }
         if let Some(signature) = owned_signature.or_else(|| symbol.callable_signature.clone()) {
+            if let Some(condition) = signature.go_build_constraint.as_deref() {
+                self.go_structural.add_conditional_method(id, condition);
+            }
             self.callable_signatures.insert(id, signature);
         }
     }
@@ -1861,10 +1986,18 @@ impl GraphBuilder {
 
     /// Pre-warm MRO chains after inheritance relations finish so parallel Pass-2 reads `&self` lock-free.
     pub(crate) fn warm_mro_cache(&mut self) {
+        self.resolve_go_aliases();
         self.prepare_dispatch();
     }
 
     fn resolve_from_endpoint_readonly(&self, relation: &Relation, is_calls: bool) -> Option<Uuid> {
+        if let Some(offset) = relation
+            .call_signature
+            .as_deref()
+            .and_then(|sig| sig.go_source_start)
+        {
+            return self.go_body_at_offset(relation, offset, &relation.from);
+        }
         if is_puppet_class_relation(relation)
             && let Some(class) = self
                 .resolve_symbol_readonly_typed(
@@ -2557,6 +2690,34 @@ impl GraphBuilder {
         signature_call: bool,
         mut runtime_stub_qns: Option<&mut FxHashSet<String>>,
     ) -> Result<()> {
+        if relation.relation_type == RelationType::References
+            && relation.language_str() == Some("go")
+            && relation.to_qualified_hint_origin == rgctl_plugin_api::QualifiedNameOrigin::Package
+            && relation.to_type_hint.as_deref() == Some("function")
+        {
+            if let Some(from) = from_id
+                && let Some(ids) = relation
+                    .to_qualified_hint
+                    .as_deref()
+                    .and_then(|name| self.symbols_by_qualified.get(name))
+                && let Some(to) = unique_matching(ids, |id| {
+                    self.callable_signatures.contains_key(id)
+                        && !self.member_method_ids.contains(id)
+                        && self.call_language_compatible(id, relation)
+                })
+            {
+                self.add_edge(from, to, EdgeType::References);
+            }
+            return Ok(());
+        }
+        if relation.relation_type == RelationType::Extends
+            && relation.language_str() == Some("go")
+            && relation.to.contains('.')
+            && let Some(file) = self.lookup_file_id(&relation.location.file)
+            && let Some(target) = self.go_alias_target(file, &relation.to)
+        {
+            *to_id = Some(target);
+        }
         if relation.language_str() == Some("csharp")
             && is_inheritance_relation(relation.relation_type)
             && let Some(owner) = from_id.filter(|id| self.dispatch_type_kinds.contains_key(id))
@@ -2648,7 +2809,9 @@ impl GraphBuilder {
         };
         if let Some(from) = from_id
             && !relation.indirect_call
-            && (relation.relation_type != RelationType::Calls || call_parkable)
+            && (relation.relation_type != RelationType::Calls
+                || call_parkable
+                || (to_id.is_none() && self.can_park_imported_receiver(relation)))
         {
             self.park_relation_if_needed(
                 relation,
@@ -2865,9 +3028,48 @@ impl GraphBuilder {
     ///
     /// Call after inheritance relations are committed (end of pass 2).
     pub fn emit_mro_overrides(&mut self) {
-        self.prepare_dispatch();
+        self.visit_go_method_sets(Self::add_edge);
         for (child, parent) in self.override_resolver.override_pairs() {
             self.commit_edge(Edge::new(child, parent, EdgeType::Overrides));
+        }
+    }
+
+    // The visitor writes each match directly to the extraction or merge sink.
+    fn visit_go_method_sets(&mut self, mut emit: impl FnMut(&mut Self, Uuid, Uuid, EdgeType)) {
+        self.resolve_go_aliases();
+        self.prepare_dispatch();
+        if self.has_go_types {
+            let packages = self.go_package_ids();
+            let sets = self
+                .go_structural
+                .method_sets(&self.override_resolver, |owner| {
+                    self.symbol_files
+                        .get(&owner)
+                        .and_then(|file| packages.get(file))
+                        .copied()
+                });
+            for &interface in sets.interfaces() {
+                for &owner in sets.candidates(interface) {
+                    let matches = sets.witnesses(
+                        &self.override_resolver,
+                        &self.go_structural,
+                        owner,
+                        interface,
+                        |id| {
+                            self.callable_signatures
+                                .get(&id)
+                                .map(|sig| sig.owner_type_parameters.as_slice())
+                                .unwrap_or_default()
+                        },
+                    );
+                    if let Some(methods) = matches {
+                        emit(self, owner, interface, EdgeType::Implements);
+                        for (implementation, contract) in methods {
+                            emit(self, implementation, contract, EdgeType::Overrides);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -3044,6 +3246,38 @@ impl GraphBuilder {
         id
     }
 
+    // Park only an imported, declared owner and an exact overload key. Merge
+    // recognizes the discriminator and declines the call if the key is missing
+    // or ambiguous across repositories.
+    fn can_park_imported_receiver(&self, relation: &Relation) -> bool {
+        if relation.call_binding != rgctl_plugin_api::CallBinding::Receiver
+            || relation.is_inferred_callable_owner()
+            || relation.extension_receiver_type.is_some()
+            || relation.receiver_type_constraints.is_some()
+            || (relation.explicit_generic_arity_val().is_some()
+                && relation.to_identity_discriminator_str().is_none())
+            || (relation.to_identity_discriminator_str().is_none()
+                && relation.argument_identity_discriminator_str().is_none())
+        {
+            return false;
+        }
+        let Some(dispatch) = relation.dispatch.as_deref() else {
+            return false;
+        };
+        let Some(qualified) = relation.to_qualified_hint.as_deref() else {
+            return false;
+        };
+        let owner = dispatch.owner.as_ref();
+        dispatch.kind == rgctl_plugin_api::DispatchKind::Receiver
+            && split_owner_method(qualified).is_some_and(|(declared, _)| declared == owner)
+            && !self.symbols_by_qualified.contains_key(qualified)
+            && self
+                .file_imports_index
+                .get(&relation.location.file)
+                .and_then(|bindings| bindings.get(type_simple_name(owner)))
+                .is_some_and(|imported| imported == owner)
+    }
+
     /// Park unresolved / external-stub targets for cross-repo merge when applicable.
     fn park_relation_if_needed(
         &mut self,
@@ -3083,7 +3317,9 @@ impl GraphBuilder {
             })
             .or(to_qualified_hint);
 
+        let binding = self.deferred_binding_for(relation, import_module_hint.is_some());
         self.parked_relations.push(ParkedRelationRecord {
+            binding,
             from_node_id: from_id,
             from_qualified_name: relation.from.clone(),
             from_file: file_path.clone(),
@@ -3970,8 +4206,52 @@ pub(crate) fn build_node_from_symbol(
             name_token_len,
             name_span_overflow,
         );
+    if let Some(parents) = symbol.structural_contract_parents {
+        node.properties.insert(
+            "structural_contract_parents".to_owned(),
+            parents.to_string(),
+        );
+    }
+    if let Some(kind) = symbol.callable_member_kind {
+        node = node.with_callable_member_kind(kind);
+    }
     node.visibility = derive_symbol_visibility(symbol);
+    if symbol.package_initializer {
+        node.labels.push("package_initializer".into());
+    }
 
+    if prep.is_some_and(|p| p.go_gopath_import)
+        && let Some(target) = symbol
+            .import_binding
+            .as_ref()
+            .and_then(|binding| binding.target_file.as_deref())
+        && Path::new(target).is_absolute()
+    {
+        node.properties
+            .insert("go_resolved_directory".into(), normalize_file_key(target));
+    }
+    if node_type == NodeType::Struct && symbol.location.file.ends_with(".go") {
+        let mut fields = String::new();
+        for selector in merge_go::embedded_selectors(symbol) {
+            if !fields.is_empty() {
+                fields.push('\u{1f}');
+            }
+            fields.push_str(selector);
+        }
+        if !fields.is_empty() {
+            node.properties
+                .insert("go_embedded_selectors".into(), fields);
+        }
+    }
+    if symbol.language_str() == Some("go") {
+        if let Some(sig) = symbol.callable_signature.as_deref() {
+            merge_go::persist_go_signature(&mut node, sig);
+        }
+        if symbol.symbol_type == SymbolType::TypeAlias && symbol.dispatch_kind.is_some() {
+            node.properties
+                .insert("dispatch_kind".into(), "class".into());
+        }
+    }
     if let Some(qn) = canonical_symbol_qualified_name(symbol, qn_override) {
         node = node.with_qualified_name(qn);
     }
@@ -4045,6 +4325,17 @@ pub(crate) fn build_node_from_symbol(
     if let Some(lang) = lang_str {
         node.properties
             .insert("language".to_string(), lang.to_owned());
+    }
+    if lang_str == Some("go")
+        && symbol.symbol_type == SymbolType::Import
+        && (symbol
+            .import_binding
+            .as_ref()
+            .is_some_and(|binding| binding.explicit_alias)
+            || symbol.name == "_")
+    {
+        node.properties
+            .insert("import_alias".to_string(), symbol.name.clone());
     }
     if !symbol.modifiers.is_empty() {
         node.properties

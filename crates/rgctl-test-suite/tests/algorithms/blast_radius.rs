@@ -2,7 +2,7 @@
 
 use rgctl::analysis::cfg::{BlockId, Statement, StatementKind};
 use rgctl::analysis::pdg::{DataDepType, DataDependency, PdgNode};
-use rgctl::analysis::{BlastRadiusAnalyzer, FlowCache, ProgramDependenceGraph};
+use rgctl::analysis::{BlastRadiusAnalyzer, BlastRadiusEngine, FlowCache, ProgramDependenceGraph};
 use rgctl::graph::backend::{GraphBackend, MemoryBackend};
 use rgctl::graph::schema::{Edge, EdgeType, Node, NodeType};
 
@@ -38,6 +38,34 @@ fn test_blast_radius_call_chain() {
     assert_eq!(report.direct_callers, vec!["b".to_string()]);
     assert_eq!(report.impact_zone.len(), 2);
     assert!(report.score > 50.0);
+}
+
+#[test]
+fn direct_callers_are_the_original_edges_inside_and_between_components() {
+    let (mut backend, a, b, c) = build_call_chain();
+    let d = Node::new(NodeType::Function, "d");
+    let d_id = d.id;
+    backend.insert_node(d).unwrap();
+    // Close b → c → d → b, leaving a outside the component.
+    backend
+        .insert_edge(Edge::new(c, d_id, EdgeType::Calls))
+        .unwrap();
+    backend
+        .insert_edge(Edge::new(d_id, b, EdgeType::Calls))
+        .unwrap();
+
+    let engine = BlastRadiusEngine::build(&backend).unwrap();
+    let restored =
+        BlastRadiusEngine::from_engine_snapshot(engine.to_engine_snapshot("graph".into())).unwrap();
+    let mut expected_b_callers = [a, d_id];
+    expected_b_callers.sort_unstable();
+    for engine in [&engine, &restored] {
+        assert_eq!(
+            engine.analyze(b).unwrap().direct_caller_ids,
+            expected_b_callers
+        );
+        assert_eq!(engine.analyze(c).unwrap().direct_caller_ids, [b]);
+    }
 }
 
 #[test]

@@ -25,7 +25,10 @@ pub use parser_pool::{
     parse_with_pool, set_capture_last_tree, take_last_parsed_tree, with_thread_local_parser,
 };
 pub use scope_stack::{ScopeComplexity, ScopeFrame, ScopeKind, ScopeStack};
-pub use semantics::{BindingObserver, CallNamespace, LanguageSemantics, no_additional_bindings};
+pub use semantics::{
+    BindingObserver, CallNamespace, DeferredBinding, DeferredBindingPolicy, LanguageSemantics,
+    no_additional_bindings,
+};
 pub use signature::*;
 pub use single_pass::{
     COMPLEXITY_META_KEY, SinglePassCtx, ast_coverage_track_enabled, attach_complexity,
@@ -200,6 +203,10 @@ pub struct Symbol {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub callable_signature: Option<Box<CallableSignature>>,
 
+    /// Membership of a callable in source-level dispatch.
+    #[serde(default)]
+    pub callable_member_kind: Option<CallableMemberKind>,
+
     /// Language-owned participation in override contracts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub override_capability: Option<OverrideCapability>,
@@ -207,6 +214,13 @@ pub struct Symbol {
     /// Source type role when the storage node kind is less specific (e.g. mixin).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch_kind: Option<DispatchTypeKind>,
+    /// This Go variable owns an executable package initializer.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub package_initializer: bool,
+
+    /// Number of parent contracts in a methodless structural constraint.
+    #[serde(default)]
+    pub structural_contract_parents: Option<u32>,
 
     /// Exact declaring type when the callable QName encodes a trait/interface role.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -265,6 +279,18 @@ impl CallableRole {
             Self::Implementation => "implementation",
         }
     }
+}
+
+/// Source ownership used to index callable contracts independently of signatures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallableMemberKind {
+    /// A function without a receiver.
+    Free,
+    /// A callable declared on a concrete receiver.
+    Receiver,
+    /// A contract member declaring a callable slot.
+    Contract,
 }
 
 impl Symbol {
@@ -405,8 +431,11 @@ impl Default for Symbol {
             parameter_identity: None,
             generic_arity: None,
             callable_signature: None,
+            callable_member_kind: None,
             override_capability: None,
             dispatch_kind: None,
+            package_initializer: false,
+            structural_contract_parents: None,
             dispatch_owner: None,
             extension_receiver_type: None,
             extension_scope: None,
@@ -591,6 +620,9 @@ pub struct ImportBinding {
     pub exported: bool,
     /// Type-only imports cannot supply runtime call bindings.
     pub type_only: bool,
+    /// Source syntax explicitly chose the local import name.
+    #[serde(default)]
+    pub explicit_alias: bool,
     /// An explicit show filter exists, even when its intersection is empty.
     #[serde(default)]
     pub has_show: bool,
@@ -1061,6 +1093,11 @@ pub trait LanguagePlugin: Send + Sync {
 
     /// Executable language-owned ownership and binding rules.
     fn semantics(&self) -> Option<&'static LanguageSemantics> {
+        None
+    }
+
+    /// Language-owned rules for authoritative bindings in source-free snapshots.
+    fn deferred_binding_policy(&self) -> Option<DeferredBindingPolicy> {
         None
     }
 

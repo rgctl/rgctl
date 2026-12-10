@@ -1,9 +1,11 @@
 //! Program dependence graph construction from CFG and def-use facts.
 
-use crate::cfg::{BlockId, ControlFlowGraph, Statement};
+use crate::cfg::{BlockId, ControlFlowGraph, DefVar, Statement, StatementKind};
 use crate::dataflow::{ReachingDefs, compute_reaching_definitions};
-use crate::dominance::{DominatorTree, compute_post_dominators};
+use crate::dominance::{DominatorTree, immediate_post_dominators};
 use crate::hash_maps::{FxHashMap, FxHashSet};
+use crate::operands::StatementRef;
+use crate::pointer_flow::{IndirectWrites, resolve_indirect_writes};
 use rgctl_error::Result;
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
@@ -198,39 +200,38 @@ impl ProgramDependenceGraph {
         Self::build_with_options(cfg, source, PdgBuildOptions::default())
     }
 
-    /// Build a PDG reusing a precomputed dominator tree.
+    /// Build a PDG alongside a caller's precomputed forward dominator tree.
     pub fn build_with_dominator(
         cfg: &ControlFlowGraph,
         source: &[u8],
-        dom: &DominatorTree,
+        _dom: &DominatorTree,
     ) -> Result<Self> {
-        Self::build_with_dominator_options(cfg, source, dom, PdgBuildOptions::default())
+        Self::build(cfg, source)
+    }
+
+    /// Build with explicit tier options alongside a caller's forward dominator tree.
+    pub fn build_with_dominator_options(
+        cfg: &ControlFlowGraph,
+        source: &[u8],
+        _dom: &DominatorTree,
+        options: PdgBuildOptions,
+    ) -> Result<Self> {
+        Self::build_with_options(cfg, source, options)
     }
 
     /// Build with explicit tier options (loop-carried classification, …).
     pub fn build_with_options(
         cfg: &ControlFlowGraph,
-        source: &[u8],
-        options: PdgBuildOptions,
-    ) -> Result<Self> {
-        let dom = DominatorTree::build(cfg);
-        Self::build_with_dominator_options(cfg, source, &dom, options)
-    }
-
-    /// Build with a precomputed dominator tree and tier options.
-    pub fn build_with_dominator_options(
-        cfg: &ControlFlowGraph,
-        source: &[u8],
-        dom: &DominatorTree,
+        _source: &[u8],
         options: PdgBuildOptions,
     ) -> Result<Self> {
         let mut pdg = Self::default();
-        pdg.create_nodes_from_cfg(cfg);
+        let indirect_writes = resolve_indirect_writes(cfg);
+        pdg.create_nodes_from_cfg(cfg, &indirect_writes);
         pdg.rebuild_line_nodes();
-        let _ = source;
         let reaching = compute_reaching_definitions(cfg, &pdg);
-        pdg.build_data_dependencies(cfg, &reaching);
-        pdg.build_control_dependencies_dominance(cfg, dom);
+        pdg.build_data_dependencies(cfg, &reaching, &indirect_writes);
+        pdg.build_control_dependencies(cfg);
         if options.classify_loop_carried {
             pdg.classify_loop_carried(cfg);
         }
@@ -301,7 +302,7 @@ impl ProgramDependenceGraph {
         }
     }
 
-    /// Build outgoing data-dependence adjacency (for taint / traversal).
+    /// Build outgoing adjacency for all data-dependence kinds.
     pub fn data_succ_map(&self) -> HashMap<PdgNodeId, Vec<PdgNodeId>> {
         if !self.data_succ.is_empty() {
             return self.data_succ.clone();
@@ -313,25 +314,44 @@ impl ProgramDependenceGraph {
         map
     }
 
-    fn create_nodes_from_cfg(&mut self, cfg: &ControlFlowGraph) {
+    fn create_nodes_from_cfg(&mut self, cfg: &ControlFlowGraph, indirect_writes: &IndirectWrites) {
         for block in cfg.blocks.values() {
             for (stmt_idx, stmt) in block.statements.iter().enumerate() {
                 let id = deterministic_pdg_node_id(block.id, stmt_idx, stmt.line, &stmt.text);
-                let node = PdgNode {
+                let mut node = PdgNode {
                     id,
                     statement: stmt.clone(),
                     block: block.id,
                     defined_vars: stmt.defined_vars.iter().map(|d| d.name()).collect(),
                     used_vars: stmt.used_vars.iter().cloned().collect(),
                 };
+                if !indirect_writes.is_empty()
+                    && let Some(write) = indirect_writes.get(&StatementRef {
+                        block: block.id,
+                        index: stmt_idx as u32,
+                    })
+                {
+                    for name in &write.definite {
+                        node.statement.defined_vars.push(DefVar::local(name));
+                    }
+                    node.defined_vars.extend(write.definite.iter().cloned());
+                    node.defined_vars.extend(write.possible.iter().cloned());
+                }
                 self.block_nodes.entry(block.id).or_default().push(id);
                 self.nodes.insert(id, node);
             }
         }
     }
 
-    fn build_data_dependencies(&mut self, cfg: &ControlFlowGraph, reaching: &ReachingDefs) {
+    fn build_data_dependencies(
+        &mut self,
+        cfg: &ControlFlowGraph,
+        reaching: &ReachingDefs,
+        indirect_writes: &IndirectWrites,
+    ) {
         for block in cfg.blocks.values() {
+            let mut last_definition = FxHashMap::default();
+            let mut possible_definitions = FxHashMap::<&str, SmallVec<[PdgNodeId; 1]>>::default();
             let stmt_count = self
                 .block_nodes
                 .get(&block.id)
@@ -353,8 +373,19 @@ impl ProgramDependenceGraph {
                     .unwrap_or_default();
 
                 for var in &used_vars {
-                    for def in reaching.in_definitions_for_var(block.id, var) {
-                        self.push_data_dep(def.pdg_node, use_id, var, DataDepType::Flow);
+                    if let Some(&def_id) = last_definition.get(var.as_str()) {
+                        self.push_data_dep(def_id, use_id, var, DataDepType::Flow);
+                    } else {
+                        for def in reaching.in_definitions_for_var(block.id, var) {
+                            self.push_data_dep(def.pdg_node, use_id, var, DataDepType::Flow);
+                        }
+                    }
+                    if !possible_definitions.is_empty()
+                        && let Some(definitions) = possible_definitions.get(var.as_str())
+                    {
+                        for &definition in definitions {
+                            self.push_data_dep(definition, use_id, var, DataDepType::Flow);
+                        }
                     }
 
                     for def_idx in 0..idx {
@@ -368,11 +399,35 @@ impl ProgramDependenceGraph {
                         let Some(def_node) = self.nodes.get(&def_id) else {
                             continue;
                         };
-                        if def_node.defined_vars.contains(var) {
-                            self.push_data_dep(def_id, use_id, var, DataDepType::Flow);
-                        } else if def_node.used_vars.contains(var) {
+                        if !def_node.defined_vars.contains(var) && def_node.used_vars.contains(var)
+                        {
                             self.push_data_dep(def_id, use_id, var, DataDepType::Anti);
                         }
+                    }
+                }
+                // Read before writing so a compound assignment sees the previous definition.
+                for def in &block.statements[idx].defined_vars {
+                    let name = match def {
+                        DefVar::Local(name) => std::borrow::Cow::Borrowed(name.as_str()),
+                        DefVar::Field { .. } => std::borrow::Cow::Owned(def.name()),
+                    };
+                    if !possible_definitions.is_empty() {
+                        possible_definitions.remove(name.as_ref());
+                    }
+                    last_definition.insert(name, use_id);
+                }
+                if !indirect_writes.is_empty()
+                    && let Some(write) = indirect_writes.get(&StatementRef {
+                        block: block.id,
+                        index: idx as u32,
+                    })
+                {
+                    for name in &write.possible {
+                        possible_definitions.entry(name).or_default().push(use_id);
+                    }
+                    for name in &write.definite {
+                        possible_definitions.remove(name.as_str());
+                        last_definition.insert(std::borrow::Cow::Borrowed(name.as_str()), use_id);
                     }
                 }
             }
@@ -437,76 +492,69 @@ impl ProgramDependenceGraph {
         self.data_succ.entry(from).or_default().push(to);
     }
 
-    /// Precise control dependencies via dominance frontiers (Phase 13.2).
-    fn build_control_dependencies_dominance(
-        &mut self,
-        cfg: &ControlFlowGraph,
-        dom_tree: &DominatorTree,
-    ) {
-        for block_id in cfg.blocks.keys() {
-            for &frontier_block in dom_tree.frontier(*block_id).iter() {
-                let Some(controller_nodes) = self.block_nodes.get(block_id).cloned() else {
-                    continue;
-                };
-                let Some(dependent_nodes) = self.block_nodes.get(&frontier_block).cloned() else {
-                    continue;
-                };
-                let controller = controller_nodes
-                    .iter()
-                    .copied()
-                    .find(|id| {
-                        self.nodes
-                            .get(id)
-                            .map(|n| n.statement.kind == crate::cfg::StatementKind::Branch)
-                            .unwrap_or(false)
-                    })
-                    .or_else(|| controller_nodes.last().copied());
-
-                if let Some(controller) = controller {
-                    for dependent in dependent_nodes {
-                        if dependent != controller {
-                            self.control_deps.push(ControlDependency {
-                                controller,
-                                dependent,
-                            });
-                        }
-                    }
-                }
-            }
+    fn build_control_dependencies(&mut self, cfg: &ControlFlowGraph) {
+        let mut branches: SmallVec<[BlockId; 8]> = cfg
+            .blocks
+            .keys()
+            .copied()
+            .filter(|&block| {
+                let successors = cfg.successors(block);
+                successors
+                    .first()
+                    .is_some_and(|first| successors[1..].iter().any(|next| next != first))
+            })
+            .collect();
+        if branches.is_empty() {
+            return;
         }
+        branches.sort_unstable();
 
-        if self.control_deps.is_empty() {
-            self.build_control_dependencies_postdom(cfg);
-        }
-    }
-
-    /// Fallback post-dominator control dependencies (Phase 12).
-    fn build_control_dependencies_postdom(&mut self, cfg: &ControlFlowGraph) {
-        let post_dom = compute_post_dominators(cfg);
-
-        for edge in &cfg.edges {
-            if post_dom.immediately_post_dominates(edge.to, edge.from) {
+        let post_dominators = immediate_post_dominators(cfg);
+        let mut visited = FxHashSet::default();
+        for block in branches {
+            let (Some(&stop), Some(nodes)) =
+                (post_dominators.get(&block), self.block_nodes.get(&block))
+            else {
                 continue;
-            }
-            if let Some(controller) = self.primary_node_for_block(edge.from)
-                && let Some(ids) = self.block_nodes.get(&edge.to)
-            {
-                for &dependent in ids {
-                    if dependent != controller {
-                        self.control_deps.push(ControlDependency {
-                            controller,
-                            dependent,
-                        });
+            };
+            let Some(controller) = nodes
+                .iter()
+                .rev()
+                .copied()
+                .find(|id| self.nodes[id].statement.kind == StatementKind::Branch)
+                .or_else(|| nodes.last().copied())
+            else {
+                continue;
+            };
+
+            // Each successor contributes its post-dominators up to the first
+            // block common to all arms. Shared suffixes only need one visit.
+            visited.clear();
+            for &successor in cfg.successors(block) {
+                let mut next = Some(successor);
+                while let Some(current) = next {
+                    if Some(current) == stop || !visited.insert(current) {
+                        break;
                     }
+                    let Some(&parent) = post_dominators.get(&current) else {
+                        break;
+                    };
+                    if let Some(dependents) = self.block_nodes.get(&current) {
+                        self.control_deps.extend(
+                            dependents
+                                .iter()
+                                .copied()
+                                .filter(|&dependent| dependent != controller)
+                                .map(|dependent| ControlDependency {
+                                    controller,
+                                    dependent,
+                                }),
+                        );
+                    }
+                    next = parent;
                 }
             }
         }
-    }
-
-    fn primary_node_for_block(&self, block: BlockId) -> Option<PdgNodeId> {
-        self.block_nodes
-            .get(&block)
-            .and_then(|ids| ids.first().copied())
     }
 
     /// Find a PDG node by block and statement line.

@@ -1693,6 +1693,21 @@ pub enum CommunitiesCommands {
 pub enum CpgCommands {
     /// Show L_proc archive readiness (CFG/PDG)
     Status,
+    /// Assess runtime invocation reachability using symbol IDs from find
+    Reachability {
+        #[arg(long, value_name = "UUID")]
+        from: uuid::Uuid,
+        #[arg(
+            long,
+            value_name = "UUID",
+            required_unless_present = "at",
+            conflicts_with = "at"
+        )]
+        to: Option<uuid::Uuid>,
+        /// List invocation candidates at this zero-based byte offset in the caller's file.
+        #[arg(long, value_name = "BYTE_OFFSET")]
+        at: Option<u32>,
+    },
     /// Resolve a function in L_repo and whether L_proc exists
     Function {
         #[arg(value_name = "SYMBOL")]
@@ -2548,6 +2563,9 @@ impl Cli {
             Commands::Cpg { action } => {
                 let mapped = match action {
                     CpgCommands::Status => cpg::CpgAction::Status,
+                    CpgCommands::Reachability { from, to, at } => {
+                        cpg::CpgAction::Reachability { from, to, at }
+                    }
                     CpgCommands::Function { symbol, target } => cpg::CpgAction::Function {
                         symbol,
                         file: target.file,
@@ -2925,6 +2943,7 @@ fn command_label_for(command: &Commands) -> &'static str {
         Commands::Clones { .. } => "clones",
         Commands::Cpg { action } => match action {
             CpgCommands::Status => "cpg status",
+            CpgCommands::Reachability { .. } => "cpg reachability",
             CpgCommands::Function { .. } => "cpg function",
             CpgCommands::Calls { .. } => "cpg calls",
             CpgCommands::Mutations { .. } => "cpg mutations",

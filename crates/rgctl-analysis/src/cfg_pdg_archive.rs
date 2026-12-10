@@ -22,7 +22,16 @@
 //! - **v14**: native deferred, generator and channel roles.
 //! - **v15**: computed invocation receiver semantics.
 //! - **v16**: lexical/module environment operands.
-//! - **v17** (current): source-ordered initialization/static storage.
+//! - **v17**: source-ordered initialization/static storage.
+//! - **v18**: Go range invocation operands.
+//! - **v19**: optional operand pools with Go invocation facts.
+//! - **v20**: external Go argument supplies and package initializer procedures.
+//! - **v21**: address-taken locals and deferred named results in Go procedures.
+//! - **v22**: lexical slots distinguish locally declared variables from captures.
+//! - **v23**: statement-level reaching definitions in PDGs.
+//! - **v24**: post-dominance control dependence in PDGs.
+//! - **v25**: local pointer stores in CFGs and PDGs.
+//! - **v26**: typed runtime reachability operands supplied by the language.
 
 use crate::cfg::ControlFlowGraph;
 use crate::hash_maps::FxHashMap;
@@ -45,8 +54,8 @@ static NEXT_ARCHIVE_TMP_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Magic bytes for CFG/PDG archive files (`RBCP`).
 pub const ARCHIVE_MAGIC: [u8; 4] = *b"RBCP";
-/// Current archive format (v17 = initialization and environment operands).
-pub const ARCHIVE_VERSION: u32 = 17;
+/// Current archive format.
+pub const ARCHIVE_VERSION: u32 = 26;
 /// Legacy monolithic bincode payload.
 pub const ARCHIVE_VERSION_V1: u32 = 1;
 /// Legacy header-TOC format.

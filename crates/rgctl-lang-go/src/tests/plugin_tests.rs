@@ -435,3 +435,145 @@ mod function_literal_tests {
         }
     }
 }
+
+#[test]
+fn import_binding_preserves_explicit_alias_even_when_it_matches_the_path_tail() {
+    let source = br#"package demo
+import (
+    service "example.com/explicit/service"
+    "example.com/implicit/service"
+)
+"#;
+    let symbols = GoPlugin::new()
+        .unwrap()
+        .extract_symbols(Path::new("test.go"), source)
+        .unwrap();
+    for (path, expected) in [
+        ("example.com/explicit/service", true),
+        ("example.com/implicit/service", false),
+    ] {
+        let symbol = symbols
+            .iter()
+            .find(|symbol| symbol.qualified_name.as_deref() == Some(path))
+            .unwrap();
+        let binding = symbol.import_binding.as_ref().unwrap();
+        assert_eq!(binding.local.as_ref(), "service");
+        assert_eq!(
+            serde_json::to_value(binding).unwrap()["explicit_alias"],
+            expected
+        );
+        assert!(symbol.metadata.get("import_alias").is_none());
+    }
+}
+
+#[test]
+fn indirect_callable_expressions_keep_the_outer_invocation() {
+    let source = r#"package demo
+type holder struct { handlers []func() }
+func get() []func() { return nil }
+func invoke(box holder, value any, ptr **func()) {
+    box.handlers[0]()
+    get()[0]()
+    value.(func())()
+    (*(*ptr))()
+}
+"#;
+    let extracted = GoPlugin::new()
+        .unwrap()
+        .extract_all(Path::new("test.go"), source.as_bytes())
+        .unwrap();
+    for invocation in [
+        "box.handlers[0]()",
+        "get()[0]()",
+        "value.(func())()",
+        "(*(*ptr))()",
+    ] {
+        assert!(
+            extracted.relations.iter().any(|relation| {
+                let loc = &relation.location;
+                relation.relation_type == RelationType::Calls
+                    && relation.indirect_call
+                    && relation.call_signature.as_ref().is_some_and(|signature| {
+                        signature
+                            .go_value_call
+                            .as_ref()
+                            .is_some_and(|call| call.arity == Some(0))
+                    })
+                    && loc.start_line == loc.end_line
+                    && source
+                        .lines()
+                        .nth(loc.start_line - 1)
+                        .and_then(|line| line.get(loc.start_column..loc.end_column))
+                        == Some(invocation)
+            }),
+            "missing indirect call for {invocation}: {:?}",
+            extracted.relations
+        );
+    }
+}
+
+#[test]
+fn callable_supplies_survive_special_invocations_and_conversions() {
+    let source = r#"package demo
+type Handler func()
+func target() {}
+func iterator(yield func(int) bool) {}
+func invoke() {
+    (func(cb func()) { cb() })(target)
+    _ = Handler(target)
+    for range iterator {}
+}
+"#;
+    let extracted = GoPlugin::new()
+        .unwrap()
+        .extract_all(Path::new("test.go"), source.as_bytes())
+        .unwrap();
+    for (statement, target) in [
+        ("(func(cb func()) { cb() })(target)", "target"),
+        ("_ = Handler(target)", "target"),
+        ("for range iterator {}", "iterator"),
+    ] {
+        let line = source
+            .lines()
+            .position(|line| line.trim() == statement)
+            .unwrap()
+            + 1;
+        assert!(
+            extracted.relations.iter().any(|relation| {
+                relation.relation_type == RelationType::References
+                    && relation.to == target
+                    && relation.location.start_line == line
+            }),
+            "missing reference for {statement}"
+        );
+    }
+}
+
+#[test]
+fn go_callable_member_roles_come_from_declaration_syntax() {
+    let source = b"package demo\ntype Contract interface { Run() }\ntype Worker struct{}\nfunc (Worker) Run() {}\nfunc Plain() {}\n";
+    let symbols = GoPlugin::new()
+        .unwrap()
+        .extract_all(Path::new("test.go"), source)
+        .unwrap()
+        .symbols;
+    for (qualified, role) in [
+        ("Contract.Run", "contract"),
+        ("Worker.Run", "receiver"),
+        ("Plain", "free"),
+    ] {
+        let symbol = symbols
+            .iter()
+            .find(|symbol| {
+                symbol
+                    .qualified_name
+                    .as_deref()
+                    .is_some_and(|name| name.ends_with(qualified))
+            })
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(symbol).unwrap()["callable_member_kind"],
+            role
+        );
+    }
+}

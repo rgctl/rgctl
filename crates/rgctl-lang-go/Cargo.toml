@@ -7,6 +7,11 @@ description = "rgctl language plugin: go"
 license = "MIT OR Apache-2.0"
 
 [dependencies]
+rgctl-analysis = { workspace = true }
+rgctl-error = { workspace = true }
+rgctl-graph = { workspace = true }
+rustc-hash = "2"
+uuid = "1"
 rgctl-plugin-api = { workspace = true }
 rgctl-registry = { workspace = true }
 rgctl-plugin-helpers = { workspace = true }

@@ -411,6 +411,9 @@ fn clean_symbol_token(raw: &str) -> &str {
 }
 
 fn parked_callee_candidates(rec: &ParkedRelationRecord) -> Vec<String> {
+    if rec.binding.requires_source() {
+        return Vec::new();
+    }
     let base = clean_symbol_token(&rec.to_name);
     let mut out = Vec::with_capacity(4);
     if let Some(qh) = rec.to_qualified_hint.as_deref().map(clean_symbol_token)

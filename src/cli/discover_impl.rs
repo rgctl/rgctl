@@ -873,7 +873,11 @@ pub(crate) fn run_full_analysis(
 
         let archive_path = CfgPdgArchive::default_path(store);
         let batch = run_cfg_analysis_batch_with_registry(
-            &functions,
+            if cold.store().columnar().is_some() {
+                &[]
+            } else {
+                &functions
+            },
             Some(cold.store()),
             &storage,
             root,

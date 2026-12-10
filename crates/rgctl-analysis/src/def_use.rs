@@ -131,6 +131,7 @@ const DEF_USE_HANDLED_KINDS: &[&str] = &[
     "property_promotion_parameter",
     "range",
     "range_clause",
+    "receive_statement",
     "record_pattern",
     "record_pattern_component",
     "reference_assignment_expression",
@@ -216,10 +217,21 @@ pub fn extract_def_use(
     node: Node,
     source: &[u8],
 ) -> (SmallVec<[DefVar; 2]>, SmallVec<[String; 3]>) {
+    extract_def_use_with(node, source, |_| true)
+}
+
+pub(crate) fn extract_def_use_with<'tree>(
+    node: Node<'tree>,
+    source: &[u8],
+    mut visit: impl FnMut(Node<'tree>) -> bool,
+) -> (SmallVec<[DefVar; 2]>, SmallVec<[String; 3]>) {
     let mut defined = HashSet::new();
     let mut used = HashSet::new();
     let mut stack = vec![(node, false, 0usize)];
     while let Some((node, is_def_target, depth)) = stack.pop() {
+        if !visit(node) {
+            continue;
+        }
         collect_def_use_node(
             node,
             source,
@@ -740,7 +752,7 @@ fn collect_def_use_node<'a>(
         }
 
         // Go / Lua
-        "short_var_declaration" | "assignment_statement" => {
+        "short_var_declaration" | "assignment_statement" | "receive_statement" => {
             let left = node.child_by_field_name("left");
             let right = node.child_by_field_name("right");
             if left.is_some() || right.is_some() {

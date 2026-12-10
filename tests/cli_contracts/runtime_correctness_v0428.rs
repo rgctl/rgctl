@@ -228,6 +228,7 @@ fn vuln_scan_matches_imports_beyond_5000_node_threshold() {
     // Bare parked call `readValue` in `src/App.java` — requires Import #5,500 (`ObjectMapper`)
     // in `file_imports` to attribute `readValue` to `ObjectMapper.readValue`!
     let parked = vec![rgctl_extraction::ParkedRelationRecord {
+        binding: rgctl_plugin_api::DeferredBinding::Hints,
         from_node_id: caller_fn.id,
         from_qualified_name: "com.acme.App.run".to_string(),
         from_file: repo.join("src/App.java").to_string_lossy().into_owned(),

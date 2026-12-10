@@ -19,6 +19,7 @@ mod incremental_performance_integration;
 mod interprocedural;
 mod mermaid_export;
 mod parallel_query_integration;
+mod pdg_control_dependence;
 mod rebuild_macro_index;
 mod semantic_audit;
 mod semantic_boundary;

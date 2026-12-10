@@ -46,13 +46,17 @@ pub fn reset_cold_ext_deserialization_count() {
 pub const COLUMNAR_SNAPSHOT_VERSION: u32 = 5;
 
 /// Mask isolating the `NodeType` id from the packed `NodeRow.node_type`.
-pub(crate) const NODE_TYPE_MASK: u16 = 0x0FFF;
+pub(crate) const NODE_TYPE_MASK: u16 = 0x01FF;
+const NODE_SYMBOLIC_CONTRACT_BIT: u16 = 1 << 9;
+const NODE_CALLABLE_MEMBER_SHIFT: u16 = 10;
 /// Packed bit: symbol is a bodiless declaration (`callable_role ==
 /// "declaration"` — header prototype, interface signature). Lets query
 /// paths skip declaration-role symbols without cold `NodeExtension` decodes.
 pub(crate) const NODE_DECLARATION_BIT: u16 = 1 << 12;
 /// Bit offset of the visibility bits inside `NodeRow.node_type`.
 const NODE_VISIBILITY_SHIFT: u16 = 14;
+const NODE_PACKAGE_INITIALIZER_BIT: u16 = 1 << 13;
+const PACKAGE_INITIALIZER_LABEL: &str = "package_initializer";
 
 const HEADER_SIZE: usize = 136;
 const NODE_ROW_SIZE: usize = 64;
@@ -1119,15 +1123,60 @@ impl ColumnarGraphMmap {
         )
     }
 
+    /// Borrow the declaration signature from the string pool without decoding a node.
+    pub fn node_signature_str(&self, idx: usize) -> Result<Option<&str>> {
+        let row = self.node_row_at(idx)?;
+        optional_string_at(
+            self.mmap.as_ref(),
+            self.offset_strings as usize,
+            self.offset_strings_len as usize,
+            row.signature_off,
+            row.signature_len,
+        )
+    }
+
     /// Hot-column [`NodeType`] at index (no cold_ext).
     pub fn node_type_at(&self, idx: usize) -> Result<NodeType> {
         node_type_from_u16(self.node_row_at(idx)?.node_type & NODE_TYPE_MASK)
+    }
+
+    /// Whether the row carries a methodless structural contract.
+    pub fn node_has_symbolic_contract_at(&self, idx: usize) -> Result<bool> {
+        Ok(self.node_row_at(idx)?.node_type & NODE_SYMBOLIC_CONTRACT_BIT != 0)
+    }
+
+    /// Callable member role stored in the row, with a compatibility path for old snapshots.
+    pub fn node_callable_member_kind_at(
+        &self,
+        idx: usize,
+    ) -> Result<Option<rgctl_plugin_api::CallableMemberKind>> {
+        use rgctl_plugin_api::CallableMemberKind;
+        let role = (self.node_row_at(idx)?.node_type >> NODE_CALLABLE_MEMBER_SHIFT) & 0b11;
+        if role != 0 {
+            return Ok(match role {
+                1 => Some(CallableMemberKind::Free),
+                2 => Some(CallableMemberKind::Receiver),
+                _ => Some(CallableMemberKind::Contract),
+            });
+        }
+        if self.node_property_starts_with(idx, "interface_method", "true")? {
+            Ok(Some(CallableMemberKind::Contract))
+        } else if self.node_property_starts_with(idx, "receiver_type", "")? {
+            Ok(Some(CallableMemberKind::Receiver))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Packed bit: this symbol is a bodiless declaration (header prototype /
     /// interface signature). Hot column read — no `NodeExtension` decode.
     pub fn node_is_declaration_at(&self, idx: usize) -> Result<bool> {
         Ok(self.node_row_at(idx)?.node_type & NODE_DECLARATION_BIT != 0)
+    }
+
+    /// Whether this row represents an executable package initializer.
+    pub fn node_is_package_initializer_at(&self, idx: usize) -> Result<bool> {
+        Ok(self.node_row_at(idx)?.node_type & NODE_PACKAGE_INITIALIZER_BIT != 0)
     }
 
     /// Normalized visibility bits packed in the `NodeRow.node_type` high bits
@@ -1188,6 +1237,20 @@ impl ColumnarGraphMmap {
         borrowed_optional_string(bytes, &mut 0)
     }
 
+    /// Borrow the source hash from the fixed prefix of the node extension.
+    pub fn node_code_hash_str(&self, idx: usize) -> Result<Option<&str>> {
+        let Some(bytes) = self.extension_bytes_at(idx)? else {
+            return Ok(None);
+        };
+        let mut offset = 0;
+        borrowed_optional_string(bytes, &mut offset)?; // qualified name
+        if self.format_version >= 3 {
+            borrowed_optional_string(bytes, &mut offset)?;
+        }
+        borrowed_optional_string(bytes, &mut offset)?; // return type
+        borrowed_optional_string(bytes, &mut offset)
+    }
+
     /// Borrow canonical identity without decoding parameters, properties or labels.
     pub fn node_identity_discriminator_str(&self, idx: usize) -> Result<Option<&str>> {
         if self.format_version < 3 {
@@ -1199,6 +1262,44 @@ impl ColumnarGraphMmap {
         let mut offset = 0;
         borrowed_optional_string(bytes, &mut offset)?;
         borrowed_optional_string(bytes, &mut offset)
+    }
+
+    /// Query one property without hydrating the parameter map, labels or node.
+    pub fn node_property_starts_with(&self, idx: usize, key: &str, prefix: &str) -> Result<bool> {
+        if self.format_version < 3 {
+            return Ok(self
+                .materialize_node_at(idx)?
+                .get_property(key)
+                .is_some_and(|s| s.starts_with(prefix)));
+        }
+        let Some(bytes) = self.extension_bytes_at(idx)? else {
+            return Ok(false);
+        };
+        let malformed = || Error::SerdeError("node extension property out of range".into());
+        let props = split_v3_extension_slices(bytes)
+            .ok_or_else(malformed)?
+            .props_and_labels;
+        let count = u64::from_le_bytes(
+            props
+                .get(..8)
+                .ok_or_else(malformed)?
+                .try_into()
+                .map_err(|_| malformed())?,
+        );
+        let mut offset = 8;
+        for _ in 0..count {
+            let mut field = || {
+                let start = offset + 8;
+                skip_bincode_str(props, &mut offset, props.len())?;
+                props.get(start..offset)
+            };
+            let name = field().ok_or_else(malformed)?;
+            let value = field().ok_or_else(malformed)?;
+            if name == key.as_bytes() {
+                return Ok(value.starts_with(prefix.as_bytes()));
+            }
+        }
+        Ok(false)
     }
 
     /// Whether a base node should be dropped for invalidated file paths (no full materialize).
@@ -1531,6 +1632,14 @@ impl ColumnarGraphMmap {
         let decl = start_byte.zip(end_byte);
         let name_span = row.name_byte_span_parts(name, overflow, token_len);
         Ok((decl, name_span))
+    }
+
+    /// Declaration byte span for a row already selected by its column index.
+    pub fn node_declaration_span_at(&self, idx: usize) -> Result<Option<(u32, u32)>> {
+        let row = self.node_row_at(idx)?;
+        let start = (row.start_byte != NodeRow::START_BYTE_NONE).then_some(row.start_byte);
+        let (end, _, _) = decode_extension_span_tail(self.extension_bytes_at(idx)?, start);
+        Ok(start.zip(end))
     }
 
     /// Materialize a full [`PreparedGraphSnapshot`] (explicit hydrate / legacy API).
@@ -2067,12 +2176,8 @@ pub(crate) fn node_type_from_u16(v: u16) -> Result<NodeType> {
         33 => NodeType::PuppetVariable,
         34 => NodeType::PuppetFact,
         35 => NodeType::Annotation,
-        // Retired KantraRuleset (36) / KantraRule (37) — reserved slots; PuppetNode stays 38.
-        36 | 37 => {
-            return Err(Error::SerdeError(format!(
-                "retired node type code {v} (former KantraRuleset/KantraRule)"
-            )));
-        }
+        // Retired codes stay reserved.
+        36 | 37 | 39 => return Err(Error::SerdeError(format!("retired node type code {v}"))),
         38 => NodeType::PuppetNode,
         _ => return Err(Error::SerdeError(format!("unknown node type code {v}"))),
     })
@@ -2195,10 +2300,34 @@ fn node_to_row(
     let name_rel_offset = node.name_rel_offset.unwrap_or(NodeRow::NAME_REL_NONE);
     let start_byte = node.start_byte.unwrap_or(NodeRow::START_BYTE_NONE);
     let declaration_bit = u16::from(node.get_property("callable_role") == Some("declaration"));
+    let initializer_bit = if node
+        .labels
+        .iter()
+        .any(|label| label == PACKAGE_INITIALIZER_LABEL)
+    {
+        NODE_PACKAGE_INITIALIZER_BIT
+    } else {
+        0
+    };
+    let contract_bit = if node.get_property("structural_contract_parents").is_some() {
+        NODE_SYMBOLIC_CONTRACT_BIT
+    } else {
+        0
+    };
+    use rgctl_plugin_api::CallableMemberKind;
+    let member_bits = match node.callable_member_kind() {
+        Some(CallableMemberKind::Free) => 1,
+        Some(CallableMemberKind::Receiver) => 2,
+        Some(CallableMemberKind::Contract) => 3,
+        None => 0,
+    };
     NodeRow {
         id: *node.id.as_bytes(),
         node_type: node_type_to_u16(node.node_type)
             | (declaration_bit << 12)
+            | initializer_bit
+            | contract_bit
+            | (member_bits << NODE_CALLABLE_MEMBER_SHIFT)
             | ((node.visibility as u16) << NODE_VISIBILITY_SHIFT),
         name_rel_offset,
         name_off: name_off.off,

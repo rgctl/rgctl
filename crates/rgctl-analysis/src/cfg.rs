@@ -4,12 +4,14 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet};
 
+use crate::operands::OperandSpan;
+
 #[cfg(test)]
 #[path = "tests/procedural_revision_tests.rs"]
 mod revision_tests;
 
 /// Procedural lowering semantics. Bump when unchanged source must be reanalyzed.
-pub const CFG_SEMANTICS_VERSION: u32 = 14;
+pub const CFG_SEMANTICS_VERSION: u32 = 26;
 
 const fn cfg_revision_tag() -> [u8; 8] {
     let version = CFG_SEMANTICS_VERSION.to_le_bytes();
@@ -160,6 +162,7 @@ pub struct ControlFlowGraph {
     pub exits: Vec<BlockId>,
     /// Source-native invocation, formal and return operand roles.
     pub operands: crate::operands::FunctionOperands,
+    pub(crate) pointer_facts: crate::pointer_flow::PointerFacts,
     /// Typed locals + formals (name → bare type), populated at CFG build (not persisted).
     pub local_types: HashMap<String, String>,
     /// Successor lists keyed by block id (derived from [`Self::edges`], not serialized).
@@ -255,6 +258,64 @@ pub enum CfgEdgeType {
 }
 
 impl ControlFlowGraph {
+    /// Materialize a view with a distinct return destination for each invocation.
+    /// Targets are borrowed from a cache of independently lowered procedure graphs.
+    /// Each invocation's outgoing edge identifies its continuation.
+    pub(crate) fn link_invocations(
+        mut self,
+        invocations: &HashMap<BlockId, OperandSpan>,
+        targets: &HashMap<OperandSpan, Self>,
+    ) -> Self {
+        if invocations.is_empty() {
+            return self;
+        }
+
+        let edges = std::mem::take(&mut self.edges);
+        self.succ.clear();
+        self.pred.clear();
+        let mut next_block = self.blocks.keys().map(|id| id.0).max().unwrap_or(0) + 1;
+        for edge in edges {
+            let Some(target) = invocations
+                .get(&edge.from)
+                .and_then(|span| targets.get(span))
+            else {
+                self.add_edge(edge.from, edge.to, edge.edge_type);
+                continue;
+            };
+
+            // Keep the synthetic execution site distinct from the source statement
+            // that registered the deferred call.
+            if let Some(block) = self.blocks.get_mut(&edge.from) {
+                block.start_line = 0;
+                block.end_line = 0;
+                for statement in &mut block.statements {
+                    statement.line = 0;
+                }
+            }
+            let offset = next_block;
+            let callee_block = |id: BlockId| BlockId(offset + id.0);
+            for block in target.blocks.values() {
+                let mut block = block.clone();
+                block.id = callee_block(block.id);
+                next_block = next_block.max(block.id.0 + 1);
+                self.add_block(block);
+            }
+            for edge in &target.edges {
+                self.add_edge(
+                    callee_block(edge.from),
+                    callee_block(edge.to),
+                    edge.edge_type,
+                );
+            }
+            self.add_edge(edge.from, callee_block(target.entry), CfgEdgeType::Next);
+            for &exit in &target.exits {
+                self.add_edge(callee_block(exit), edge.to, edge.edge_type);
+            }
+        }
+        self.prune_unreachable_blocks();
+        self
+    }
+
     /// Validate persisted local anchors against the selected CFG revision.
     pub fn valid_local_operand_positions(&self) -> bool {
         let statement = |at: crate::operands::StatementRef| {
@@ -304,6 +365,7 @@ impl ControlFlowGraph {
             entry,
             exits: Vec::new(),
             operands: crate::operands::FunctionOperands::default(),
+            pointer_facts: Default::default(),
             local_types: HashMap::new(),
             succ: HashMap::new(),
             pred: HashMap::new(),
@@ -386,6 +448,9 @@ impl ControlFlowGraph {
         };
         self.operands.local_uses.retain(|u| retained(u.statement));
         self.operands.local_writes.retain(|w| retained(w.statement));
+        self.pointer_facts
+            .operations
+            .retain(|(at, _)| retained(*at));
         self.rebuild_adjacency();
     }
 
@@ -603,6 +668,7 @@ impl Serialize for ControlFlowGraph {
             entry: BlockId,
             exits: &'a [BlockId],
             operands: Option<&'a crate::operands::FunctionOperands>,
+            pointer_facts: Option<&'a crate::pointer_flow::PointerFacts>,
         }
         let operands = (self.operands.status != crate::operands::OperandStatus::NotBuilt)
             .then_some(&self.operands);
@@ -613,6 +679,10 @@ impl Serialize for ControlFlowGraph {
             entry: self.entry,
             exits: &self.exits,
             operands,
+            pointer_facts: self
+                .pointer_facts
+                .has_stores()
+                .then_some(&self.pointer_facts),
         }
         .serialize(serializer)
     }
@@ -632,6 +702,7 @@ impl<'de> Deserialize<'de> for ControlFlowGraph {
             entry: BlockId,
             exits: Vec<BlockId>,
             operands: Option<crate::operands::FunctionOperands>,
+            pointer_facts: Option<crate::pointer_flow::PointerFacts>,
         }
 
         let data = ControlFlowGraphData::deserialize(deserializer)?;
@@ -647,6 +718,7 @@ impl<'de> Deserialize<'de> for ControlFlowGraph {
             entry: data.entry,
             exits: data.exits,
             operands,
+            pointer_facts: data.pointer_facts.unwrap_or_default(),
             local_types: HashMap::new(),
             succ: HashMap::new(),
             pred: HashMap::new(),
@@ -654,6 +726,15 @@ impl<'de> Deserialize<'de> for ControlFlowGraph {
         if !cfg.valid_local_operand_positions() {
             return Err(serde::de::Error::custom(
                 "invalid local operand statement reference",
+            ));
+        }
+        if cfg.pointer_facts.operations.iter().any(|(at, _)| {
+            !cfg.blocks
+                .get(&at.block)
+                .is_some_and(|block| (at.index as usize) < block.statements.len())
+        }) {
+            return Err(serde::de::Error::custom(
+                "invalid pointer operation statement reference",
             ));
         }
         cfg.rebuild_adjacency();

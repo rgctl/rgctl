@@ -5,6 +5,8 @@ use crate::cfg::{
 };
 use crate::def_use::extract_def_use;
 use crate::language_profile::{function_kinds_for, parse_source};
+use crate::operands::OperandSpan;
+use crate::pointer_flow::{PointerOperation, PointerValue};
 use rgctl_error::{Error, Result};
 use rgctl_plugin_helpers::{ecmascript_function_symbol_name, extract_name_from_node};
 use smallvec::SmallVec;
@@ -19,6 +21,9 @@ mod predicate_tests;
 #[cfg(test)]
 #[path = "tests/formal_entry_tests.rs"]
 mod formal_entry_tests;
+
+#[path = "go_closure_capture.rs"]
+mod go_closure_capture;
 
 #[path = "local_operand_capture.rs"]
 mod local_operand_capture;
@@ -430,6 +435,16 @@ impl ParsedSourceFile {
         source: &[u8],
         function_name: &str,
     ) -> Result<ControlFlowGraph> {
+        let node = self.function_node_by_name(language, source, function_name)?;
+        build_cfg_from_function_node(language, node, source, function_name)
+    }
+
+    fn function_node_by_name(
+        &self,
+        language: &str,
+        source: &[u8],
+        function_name: &str,
+    ) -> Result<Node<'_>> {
         if self
             .locations_by_name
             .get(function_name)
@@ -440,12 +455,12 @@ impl ParsedSourceFile {
             )));
         }
         if let Some(loc) = self.locations.get(function_name)
-            && let Some(func_node) =
+            && let Some(node) =
                 seek_function_node(&self.tree, language, loc.start_byte, loc.end_byte)?
         {
-            return build_cfg_from_function_node(language, func_node, source, function_name);
+            return Ok(node);
         }
-        build_cfg_for_function_in_tree(language, &self.tree, source, function_name)
+        unique_function_node(language, &self.tree, source, function_name)
     }
 
     /// Build CFG for an overloaded / spanned function using `(start_line, end_line, name)`.
@@ -463,6 +478,82 @@ impl ParsedSourceFile {
             return build_cfg_from_function_node(language, func_node, source, function_name);
         }
         self.build_cfg(language, source, function_name)
+    }
+
+    /// Build the CFG used for PDG inspection, including source-proven Go capture reads.
+    pub fn build_pdg_inspection_cfg(
+        &self,
+        language: &str,
+        source: &[u8],
+        function_name: &str,
+        line_span: Option<(usize, usize)>,
+    ) -> Result<ControlFlowGraph> {
+        let node = match line_span
+            .and_then(|(start, end)| self.function_node_for_span(function_name, start, end))
+        {
+            Some(node) => node,
+            None => self.function_node_by_name(language, source, function_name)?,
+        };
+        build_cfg_from_function_node_inner(
+            language,
+            node,
+            source,
+            function_name,
+            true,
+            CfgView::PdgInspection,
+        )
+    }
+
+    /// Build a CFG view that includes the selected function's directly deferred closures.
+    /// Each target body is resolved within the cached source tree and lowered once.
+    pub fn build_linked_cfg(
+        &self,
+        language: &str,
+        source: &[u8],
+        function_name: &str,
+        line_span: Option<(usize, usize)>,
+    ) -> Result<ControlFlowGraph> {
+        let node = match line_span
+            .and_then(|(start, end)| self.function_node_for_span(function_name, start, end))
+        {
+            Some(node) => node,
+            None => self.function_node_by_name(language, source, function_name)?,
+        };
+        let mut invocations = HashMap::new();
+        let cfg = build_cfg_from_function_node_inner(
+            language,
+            node,
+            source,
+            function_name,
+            true,
+            CfgView::DeferredInvocations(&mut invocations),
+        )?;
+        invocations.retain(|block, _| cfg.blocks.contains_key(block));
+        let mut targets = HashMap::new();
+        for &span in invocations.values() {
+            let std::collections::hash_map::Entry::Vacant(entry) = targets.entry(span) else {
+                continue;
+            };
+            let node =
+                seek_function_node(&self.tree, language, span.start as usize, span.end as usize)?
+                    .filter(|node| {
+                        node.start_byte() == span.start as usize
+                            && node.end_byte() == span.end as usize
+                    })
+                    .ok_or_else(|| {
+                        Error::NotFound(format!("closure at {}..{}", span.start, span.end))
+                    })?;
+            let body = build_cfg_from_function_node_inner(
+                language,
+                node,
+                source,
+                "",
+                false,
+                CfgView::Procedure,
+            )?;
+            entry.insert(body);
+        }
+        Ok(cfg.link_invocations(&invocations, &targets))
     }
 
     /// Resolve the tree-sitter function node for `(start_line, end_line, name)`.
@@ -509,7 +600,14 @@ impl ParsedSourceFile {
                     loc.start_byte, loc.end_byte
                 ))
             })?;
-        build_cfg_from_function_node_inner(language, func_node, source, function_name, false)
+        build_cfg_from_function_node_inner(
+            language,
+            func_node,
+            source,
+            function_name,
+            false,
+            CfgView::Procedure,
+        )
     }
 
     /// Build CFG for a function matching `(start_line, end_line)`, skipping operand lowering.
@@ -528,6 +626,7 @@ impl ParsedSourceFile {
                 source,
                 function_name,
                 false,
+                CfgView::Procedure,
             );
         }
         self.build_cfg_without_operands(language, source, function_name)
@@ -548,7 +647,14 @@ impl ParsedSourceFile {
                     "function '{function_name}' not found at byte range {start_byte}..{end_byte}"
                 ))
             })?;
-        build_cfg_from_function_node_inner(language, func_node, source, function_name, false)
+        build_cfg_from_function_node_inner(
+            language,
+            func_node,
+            source,
+            function_name,
+            false,
+            CfgView::Procedure,
+        )
     }
 
     /// Build CFG by seeking the CST node covering `[start_byte, end_byte)`.
@@ -588,6 +694,10 @@ pub fn seek_function_node<'a>(
     if function_kinds.contains(&node.kind())
         || crate::language_profile::native_callable_literal(language, node.kind())
         || (language == "java" && rgctl_plugin_helpers::java::initialization_name(node).is_some())
+        || (language == "go"
+            && node.kind() == "var_spec"
+            && node.byte_range() == (start_byte..end_byte)
+            && node.child_by_field_name("value").is_some())
     {
         return Ok(Some(node));
     }
@@ -1048,7 +1158,20 @@ fn build_cfg_from_function_node(
     source: &[u8],
     function_name: &str,
 ) -> Result<ControlFlowGraph> {
-    build_cfg_from_function_node_inner(language, func_node, source, function_name, true)
+    build_cfg_from_function_node_inner(
+        language,
+        func_node,
+        source,
+        function_name,
+        true,
+        CfgView::Procedure,
+    )
+}
+
+enum CfgView<'a> {
+    Procedure,
+    DeferredInvocations(&'a mut HashMap<BlockId, OperandSpan>),
+    PdgInspection,
 }
 
 fn build_cfg_from_function_node_inner(
@@ -1057,7 +1180,25 @@ fn build_cfg_from_function_node_inner(
     source: &[u8],
     function_name: &str,
     capture_operands: bool,
+    view: CfgView<'_>,
 ) -> Result<ControlFlowGraph> {
+    if language == "go"
+        && func_node.kind() == "var_spec"
+        && let Some(value) = func_node.child_by_field_name("value")
+    {
+        let mut cfg = ControlFlowGraph::new();
+        if capture_operands {
+            cfg.operands =
+                crate::operands::lower_function_operands(language, func_node, value, source)?;
+        }
+        let mut builder = CfgBuilder::new(&mut cfg, language);
+        builder.visit_statement(value, source)?;
+        if builder.flow_active {
+            builder.cfg.exits.push(builder.current_block);
+        }
+        builder.cfg.prune_unreachable_blocks();
+        return Ok(cfg);
+    }
     if language == "java"
         && let Some(name) = rgctl_plugin_helpers::java::initialization_name(func_node)
         && name == function_name
@@ -1092,6 +1233,11 @@ fn build_cfg_from_function_node_inner(
         cfg.operands = crate::operands::lower_function_operands(language, func_node, body, source)?;
     }
     let mut builder = CfgBuilder::new(&mut cfg, language);
+    match view {
+        CfgView::Procedure => {}
+        CfgView::DeferredInvocations(invocations) => builder.invocations = Some(invocations),
+        CfgView::PdgInspection => builder.inspect_go_captures = language == "go",
+    }
     builder.seed_formal_definitions(func_node.start_position().row + 1)?;
     builder.build_function(func_node, source)?;
     Ok(cfg)
@@ -1113,6 +1259,8 @@ struct CfgBuilder<'a> {
     pending_breakable_label: Option<String>,
     /// Function-scoped `defer` stack (static approx; LIFO on return/panic).
     defer_stack: Vec<DeferredCall>,
+    /// Populated only when building a linked CFG for inspection.
+    invocations: Option<&'a mut HashMap<BlockId, OperandSpan>>,
     /// Enclosing `finally` bodies (Java/C#-style), LIFO on return/throw.
     finally_stack: Vec<Vec<DeferredCall>>,
     /// Catch entry blocks for enclosing tries (Exception edges from throw sites).
@@ -1144,6 +1292,8 @@ struct CfgBuilder<'a> {
     block_scope_entered: bool,
     /// Query-free native source/CFG links reused throughout one function build.
     operand_anchors: local_operand_capture::OperandAnchors,
+    capture_pointer_facts: bool,
+    inspect_go_captures: bool,
 }
 
 struct BreakableContext {
@@ -1159,6 +1309,7 @@ struct BreakableContext {
 struct DeferredCall {
     text: String,
     line: usize,
+    closure: Option<OperandSpan>,
 }
 
 impl<'a> CfgBuilder<'a> {
@@ -1175,6 +1326,7 @@ impl<'a> CfgBuilder<'a> {
             pending_fallthrough: false,
             pending_breakable_label: None,
             defer_stack: Vec::new(),
+            invocations: None,
             finally_stack: Vec::new(),
             try_catch_stack: Vec::new(),
             switch_implicit_fallthrough: false,
@@ -1191,6 +1343,8 @@ impl<'a> CfgBuilder<'a> {
             next_shadow_id: 1,
             block_scope_entered: false,
             operand_anchors,
+            capture_pointer_facts: false,
+            inspect_go_captures: false,
         }
     }
 
@@ -1301,6 +1455,10 @@ impl<'a> CfgBuilder<'a> {
                 line: func_node.start_position().row + 1,
                 message: "Function has no body".to_string(),
             })?;
+        self.capture_pointer_facts = self.language == "go"
+            && source
+                .get(body.byte_range())
+                .is_some_and(|body| body.contains(&b'&') && body.contains(&b'*'));
         if crate::language_profile::native_callable_literal(self.language, func_node.kind())
             && !is_block_like(body.kind())
         {
@@ -1320,6 +1478,13 @@ impl<'a> CfgBuilder<'a> {
         }
         self.cfg.prune_unreachable_blocks();
         self.cfg.contract_empty_blocks();
+        let facts = &mut self.cfg.pointer_facts;
+        if facts.has_stores() {
+            facts.address_taken.sort_unstable();
+            facts.address_taken.dedup();
+        } else {
+            *facts = Default::default();
+        }
         Ok(())
     }
 
@@ -1352,7 +1517,12 @@ impl<'a> CfgBuilder<'a> {
     fn add_statement(&mut self, node: Node, source: &[u8], kind: StatementKind) -> Result<()> {
         let line = node.start_position().row + 1;
         let text = node.utf8_text(source)?.trim().to_string();
-        let (mut defined_vars, mut used_vars) = extract_def_use(node, source);
+        let mut pointer_ops = SmallVec::<[PointerOperation; 1]>::new();
+        let (mut defined_vars, mut used_vars) = if self.capture_pointer_facts {
+            self.go_pointer_def_use(node, source, &mut pointer_ops)
+        } else {
+            extract_def_use(node, source)
+        };
         defined_vars.sort();
         used_vars.sort();
         self.capture_local_reads(node, &used_vars)?;
@@ -1364,6 +1534,18 @@ impl<'a> CfgBuilder<'a> {
             self.language == "go" && node.kind() == "short_var_declaration",
         );
         self.capture_local_writes(node, source, &defined_vars)?;
+        if !pointer_ops.is_empty() {
+            let at = self.operand_statement()?;
+            for mut op in pointer_ops {
+                if let PointerOperation::Assign { local, .. } = &mut op {
+                    let Some(scoped) = self.go_scoped_address(local) else {
+                        continue;
+                    };
+                    *local = scoped;
+                }
+                self.cfg.pointer_facts.operations.push((at, op));
+            }
+        }
         let stmt = Statement {
             kind,
             line,
@@ -1373,6 +1555,72 @@ impl<'a> CfgBuilder<'a> {
         };
         self.add_statement_to_current(stmt);
         Ok(())
+    }
+
+    fn go_pointer_def_use(
+        &mut self,
+        node: Node<'_>,
+        source: &[u8],
+        operations: &mut SmallVec<[PointerOperation; 1]>,
+    ) -> (SmallVec<[DefVar; 2]>, SmallVec<[String; 3]>) {
+        if matches!(node.kind(), "short_var_declaration" | "var_declaration")
+            || (node.kind() == "assignment_statement"
+                && node
+                    .child_by_field_name("operator")
+                    .is_some_and(|op| op.kind() == "="))
+        {
+            for (target, value) in crate::operands::local_write_sources(node) {
+                if let Some(pointer) = go_unary_identifier(target, "*", source) {
+                    operations.push(PointerOperation::Store(self.resolve_local(pointer)));
+                    continue;
+                }
+                let (Some(local), Some(value)) = (go_identifier(target, source), value) else {
+                    continue;
+                };
+                if local == "_" {
+                    continue;
+                }
+                let value = if let Some(target) = go_unary_identifier(value, "&", source) {
+                    self.go_scoped_address(target).map(PointerValue::Address)
+                } else {
+                    go_identifier(value, source)
+                        .map(|source| PointerValue::Copy(self.resolve_local(source)))
+                };
+                if let Some(value) = value {
+                    operations.push(PointerOperation::Assign {
+                        local: local.to_owned(),
+                        value,
+                    });
+                }
+            }
+        }
+        crate::def_use::extract_def_use_with(node, source, |part| {
+            if part.kind() == "func_literal" {
+                self.cfg.pointer_facts.has_nested_callable = true;
+            }
+            if let Some(name) = go_unary_identifier(part, "&", source) {
+                if let Some(local) = self.go_scoped_address(name) {
+                    self.cfg.pointer_facts.address_taken.push(local);
+                }
+                // Taking an address reads the location, never the prior value.
+                return false;
+            }
+            true
+        })
+    }
+
+    fn go_scoped_address(&self, name: &str) -> Option<String> {
+        self.scope_frames
+            .iter()
+            .rev()
+            .find_map(|frame| frame.get(name))
+            .cloned()
+            .or_else(|| {
+                self.cfg
+                    .local_types
+                    .contains_key(name)
+                    .then(|| name.to_owned())
+            })
     }
 
     fn add_statement_to_current(&mut self, stmt: Statement) {
@@ -2395,6 +2643,7 @@ impl<'a> CfgBuilder<'a> {
         let dispose = vec![DeferredCall {
             text: format!("{resource_name}.Dispose()"),
             line: resource_line,
+            closure: None,
         }];
         self.finally_stack.push(dispose.clone());
 
@@ -2439,6 +2688,7 @@ impl<'a> CfgBuilder<'a> {
         let exit_call = vec![DeferredCall {
             text: format!("Monitor.Exit({obj})"),
             line,
+            closure: None,
         }];
         self.finally_stack.push(exit_call.clone());
 
@@ -3874,6 +4124,9 @@ impl<'a> CfgBuilder<'a> {
             }
         }
 
+        if self.inspect_go_captures {
+            self.add_go_capture_reads(node, source)?;
+        }
         self.add_statement(node, source, StatementKind::Return)?;
         self.unwind_finallies(source)?;
         self.unwind_defers_to_exit(CfgEdgeType::Return);
@@ -3932,6 +4185,13 @@ impl<'a> CfgBuilder<'a> {
 
     fn visit_defer(&mut self, node: Node, source: &[u8]) -> Result<()> {
         self.add_statement(node, source, StatementKind::Expression)?;
+        let closure = if self.language == "go" && self.invocations.is_some() {
+            node.named_child(0)
+                .and_then(|call| call.child_by_field_name("function"))
+                .and_then(go_deferred_literal_span)
+        } else {
+            None
+        };
         let deferred = node
             .named_child(0)
             .and_then(|n| n.utf8_text(source).ok())
@@ -3948,6 +4208,7 @@ impl<'a> CfgBuilder<'a> {
         self.defer_stack.push(DeferredCall {
             text: deferred,
             line: node.start_position().row + 1,
+            closure,
         });
         Ok(())
     }
@@ -4017,6 +4278,7 @@ impl<'a> CfgBuilder<'a> {
         self.finally_stack.push(vec![DeferredCall {
             text: format!("{resource_name}.Dispose()"),
             line,
+            closure: None,
         }]);
         Ok(())
     }
@@ -4174,6 +4436,9 @@ impl<'a> CfgBuilder<'a> {
         let mut prev = self.current_block;
         for d in deferred {
             let b = self.new_block();
+            if let (Some(invocations), Some(closure)) = (&mut self.invocations, d.closure) {
+                invocations.insert(b, closure);
+            }
             self.cfg.add_edge(prev, b, CfgEdgeType::Next);
             self.current_block = b;
             self.add_statement_to_current(Statement {
@@ -5102,6 +5367,35 @@ impl<'a> CfgBuilder<'a> {
 
     /// Lower switch/select case bodies.
     fn visit_case_body(&mut self, case: Node, source: &[u8]) -> Result<()> {
+        if self.language != "go" || case.kind() != "communication_case" {
+            return self.lower_case_body(case, source);
+        }
+        self.push_scope_frame();
+        let result = self.lower_case_body(case, source);
+        self.pop_scope_frame();
+        result
+    }
+
+    fn lower_case_body(&mut self, case: Node, source: &[u8]) -> Result<()> {
+        if self.language == "go"
+            && case.kind() == "communication_case"
+            && let Some(communication) = case.child_by_field_name("communication")
+        {
+            // The selected send/receive is an executed statement before the
+            // case body. A receive can replace an existing local callable.
+            let declaration = communication
+                .children(&mut communication.walk())
+                .any(|n| n.kind() == ":=");
+            self.add_statement(
+                communication,
+                source,
+                if declaration {
+                    StatementKind::Declaration
+                } else {
+                    StatementKind::Expression
+                },
+            )?;
+        }
         if is_block_like(case.kind()) {
             self.visit_block(case, source)?;
             return Ok(());
@@ -5489,6 +5783,7 @@ fn snapshot_resource_closes(node: Node, source: &[u8]) -> Vec<DeferredCall> {
         .map(|(name, line)| DeferredCall {
             text: format!("{name}.close()"),
             line,
+            closure: None,
         })
         .collect()
 }
@@ -5516,6 +5811,7 @@ fn snapshot_block_stmts(node: Node, source: &[u8]) -> Vec<DeferredCall> {
                 out.push(DeferredCall {
                     text: t.trim().to_string(),
                     line: n.start_position().row + 1,
+                    closure: None,
                 });
             }
             continue;
@@ -5738,6 +6034,45 @@ fn is_block_like(kind: &str) -> bool {
             | "unsafe_block"
             | "subshell" // Bash `( … )`
     )
+}
+
+fn go_identifier<'s>(node: Node<'_>, source: &'s [u8]) -> Option<&'s str> {
+    let node = go_unparenthesize(node)?;
+    (node.kind() == "identifier")
+        .then(|| node.utf8_text(source).ok())
+        .flatten()
+}
+
+fn go_unary_identifier<'s>(node: Node<'_>, operator: &str, source: &'s [u8]) -> Option<&'s str> {
+    let node = go_unparenthesize(node)?;
+    if node.kind() != "unary_expression" || node.child_by_field_name("operator")?.kind() != operator
+    {
+        return None;
+    }
+    go_identifier(node.child_by_field_name("operand")?, source)
+}
+
+fn go_unparenthesize(mut node: Node<'_>) -> Option<Node<'_>> {
+    for _ in 0..AST_WALK_MAX_DEPTH {
+        if node.kind() != "parenthesized_expression" {
+            return Some(node);
+        }
+        node = node.named_child(0)?;
+    }
+    None
+}
+
+fn go_deferred_literal_span(mut callee: Node<'_>) -> Option<OperandSpan> {
+    while callee.kind() == "parenthesized_expression" {
+        callee = callee.named_child(0)?;
+    }
+    if callee.kind() != "func_literal" {
+        return None;
+    }
+    Some(OperandSpan {
+        start: callee.start_byte().try_into().ok()?,
+        end: callee.end_byte().try_into().ok()?,
+    })
 }
 
 fn function_body_node<'a>(func_node: Node<'a>, language: &str) -> Option<Node<'a>> {

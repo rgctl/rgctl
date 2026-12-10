@@ -521,13 +521,17 @@ if [[ "$RUN_TEST" -eq 1 ]]; then
   step "Tier 2 (ci): Core integration contracts (consolidated binaries)"
   cargo test --features "${FEATURES}" -p rgctl-extraction --test single_pass_complexity_parity
   cargo test --features "${FEATURES}" -p rgctl-test-suite --test algorithms -- \
-    taint_analysis:: community_audit:: centrality_audit:: incremental_performance_integration::
+    taint_analysis:: pdg_control_dependence:: community_audit:: centrality_audit:: incremental_performance_integration:: \
+    blast_radius::direct_callers_are_the_original_edges_inside_and_between_components
   cargo test --features "${FEATURES}" -p rgctl-test-suite --test metamorphic -- \
     metamorphic_correctness_qe::
   cargo test --features "${FEATURES}" -p rgctl-test-suite --test conformance -- \
-    expect_conformance::
+    expect_conformance:: go_cfg_analysis::go_cfg_deferred_ \
+    go_cfg_analysis::go_pdg_pointer_store go_taint::go_taint_pointer_store \
+    go_cfg_analysis::go_pdg_closure_capture \
+    tier1_language_acceptance::go::reflection_calls_follow_proven_value_and_method_identity
   cargo test --features "${FEATURES}" --test cli_contracts -- \
-    cli_output:: all_commands_sanity:: slicing::
+    cli_output:: all_commands_sanity:: slicing:: reachability_lifecycle::
   pass "Tier 2 unit & core integration tests passed"
 fi
 

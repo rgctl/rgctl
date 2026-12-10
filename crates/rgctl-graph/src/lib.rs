@@ -49,8 +49,9 @@ pub mod snapshot;
 pub mod snapshot_diff;
 /// Stable cross-snapshot node identity.
 pub mod stable_key;
-pub mod structural_sketch;
 /// Deterministic mmap structured query (`find` / `callers` / `relations` / `inventory`).
+pub mod structural_membership;
+pub mod structural_sketch;
 pub mod structured_query;
 /// Piece-table span splicing and Trust Ledger.
 pub mod writeback;

@@ -17,3 +17,6 @@ pub fn register(registry: &mut LanguageRegistry) {
 
 mod dispatch;
 mod semantics;
+
+/// Runtime invocation evidence for Go.
+pub mod reachability;
