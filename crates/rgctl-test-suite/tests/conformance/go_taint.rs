@@ -100,3 +100,27 @@ func Classify(v int) string {
     let cfg = build_cfg_for_function("go", code, "Classify").unwrap();
     assert!(cfg.blocks.len() >= 5, "switch should fan out blocks");
 }
+
+#[test]
+fn go_taint_pointer_store_keeps_only_the_paths_that_can_retain_input() {
+    for (redirect, tainted) in [("", false), ("if flag { ptr = &other }", true)] {
+        let source = format!(
+            r#"package handler
+func example(c *gin.Context, flag bool) {{
+    val := c.Param("id")
+    other := ""
+    ptr := &val
+    {redirect}
+    *ptr = "safe"
+    _ = other
+    db.Exec(val)
+}}
+"#
+        );
+        let cfg = build_cfg_for_function("go", &source, "example").expect("Go CFG");
+        let pdg = ProgramDependenceGraph::build(&cfg, source.as_bytes()).expect("Go PDG");
+        let mut analyzer = TaintAnalyzer::new(&pdg, &cfg);
+        analyzer.detect_patterns("go");
+        assert_eq!(!analyzer.vulnerable_flows().is_empty(), tainted, "{source}");
+    }
+}

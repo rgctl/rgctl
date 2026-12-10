@@ -217,10 +217,21 @@ pub fn extract_def_use(
     node: Node,
     source: &[u8],
 ) -> (SmallVec<[DefVar; 2]>, SmallVec<[String; 3]>) {
+    extract_def_use_with(node, source, |_| true)
+}
+
+pub(crate) fn extract_def_use_with<'tree>(
+    node: Node<'tree>,
+    source: &[u8],
+    mut visit: impl FnMut(Node<'tree>) -> bool,
+) -> (SmallVec<[DefVar; 2]>, SmallVec<[String; 3]>) {
     let mut defined = HashSet::new();
     let mut used = HashSet::new();
     let mut stack = vec![(node, false, 0usize)];
     while let Some((node, is_def_target, depth)) = stack.pop() {
+        if !visit(node) {
+            continue;
+        }
         collect_def_use_node(
             node,
             source,

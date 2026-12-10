@@ -3,7 +3,7 @@
 //! **Algorithm:** iterative gen/kill dataflow on the CFG worklist.
 //! **Complexity:** O(b · d) blocks × definition-set size; gen/kill built in O(total defs).
 
-use crate::cfg::{BasicBlock, BlockId, ControlFlowGraph};
+use crate::cfg::{BasicBlock, BlockId, ControlFlowGraph, DefVar};
 use crate::hash_maps::{FxHashMap, FxHashSet};
 use crate::pdg::ProgramDependenceGraph;
 use bit_set::BitSet;
@@ -132,12 +132,26 @@ pub fn compute_reaching_definitions(
     let mut catalog = DefCatalog::default();
     let mut block_local_defs: FxHashMap<BlockId, Vec<usize>> =
         FxHashMap::with_capacity_and_hasher(cfg.blocks.len(), Default::default());
+    let mut possible = BitSet::new();
 
+    let has_pointer_stores = cfg.pointer_facts.has_stores();
     for (&block_id, block) in &cfg.blocks {
         let mut local = Vec::new();
         for def in collect_block_definitions(block, pdg) {
+            let definite = !has_pointer_stores
+                || pdg.nodes[&def.pdg_node]
+                    .statement
+                    .defined_vars
+                    .iter()
+                    .any(|defined| match defined {
+                        DefVar::Local(name) => name == &def.variable,
+                        DefVar::Field { .. } => defined.defines_name(&def.variable),
+                    });
             let idx = catalog.push(def);
             local.push(idx);
+            if !definite {
+                possible.insert(idx);
+            }
         }
         block_local_defs.insert(block_id, local);
     }
@@ -158,7 +172,12 @@ pub fn compute_reaching_definitions(
         let mut defined_vars: FxHashSet<String> = FxHashSet::default();
         for &def_idx in local_defs.iter().rev() {
             let var = &catalog.defs[def_idx].variable;
-            if defined_vars.insert(var.clone()) {
+            let reaches_exit = if possible.contains(def_idx) {
+                !defined_vars.contains(var)
+            } else {
+                defined_vars.insert(var.clone())
+            };
+            if reaches_exit {
                 gen_b.insert(def_idx);
             }
         }

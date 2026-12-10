@@ -49,6 +49,7 @@ pub mod mro;
 pub mod node_lookup;
 pub mod operands;
 pub mod pdg;
+mod pointer_flow;
 pub mod policy;
 pub mod policy_diff;
 pub mod reachability;

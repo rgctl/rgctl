@@ -6,6 +6,7 @@ use crate::cfg::{
 use crate::def_use::extract_def_use;
 use crate::language_profile::{function_kinds_for, parse_source};
 use crate::operands::OperandSpan;
+use crate::pointer_flow::{PointerOperation, PointerValue};
 use rgctl_error::{Error, Result};
 use rgctl_plugin_helpers::{ecmascript_function_symbol_name, extract_name_from_node};
 use smallvec::SmallVec;
@@ -1226,6 +1227,7 @@ struct CfgBuilder<'a> {
     block_scope_entered: bool,
     /// Query-free native source/CFG links reused throughout one function build.
     operand_anchors: local_operand_capture::OperandAnchors,
+    capture_pointer_facts: bool,
 }
 
 struct BreakableContext {
@@ -1275,6 +1277,7 @@ impl<'a> CfgBuilder<'a> {
             next_shadow_id: 1,
             block_scope_entered: false,
             operand_anchors,
+            capture_pointer_facts: false,
         }
     }
 
@@ -1385,6 +1388,10 @@ impl<'a> CfgBuilder<'a> {
                 line: func_node.start_position().row + 1,
                 message: "Function has no body".to_string(),
             })?;
+        self.capture_pointer_facts = self.language == "go"
+            && source
+                .get(body.byte_range())
+                .is_some_and(|body| body.contains(&b'&') && body.contains(&b'*'));
         if crate::language_profile::native_callable_literal(self.language, func_node.kind())
             && !is_block_like(body.kind())
         {
@@ -1404,6 +1411,13 @@ impl<'a> CfgBuilder<'a> {
         }
         self.cfg.prune_unreachable_blocks();
         self.cfg.contract_empty_blocks();
+        let facts = &mut self.cfg.pointer_facts;
+        if facts.has_stores() {
+            facts.address_taken.sort_unstable();
+            facts.address_taken.dedup();
+        } else {
+            *facts = Default::default();
+        }
         Ok(())
     }
 
@@ -1436,7 +1450,12 @@ impl<'a> CfgBuilder<'a> {
     fn add_statement(&mut self, node: Node, source: &[u8], kind: StatementKind) -> Result<()> {
         let line = node.start_position().row + 1;
         let text = node.utf8_text(source)?.trim().to_string();
-        let (mut defined_vars, mut used_vars) = extract_def_use(node, source);
+        let mut pointer_ops = SmallVec::<[PointerOperation; 1]>::new();
+        let (mut defined_vars, mut used_vars) = if self.capture_pointer_facts {
+            self.go_pointer_def_use(node, source, &mut pointer_ops)
+        } else {
+            extract_def_use(node, source)
+        };
         defined_vars.sort();
         used_vars.sort();
         self.capture_local_reads(node, &used_vars)?;
@@ -1448,6 +1467,18 @@ impl<'a> CfgBuilder<'a> {
             self.language == "go" && node.kind() == "short_var_declaration",
         );
         self.capture_local_writes(node, source, &defined_vars)?;
+        if !pointer_ops.is_empty() {
+            let at = self.operand_statement()?;
+            for mut op in pointer_ops {
+                if let PointerOperation::Assign { local, .. } = &mut op {
+                    let Some(scoped) = self.go_scoped_address(local) else {
+                        continue;
+                    };
+                    *local = scoped;
+                }
+                self.cfg.pointer_facts.operations.push((at, op));
+            }
+        }
         let stmt = Statement {
             kind,
             line,
@@ -1457,6 +1488,72 @@ impl<'a> CfgBuilder<'a> {
         };
         self.add_statement_to_current(stmt);
         Ok(())
+    }
+
+    fn go_pointer_def_use(
+        &mut self,
+        node: Node<'_>,
+        source: &[u8],
+        operations: &mut SmallVec<[PointerOperation; 1]>,
+    ) -> (SmallVec<[DefVar; 2]>, SmallVec<[String; 3]>) {
+        if matches!(node.kind(), "short_var_declaration" | "var_declaration")
+            || (node.kind() == "assignment_statement"
+                && node
+                    .child_by_field_name("operator")
+                    .is_some_and(|op| op.kind() == "="))
+        {
+            for (target, value) in crate::operands::local_write_sources(node) {
+                if let Some(pointer) = go_unary_identifier(target, "*", source) {
+                    operations.push(PointerOperation::Store(self.resolve_local(pointer)));
+                    continue;
+                }
+                let (Some(local), Some(value)) = (go_identifier(target, source), value) else {
+                    continue;
+                };
+                if local == "_" {
+                    continue;
+                }
+                let value = if let Some(target) = go_unary_identifier(value, "&", source) {
+                    self.go_scoped_address(target).map(PointerValue::Address)
+                } else {
+                    go_identifier(value, source)
+                        .map(|source| PointerValue::Copy(self.resolve_local(source)))
+                };
+                if let Some(value) = value {
+                    operations.push(PointerOperation::Assign {
+                        local: local.to_owned(),
+                        value,
+                    });
+                }
+            }
+        }
+        crate::def_use::extract_def_use_with(node, source, |part| {
+            if part.kind() == "func_literal" {
+                self.cfg.pointer_facts.has_nested_callable = true;
+            }
+            if let Some(name) = go_unary_identifier(part, "&", source) {
+                if let Some(local) = self.go_scoped_address(name) {
+                    self.cfg.pointer_facts.address_taken.push(local);
+                }
+                // Taking an address reads the location, never the prior value.
+                return false;
+            }
+            true
+        })
+    }
+
+    fn go_scoped_address(&self, name: &str) -> Option<String> {
+        self.scope_frames
+            .iter()
+            .rev()
+            .find_map(|frame| frame.get(name))
+            .cloned()
+            .or_else(|| {
+                self.cfg
+                    .local_types
+                    .contains_key(name)
+                    .then(|| name.to_owned())
+            })
     }
 
     fn add_statement_to_current(&mut self, stmt: Statement) {
@@ -5867,6 +5964,32 @@ fn is_block_like(kind: &str) -> bool {
             | "unsafe_block"
             | "subshell" // Bash `( … )`
     )
+}
+
+fn go_identifier<'s>(node: Node<'_>, source: &'s [u8]) -> Option<&'s str> {
+    let node = go_unparenthesize(node)?;
+    (node.kind() == "identifier")
+        .then(|| node.utf8_text(source).ok())
+        .flatten()
+}
+
+fn go_unary_identifier<'s>(node: Node<'_>, operator: &str, source: &'s [u8]) -> Option<&'s str> {
+    let node = go_unparenthesize(node)?;
+    if node.kind() != "unary_expression" || node.child_by_field_name("operator")?.kind() != operator
+    {
+        return None;
+    }
+    go_identifier(node.child_by_field_name("operand")?, source)
+}
+
+fn go_unparenthesize(mut node: Node<'_>) -> Option<Node<'_>> {
+    for _ in 0..AST_WALK_MAX_DEPTH {
+        if node.kind() != "parenthesized_expression" {
+            return Some(node);
+        }
+        node = node.named_child(0)?;
+    }
+    None
 }
 
 fn go_deferred_literal_span(mut callee: Node<'_>) -> Option<OperandSpan> {
