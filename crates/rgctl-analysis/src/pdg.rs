@@ -332,6 +332,7 @@ impl ProgramDependenceGraph {
 
     fn build_data_dependencies(&mut self, cfg: &ControlFlowGraph, reaching: &ReachingDefs) {
         for block in cfg.blocks.values() {
+            let mut last_definition = FxHashMap::default();
             let stmt_count = self
                 .block_nodes
                 .get(&block.id)
@@ -353,8 +354,12 @@ impl ProgramDependenceGraph {
                     .unwrap_or_default();
 
                 for var in &used_vars {
-                    for def in reaching.in_definitions_for_var(block.id, var) {
-                        self.push_data_dep(def.pdg_node, use_id, var, DataDepType::Flow);
+                    if let Some(&def_id) = last_definition.get(var.as_str()) {
+                        self.push_data_dep(def_id, use_id, var, DataDepType::Flow);
+                    } else {
+                        for def in reaching.in_definitions_for_var(block.id, var) {
+                            self.push_data_dep(def.pdg_node, use_id, var, DataDepType::Flow);
+                        }
                     }
 
                     for def_idx in 0..idx {
@@ -368,12 +373,21 @@ impl ProgramDependenceGraph {
                         let Some(def_node) = self.nodes.get(&def_id) else {
                             continue;
                         };
-                        if def_node.defined_vars.contains(var) {
-                            self.push_data_dep(def_id, use_id, var, DataDepType::Flow);
-                        } else if def_node.used_vars.contains(var) {
+                        if !def_node.defined_vars.contains(var) && def_node.used_vars.contains(var)
+                        {
                             self.push_data_dep(def_id, use_id, var, DataDepType::Anti);
                         }
                     }
+                }
+                // Read before writing so a compound assignment sees the previous definition.
+                for def in &block.statements[idx].defined_vars {
+                    let name = match def {
+                        crate::cfg::DefVar::Local(name) => {
+                            std::borrow::Cow::Borrowed(name.as_str())
+                        }
+                        crate::cfg::DefVar::Field { .. } => std::borrow::Cow::Owned(def.name()),
+                    };
+                    last_definition.insert(name, use_id);
                 }
             }
 
