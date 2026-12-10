@@ -777,3 +777,48 @@ fn empty_interface_membership_is_projected_without_storing_pairs() {
         )));
     }
 }
+
+#[test]
+fn incremental_go_selector_context_ignores_unrelated_comment_tokens() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    for dir in ["api", "impls", "unrelated"] {
+        std::fs::create_dir(root.join(dir)).unwrap();
+    }
+    std::fs::write(
+        root.join("go.mod"),
+        "module example.org/narrow\n\ngo 1.23\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("api/api.go"),
+        "package api\ntype Contract interface{Missing()}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("impls/worker.go"),
+        "package impls\ntype Worker struct{}\nfunc (Worker) Run() {}\n",
+    )
+    .unwrap();
+    let unrelated = "package unrelated\ntype Other interface{Close()}\ntype Local struct{}\nfunc (Local) Close() {}\n";
+    std::fs::write(root.join("unrelated/other.go"), unrelated).unwrap();
+    discover_lifecycle(root, &[]);
+    std::fs::write(
+        root.join("api/api.go"),
+        "package api\n// Close describes an unrelated operation.\ntype Contract interface{Run()}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("unrelated/other.go"),
+        format!("{unrelated}func Unexpected() {{}}\n"),
+    )
+    .unwrap();
+    discover_lifecycle(root, &["--files", "api/api.go"]);
+    let view = View::load(&root.join(".rgctl").join(rgctl_graph::SNAPSHOT_FILE));
+    assert!(view.implements("Worker", "Contract"));
+    assert_eq!(
+        view.endpoint("Unexpected", true),
+        None,
+        "an unrelated file was selected for extraction"
+    );
+}
