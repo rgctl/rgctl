@@ -9,6 +9,9 @@ use std::{
 };
 use tree_sitter::Node;
 
+#[path = "reflection.rs"]
+mod reflection;
+
 // Go compares struct tags by their unquoted byte sequence.
 fn tag_bytes(literal: &str) -> Option<Vec<u8>> {
     if let Some(raw) = literal.strip_prefix('`').and_then(|s| s.strip_suffix('`')) {
