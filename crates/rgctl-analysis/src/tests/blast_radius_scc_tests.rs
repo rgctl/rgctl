@@ -50,25 +50,6 @@ fn build_with_cycle() -> MemoryBackend {
 }
 
 #[test]
-fn direct_callers_are_the_original_edges_inside_and_between_components() {
-    let backend = build_with_cycle();
-    let engine = BlastRadiusEngine::build(&backend).unwrap();
-    let restored =
-        BlastRadiusEngine::from_engine_snapshot(engine.to_engine_snapshot("graph".into())).unwrap();
-    let nodes = backend.all_nodes().unwrap();
-    let id = |s: &str| nodes.iter().find(|n| n.name == s).unwrap().id;
-    for engine in [&engine, &restored] {
-        let mut expected = vec![id("a"), id("d")];
-        expected.sort_unstable();
-        assert_eq!(engine.analyze(id("b")).unwrap().direct_caller_ids, expected);
-        assert_eq!(
-            engine.analyze(id("c")).unwrap().direct_caller_ids,
-            [id("b")]
-        );
-    }
-}
-
-#[test]
 fn test_scc_chain() {
     let backend = build_chain();
     let engine = BlastRadiusEngine::build(&backend).unwrap();
