@@ -4206,6 +4206,12 @@ pub(crate) fn build_node_from_symbol(
             name_token_len,
             name_span_overflow,
         );
+    if let Some(parents) = symbol.structural_contract_parents {
+        node.properties.insert(
+            "structural_contract_parents".to_owned(),
+            parents.to_string(),
+        );
+    }
     if let Some(kind) = symbol.callable_member_kind {
         node = node.with_callable_member_kind(kind);
     }

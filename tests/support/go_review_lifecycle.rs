@@ -721,3 +721,59 @@ fn synthesized_go_snapshots_keep_separate_resolution_contexts_across_updates() {
         );
     }
 }
+
+#[test]
+fn empty_interface_membership_is_projected_without_storing_pairs() {
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    std::fs::write(
+        root.join("main.go"),
+        "package demo\ntype Marker interface{}\ntype Embedded interface{Marker}\ntype Numeric interface{~int}\ntype Worker struct{}\ntype Backup struct{}\n",
+    ).unwrap();
+    discover_lifecycle(root, &[]);
+    let view = View::load(&root.join(".rgctl").join(rgctl_graph::SNAPSHOT_FILE));
+    let worker = view.endpoint("Worker", false).unwrap();
+    let marker = view.endpoint("Marker", false).unwrap();
+    let embedded = view.endpoint("Embedded", false).unwrap();
+
+    for (symbol, direction, side, expected) in [
+        ("Worker", "out", "target", ["Embedded", "Marker"]),
+        ("Marker", "in", "source", ["Backup", "Worker"]),
+        ("Embedded", "in", "source", ["Backup", "Worker"]),
+    ] {
+        let result = super::super::command_output(
+            std::process::Command::new(env!("CARGO_BIN_EXE_rgctl"))
+                .current_dir(root)
+                .args([
+                    "-f",
+                    "json",
+                    "relations",
+                    symbol,
+                    "--edge",
+                    "implements",
+                    "--direction",
+                    direction,
+                ]),
+        );
+        let json: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        let actual: std::collections::BTreeSet<_> = json["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|edge| edge[side]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            actual,
+            expected.into_iter().collect(),
+            "{symbol} {direction}"
+        );
+    }
+
+    for contract in [marker, embedded] {
+        assert!(!view.edges.contains(&(
+            worker,
+            contract,
+            rgctl_graph::schema::EdgeType::Implements
+        )));
+    }
+}

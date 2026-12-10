@@ -1190,6 +1190,40 @@ impl<'a> StructuredQuery<'a> {
         self.relations_seedless(edge, direction, from_type, to_type, filters)
     }
 
+    fn project_symbolic_membership(
+        &self,
+        from: Uuid,
+        to: Uuid,
+        incoming: bool,
+        from_type: Option<NodeType>,
+        to_type: Option<NodeType>,
+        filters: &QueryFilters,
+    ) -> Result<Option<EdgeRow>> {
+        let (Some(source), Some(target)) = (self.store.get_node(from)?, self.store.get_node(to)?)
+        else {
+            return Ok(None);
+        };
+        if from_type.is_some_and(|kind| source.node_type != kind)
+            || to_type.is_some_and(|kind| target.node_type != kind)
+            || !Self::edge_scope_ok(
+                &source,
+                &target,
+                filters.scope.as_deref(),
+                filters.scope_mode,
+            )
+        {
+            return Ok(None);
+        }
+        Ok(Some(EdgeRow {
+            source: Self::project(&source),
+            edge: edge_type_cli(EdgeType::Implements),
+            direction: if incoming { "in" } else { "out" }.into(),
+            target: Self::project(&target),
+            hops: Some(1),
+            occurrences: 1,
+        }))
+    }
+
     fn relations_seedless(
         &self,
         edge: EdgeType,
@@ -1243,6 +1277,24 @@ impl<'a> StructuredQuery<'a> {
                 });
             Ok(())
         })?;
+        if edge == EdgeType::Implements {
+            let symbolic = crate::structural_membership::SymbolicMembership::build(self.store)?;
+            let incoming = matches!(direction, RelationDirection::In);
+            symbolic.visit(None, None, |from, to| {
+                let key = if incoming { (to, from) } else { (from, to) };
+                if let std::collections::hash_map::Entry::Vacant(entry) = agg.entry(key)
+                    && let Some(mut row) = self.project_symbolic_membership(
+                        from, to, incoming, from_type, to_type, filters,
+                    )?
+                {
+                    if incoming {
+                        std::mem::swap(&mut row.source, &mut row.target);
+                    }
+                    entry.insert(row);
+                }
+                Ok(())
+            })?;
+        }
         let total = agg.len();
         let limit = filters.limit.unwrap_or(usize::MAX);
         let mut edges: Vec<EdgeRow> = agg.into_values().collect();
@@ -1453,6 +1505,29 @@ impl<'a> StructuredQuery<'a> {
             }
         }
 
+        if edge == EdgeType::Implements {
+            let symbolic = crate::structural_membership::SymbolicMembership::build(self.store)?;
+            for incoming in [false, true] {
+                if (incoming && matches!(direction, RelationDirection::Out))
+                    || (!incoming && matches!(direction, RelationDirection::In))
+                {
+                    continue;
+                }
+                let from = (!incoming).then_some(seed.id);
+                let to = incoming.then_some(seed.id);
+                symbolic.visit(from, to, |from, to| {
+                    let key = (from, to, incoming);
+                    if let std::collections::hash_map::Entry::Vacant(entry) = agg.entry(key)
+                        && let Some(row) = self.project_symbolic_membership(
+                            from, to, incoming, from_type, to_type, filters,
+                        )?
+                    {
+                        entry.insert(row);
+                    }
+                    Ok(())
+                })?;
+            }
+        }
         let total = agg.len();
         let limit = filters.limit.unwrap_or(usize::MAX);
         let mut rows: Vec<EdgeRow> = agg.into_values().collect();

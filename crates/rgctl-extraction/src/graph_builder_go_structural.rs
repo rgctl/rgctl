@@ -8,7 +8,6 @@ use uuid::Uuid;
 #[derive(Default)]
 pub(super) struct GoStructural {
     go_alias_contracts: HashMap<Uuid, Box<str>>,
-    go_empty_embeddings: HashMap<Uuid, usize>,
     go_conditional_types: HashSet<Uuid>,
     go_build_aliases: HashMap<Box<str>, Vec<Box<str>>>,
     go_conditional_methods: HashMap<Uuid, usize>,
@@ -31,11 +30,6 @@ impl GoStructural {
     /// Additional structural signature when the declaring package resolves a Go alias.
     pub(super) fn add_alias_contract(&mut self, id: Uuid, identity: Box<str>) {
         self.go_alias_contracts.insert(id, identity);
-    }
-
-    /// Number of named interface embeddings to resolve before treating this basic interface as universal.
-    pub(super) fn add_empty_interface(&mut self, id: Uuid, embeddings: usize) {
-        self.go_empty_embeddings.insert(id, embeddings);
     }
 
     /// This source declaration is one of several build alternatives for a package type.
@@ -204,46 +198,11 @@ impl GoStructural {
             if interface {
                 index.interfaces.push(id);
             } else {
-                index.owners.push(id);
                 for name in methods.members.keys() {
                     index.by_name.entry(name.clone()).or_default().push(id);
                 }
             }
             index.sets.insert(id, methods);
-        }
-        index.owners.sort_unstable();
-        let mut children = HashMap::<Uuid, Vec<Uuid>>::default();
-        let mut remaining = HashMap::default();
-        let mut ready = Vec::new();
-        for (&id, &expected) in &self.go_empty_embeddings {
-            if expected == 0 {
-                ready.push(id);
-            } else {
-                let bases: Vec<_> = resolver
-                    .bases(id)
-                    .iter()
-                    .filter(|(_, k)| matches!(k, HeritageKind::Interface | HeritageKind::Embedding))
-                    .collect();
-                if bases.len() == expected {
-                    remaining.insert(id, expected);
-                    for &(base, _) in bases {
-                        children.entry(base).or_default().push(id);
-                    }
-                }
-            }
-        }
-        while let Some(id) = ready.pop() {
-            if !index.universal.insert(id) {
-                continue;
-            }
-            for child in children.get(&id).into_iter().flatten() {
-                if let Some(count) = remaining.get_mut(child) {
-                    *count -= 1;
-                    if *count == 0 {
-                        ready.push(*child);
-                    }
-                }
-            }
         }
         index.interfaces.sort_unstable();
         for owners in index.by_name.values_mut() {
@@ -260,8 +219,6 @@ pub struct GoMethodSets {
     sets: HashMap<Uuid, MethodSet>,
     by_name: HashMap<Selector, Vec<Uuid>>,
     interfaces: Vec<Uuid>,
-    owners: Vec<Uuid>,
-    universal: HashSet<Uuid>,
 }
 impl GoMethodSets {
     /// Interface declarations in deterministic source-ID order.
@@ -270,9 +227,6 @@ impl GoMethodSets {
     }
     /// Concrete owners providing at least the rarest required selector.
     pub fn candidates(&self, interface: Uuid) -> &[Uuid] {
-        if self.universal.contains(&interface) {
-            return &self.owners;
-        }
         let Some(required) = self.sets.get(&interface) else {
             return &[];
         };
