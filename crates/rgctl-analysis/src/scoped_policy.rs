@@ -136,8 +136,18 @@ pub fn scope_entity_ids(
     store: &SnapshotNodeStore,
     scope_keys: &[rgctl_graph::stable_key::StableNodeKey],
 ) -> Result<Vec<Uuid>> {
+    scope_entity_ids_with_roots(store, scope_keys, &[])
+}
+
+/// Resolve scoped entity UUIDs on a snapshot from stable keys, stripping any matching
+/// checkout/worktree root prefix before hashing [`StableNodeKey`].
+pub fn scope_entity_ids_with_roots(
+    store: &SnapshotNodeStore,
+    scope_keys: &[rgctl_graph::stable_key::StableNodeKey],
+    root_prefixes: &[&str],
+) -> Result<Vec<Uuid>> {
     use rgctl_graph::schema::NodeType;
-    use rgctl_graph::stable_key::{node_row_ref, stable_key_from_row};
+    use rgctl_graph::stable_key::{node_row_ref, stable_key_from_row_with_roots};
 
     let col = store.columnar().ok_or_else(|| {
         rgctl_error::Error::GraphError("scoped policy requires columnar snapshot".into())
@@ -149,7 +159,7 @@ pub fn scope_entity_ids(
         if row.node_type != NodeType::Function {
             continue;
         }
-        let key = stable_key_from_row(col, idx)?;
+        let key = stable_key_from_row_with_roots(col, idx, root_prefixes)?;
         if key_set.contains(&key) {
             ids.push(row.id);
         }
