@@ -1,4 +1,4 @@
-# Unreleased (post v0.4.31)
+# Unreleased (post v0.4.32)
 
 <!-- Add bullets here during development; move to docs/releases/v0.4.x.md at tag time. -->
 
