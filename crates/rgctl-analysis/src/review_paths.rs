@@ -5,7 +5,8 @@ use rgctl_graph::schema::{EdgeType, NodeType};
 use rgctl_graph::snapshot::SnapshotNodeStore;
 use rgctl_graph::snapshot_diff::{EdgeDeltaEvent, EdgeDeltaKind, NodeDeltaEvent, NodeDeltaKind};
 use rgctl_graph::stable_key::{
-    StableNodeKey, node_row_ref, node_scope_path_at, stable_key_from_row,
+    StableNodeKey, infer_pair_root_prefixes, node_row_ref, node_scope_path_at,
+    stable_key_from_row_with_roots, strip_any_root_prefix,
 };
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -216,7 +217,7 @@ struct SideGraph {
 }
 
 impl SideGraph {
-    fn from_store(store: &SnapshotNodeStore) -> Result<Self> {
+    fn from_store(store: &SnapshotNodeStore, root_prefixes: &[&str]) -> Result<Self> {
         let col = store.columnar().ok_or_else(|| {
             Error::GraphError("review paths requires columnar v2 snapshots".into())
         })?;
@@ -227,8 +228,15 @@ impl SideGraph {
             if row.node_type != NodeType::Function {
                 continue;
             }
-            let key = stable_key_from_row(col, idx)?;
-            let file = node_scope_path_at(col, idx)?.map(|s| s.to_string());
+            let key = stable_key_from_row_with_roots(col, idx, root_prefixes)?;
+            let file = node_scope_path_at(col, idx)?.map(|s| {
+                if root_prefixes.is_empty() {
+                    s.to_string()
+                } else {
+                    let norm = rgctl_graph::normalize_path_str(s);
+                    strip_any_root_prefix(norm.as_ref(), root_prefixes).to_string()
+                }
+            });
             let name = store
                 .get_node(row.id)?
                 .map(|n| n.name.to_string())
@@ -680,6 +688,9 @@ fn is_code_path(path: &str) -> bool {
 }
 
 /// Build the full `review paths` report from open snapshots and precomputed scope inputs.
+///
+/// Automatically infers mismatched checkout/worktree root prefixes between `base_store` and
+/// `head_store` so cross-worktree comparisons match symbols under a single [`StableNodeKey`].
 pub fn build_review_paths_report(
     base_store: &SnapshotNodeStore,
     head_store: &SnapshotNodeStore,
@@ -689,8 +700,44 @@ pub fn build_review_paths_report(
     files_in_scope: &[String],
     options: &ReviewPathsOptions,
 ) -> Result<ReviewPathsReport> {
-    let base = SideGraph::from_store(base_store)?;
-    let head = SideGraph::from_store(head_store)?;
+    let base_col = base_store
+        .columnar()
+        .ok_or_else(|| Error::GraphError("review paths requires columnar v2 snapshots".into()))?;
+    let head_col = head_store
+        .columnar()
+        .ok_or_else(|| Error::GraphError("review paths requires columnar v2 snapshots".into()))?;
+    let (base_roots, head_roots) = infer_pair_root_prefixes(base_col, head_col)?;
+    let base_refs: Vec<&str> = base_roots.iter().map(String::as_str).collect();
+    let head_refs: Vec<&str> = head_roots.iter().map(String::as_str).collect();
+    build_review_paths_report_with_roots(
+        base_store,
+        head_store,
+        &base_refs,
+        &head_refs,
+        hunk_seeds,
+        edge_events,
+        node_events,
+        files_in_scope,
+        options,
+    )
+}
+
+/// Build the full `review paths` report with explicit checkout/worktree root prefixes to strip
+/// when computing [`StableNodeKey`]s and display paths on each side.
+#[allow(clippy::too_many_arguments)]
+pub fn build_review_paths_report_with_roots(
+    base_store: &SnapshotNodeStore,
+    head_store: &SnapshotNodeStore,
+    base_roots: &[&str],
+    head_roots: &[&str],
+    hunk_seeds: &[StableNodeKey],
+    edge_events: &[EdgeDeltaEvent],
+    node_events: &[NodeDeltaEvent],
+    files_in_scope: &[String],
+    options: &ReviewPathsOptions,
+) -> Result<ReviewPathsReport> {
+    let base = SideGraph::from_store(base_store, base_roots)?;
+    let head = SideGraph::from_store(head_store, head_roots)?;
 
     if let Some(filter) = options.symbol_filter.as_deref() {
         match resolve_symbol_filter(filter, &base, &head)? {

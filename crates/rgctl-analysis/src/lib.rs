@@ -240,7 +240,7 @@ pub use review_paths::{
     AmbiguousCandidate, CallEdgeCounts, ChangeSummary, DEFAULT_DOWNSTREAM_DEPTH,
     DEFAULT_FANOUT_CAP, DEFAULT_MAX_NEIGHBOR_NODES, DEFAULT_MAX_SYMBOLS, DEFAULT_UPSTREAM_DEPTH,
     PathDelta, ReviewPathsOptions, ReviewPathsReport, SideLocation, SymbolPathReport,
-    TruncationFlags, UnscoredFile, build_review_paths_report,
+    TruncationFlags, UnscoredFile, build_review_paths_report, build_review_paths_report_with_roots,
 };
 pub use scip_overlay::{
     ScipOverlayStats, apply_scip_index, apply_scip_overlay, load_scip_index, normalize_path,
@@ -248,7 +248,7 @@ pub use scip_overlay::{
 };
 pub use scoped_policy::{
     build_pr_check_centrality, collect_upstream_call_closure, hydrate_subset,
-    load_centrality_cache, scope_entity_ids,
+    load_centrality_cache, scope_entity_ids, scope_entity_ids_with_roots,
 };
 pub use semantic_code_daemon::{
     CODE_DAEMON_MAX_SEQ_LEN, CODE_DAEMON_MODEL_ID, CODE_DAEMON_MRL_DIMS, CODE_DAEMON_NATIVE_DIMS,
