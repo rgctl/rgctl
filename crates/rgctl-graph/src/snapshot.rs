@@ -61,6 +61,17 @@ impl PreparedGraphSnapshot {
                 .entry(node.name.to_string())
                 .or_default()
                 .push(node.id);
+            if matches!(node.node_type, NodeType::Import | NodeType::Module)
+                && let Some(qualified) = node
+                    .qualified_name
+                    .as_deref()
+                    .filter(|q| *q != node.name.as_str())
+            {
+                name_index
+                    .entry(qualified.to_owned())
+                    .or_default()
+                    .push(node.id);
+            }
             type_index.entry(node.node_type).or_default().push(node.id);
         }
 
@@ -506,7 +517,6 @@ fn parse_v1_payload(mmap: &[u8]) -> Result<PreparedGraphSnapshot> {
 fn serde_err(e: bincode::Error) -> Error {
     Error::SerdeError(format!("graph snapshot: {e}"))
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

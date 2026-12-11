@@ -1,5 +1,5 @@
 {
-  "grammar": "tree-sitter-kotlin-ng@1.1.0",
+  "grammar": "tree-sitter-kotlin-ng@1.1.0+rgctl.1",
   "handlers": {
     "annotated_expression": "AstSkeleton",
     "annotated_lambda": "AstSkeleton",

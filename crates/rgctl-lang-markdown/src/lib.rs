@@ -24,3 +24,5 @@ pub fn register(registry: &mut LanguageRegistry) {
         MarkdownPlugin::new().expect("init MarkdownPlugin"),
     ));
 }
+
+mod semantics;

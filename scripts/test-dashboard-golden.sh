@@ -37,12 +37,12 @@ log "building dashboard bundle (scripts/build-dashboard.sh)"
 log "release build"
 cargo build --release
 
-log "tiny-fixture bundle gate (tests/dashboard_bundle.rs)"
-cargo test --release --test dashboard_bundle -- --nocapture
+log "tiny-fixture bundle gate (tests/cli_contracts/dashboard_bundle.rs)"
+cargo test --release --test cli_contracts dashboard_bundle:: -- --nocapture
 
 if [[ -d "$GOLDEN" ]]; then
   log "gbuilder golden gate: $GOLDEN"
-  cargo test --release --test dashboard_gbuilder -- --nocapture
+  cargo test --release --test cli_contracts dashboard_gbuilder:: -- --nocapture
   log "preview: cd $GOLDEN/.rgctl/dashboard && python3 -m http.server 8765"
 else
   log "skip: golden repo not found at $GOLDEN (set RGCTL_DASHBOARD_GOLDEN_REPO)"

@@ -157,9 +157,18 @@ impl CppPlugin {
         symbols: &[Symbol],
     ) -> Result<Vec<Relation>> {
         let mut relations = Vec::new();
-        walk_cpp_calls(root, source, file_path, symbols, &mut relations, None);
+        let owners = crate::semantics::FunctionOwners::new(symbols);
+        walk_cpp_calls(
+            root,
+            source,
+            file_path,
+            symbols,
+            &owners,
+            &mut relations,
+            None,
+        );
         self.extract_inheritance(root, source, file_path, &mut relations)?;
-        self.extract_instantiations(root, source, file_path, symbols, &mut relations)?;
+        self.extract_instantiations(root, source, file_path, symbols, &owners, &mut relations)?;
         Ok(relations)
     }
 
@@ -173,9 +182,9 @@ impl CppPlugin {
         initial_scope: Option<String>,
     ) -> Result<()> {
         const MAX_DEPTH: usize = 2048;
-        let mut stack = vec![(root, 0usize, initial_scope)];
+        let mut stack = vec![(root, 0usize, initial_scope, None::<std::rc::Rc<str>>)];
 
-        while let Some((node, depth, scope)) = stack.pop() {
+        while let Some((node, depth, scope, import_owner)) = stack.pop() {
             if depth > MAX_DEPTH {
                 tracing::warn!(
                     file = %file_path,
@@ -201,6 +210,7 @@ impl CppPlugin {
             let child_scope = next_scope.clone().or(scope);
             let active_scope = child_scope.as_deref();
 
+            let first_symbol = symbols.len();
             match node.kind() {
                 "function_definition" | "declaration" => {
                     let is_prototype =
@@ -284,6 +294,7 @@ impl CppPlugin {
                     let mut symbol = Symbol {
                         name: text,
                         symbol_type: SymbolType::Import,
+                        import_binding: crate::semantics::import_binding(node, source),
                         qualified_name: None,
                         location: source_location(node, file_path),
                         signature: None,
@@ -298,11 +309,30 @@ impl CppPlugin {
                     record_symbol_spans(&mut symbol, node, node.child_by_field_name("name"));
                     symbols.push(symbol);
                 }
+                "namespace_alias_definition" => {
+                    let mut scopes = ScopeStack::new();
+                    if let Some(prefix) = child_scope.as_deref() {
+                        scopes.push(ScopeFrame::new(
+                            ScopeKind::Module,
+                            None,
+                            prefix.to_owned(),
+                            0,
+                            source.len(),
+                            0,
+                        ));
+                    }
+                    if let Some(symbol) =
+                        crate::depth::extract_namespace_alias(node, source, file_path, &scopes)
+                    {
+                        symbols.push(symbol);
+                    }
+                }
                 "using_declaration" => {
                     let (name, qualified) = using_import_names(node, source);
                     let mut symbol = Symbol {
                         name: name.clone(),
                         symbol_type: SymbolType::Import,
+                        import_binding: crate::semantics::import_binding(node, source),
                         qualified_name: qualified,
                         location: source_location(node, file_path),
                         signature: Some(node.utf8_text(source)?.trim().to_string()),
@@ -320,10 +350,27 @@ impl CppPlugin {
                 _ => {}
             }
 
+            for symbol in &mut symbols[first_symbol..] {
+                if let Some(binding) = symbol.import_binding.as_mut() {
+                    binding.scope_owner = import_owner.as_deref().map(Into::into);
+                }
+            }
+            let child_import_owner = crate::semantics::child_import_owner(
+                import_owner.as_deref(),
+                node,
+                source,
+                symbols.get(first_symbol),
+            )
+            .or(import_owner);
             let mut cursor = node.walk();
             let children: Vec<Node> = node.children(&mut cursor).collect();
             for child in children.into_iter().rev() {
-                stack.push((child, depth + 1, child_scope.clone()));
+                stack.push((
+                    child,
+                    depth + 1,
+                    child_scope.clone(),
+                    child_import_owner.clone(),
+                ));
             }
         }
         Ok(())
@@ -384,22 +431,20 @@ impl CppPlugin {
         source: &[u8],
         file_path: &Path,
         symbols: &[Symbol],
+        owners: &crate::semantics::FunctionOwners,
         relations: &mut Vec<Relation>,
     ) -> Result<()> {
         const MAX_DEPTH: usize = 2048;
-        let function_symbols: Vec<&Symbol> = symbols
-            .iter()
-            .filter(|s| s.symbol_type == SymbolType::Function)
-            .collect();
-        let mut stack = vec![(root, 0usize)];
+        let mut stack = vec![(root, 0usize, crate::semantics::ExecutionContext::ROOT)];
 
-        while let Some((node, depth)) = stack.pop() {
+        while let Some((node, depth, execution)) = stack.pop() {
             if depth > MAX_DEPTH {
                 continue;
             }
 
-            if node.kind() == "new_expression" {
-                if let Some(from_fn) = containing_function(node, &function_symbols) {
+            let execution = execution.at_node(node, source);
+            if execution.evaluated && node.kind() == "new_expression" {
+                if let Some(from_fn) = execution.owner.and_then(|index| symbols.get(index)) {
                     let from = from_fn
                         .qualified_name
                         .clone()
@@ -429,7 +474,11 @@ impl CppPlugin {
             let mut cursor = node.walk();
             let children: Vec<Node> = node.children(&mut cursor).collect();
             for child in children.into_iter().rev() {
-                stack.push((child, depth + 1));
+                stack.push((
+                    child,
+                    depth + 1,
+                    execution.for_child(node, child, owners.at(node)),
+                ));
             }
         }
         Ok(())
@@ -437,6 +486,9 @@ impl CppPlugin {
 }
 
 impl LanguagePlugin for CppPlugin {
+    fn semantics(&self) -> Option<&'static rgctl_plugin_api::LanguageSemantics> {
+        Some(&crate::semantics::SEMANTICS)
+    }
     fn language_id(&self) -> &str {
         "cpp"
     }
@@ -659,18 +711,23 @@ fn walk_cpp_calls(
     source: &[u8],
     file_path: &Path,
     symbols: &[Symbol],
+    owners: &crate::semantics::FunctionOwners,
     relations: &mut Vec<Relation>,
     initial_scope: Option<String>,
 ) {
     const MAX_DEPTH: usize = 2048;
-    let function_symbols: Vec<&Symbol> = symbols
-        .iter()
-        .filter(|s| s.symbol_type == SymbolType::Function)
-        .collect();
-    let mut lexical_targets = rgctl_plugin_api::LexicalCallTargets::new("cpp");
-    let mut stack = vec![(root, 0usize, initial_scope)];
+    let call_index = CallFileIndex::new(file_path, symbols);
+    let mut lexical_targets =
+        rgctl_plugin_api::LexicalCallTargets::with_semantics(&crate::semantics::SEMANTICS);
+    let mut stack = vec![(
+        root,
+        0usize,
+        initial_scope,
+        crate::semantics::ExecutionContext::ROOT,
+    )];
+    let mut pending_imports = Vec::new();
 
-    while let Some((node, depth, scope)) = stack.pop() {
+    while let Some((node, depth, scope, execution)) = stack.pop() {
         lexical_targets.observe(node, source);
         if depth > MAX_DEPTH {
             tracing::warn!(
@@ -681,6 +738,7 @@ fn walk_cpp_calls(
             continue;
         }
 
+        let execution = execution.at_node(node, source);
         let next_scope = match node.kind() {
             "namespace_definition" => node
                 .child_by_field_name("name")
@@ -696,14 +754,18 @@ fn walk_cpp_calls(
         };
         let child_scope = next_scope.or(scope.clone());
 
-        if CPP_CALL_KINDS.contains(&node.kind()) {
-            push_call_relation(
+        if execution.evaluated
+            && CPP_CALL_KINDS.contains(&node.kind())
+            && let Some(from_fn) = execution.owner.and_then(|index| symbols.get(index))
+        {
+            let relation_start = relations.len();
+            push_call_relation_from_indexed(
                 node,
                 source,
                 file_path,
                 symbols,
-                &function_symbols,
-                CPP_CALL_KINDS,
+                &call_index,
+                from_fn,
                 "cpp",
                 relations,
             );
@@ -724,15 +786,32 @@ fn walk_cpp_calls(
                     }
                 }
             }
+            pending_imports.push((node, relation_start, relations.len()));
         }
 
         let mut cursor = node.walk();
         let children: Vec<Node> = node.children(&mut cursor).collect();
         for child in children.into_iter().rev() {
-            stack.push((child, depth + 1, child_scope.clone()));
+            stack.push((
+                child,
+                depth + 1,
+                child_scope.clone(),
+                execution.for_child(node, child, owners.at(node)),
+            ));
         }
     }
-    lexical_targets.apply(file_path, symbols, relations);
+    let imports = rgctl_plugin_api::ImportCallIndex::new(symbols);
+    let visibility = lexical_targets.value_visibility();
+    lexical_targets.apply_with_visibility(file_path, symbols, relations, &visibility);
+    for (node, start, end) in pending_imports {
+        if let Some(call) = crate::semantics::import_call(&imports, &visibility, node, source) {
+            for relation in &mut relations[start..end] {
+                if relation.relation_type == RelationType::Calls && !relation.indirect_call {
+                    relation.import_call = Some(Box::new(call.clone()));
+                }
+            }
+        }
+    }
 }
 
 /// Prefix single-segment qualified calls with the enclosing namespace parent
@@ -966,7 +1045,6 @@ fn first_line(node: Node, source: &[u8]) -> String {
         .trim()
         .to_string()
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

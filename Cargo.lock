@@ -763,6 +763,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "dissimilar"
+version = "1.0.11"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aeda16ab4059c5fd2a83f2b9c9e9c981327b18aa8e3b313f7e6563799d4f093e"
+
+[[package]]
 name = "doc-comment"
 version = "0.3.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -812,6 +818,16 @@ checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "expect-test"
+version = "1.5.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "63af43ff4431e848fb47472a920f14fa71c24de13255a5692e93d4e90302acb0"
+dependencies = [
+ "dissimilar",
+ "once_cell",
 ]
 
 [[package]]
@@ -2222,7 +2238,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3002,6 +3018,7 @@ dependencies = [
  "tracing",
  "tree-sitter",
  "tree-sitter-embedded-template",
+ "tree-sitter-ruby",
 ]
 
 [[package]]
@@ -3163,6 +3180,7 @@ dependencies = [
  "rgctl-plugin-helpers",
  "rgctl-registry",
  "serde_json",
+ "tracing",
  "tree-sitter",
  "tree-sitter-java",
 ]
@@ -3271,6 +3289,7 @@ dependencies = [
  "toml",
  "tree-sitter",
  "tree-sitter-md",
+ "unicase",
 ]
 
 [[package]]
@@ -3919,6 +3938,66 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "uuid",
+]
+
+[[package]]
+name = "rgctl-test-suite"
+version = "0.4.31"
+dependencies = [
+ "expect-test",
+ "pretty_assertions",
+ "proptest",
+ "rayon",
+ "regex",
+ "rgctl",
+ "rgctl-analysis",
+ "rgctl-ast-coverage",
+ "rgctl-config-formats",
+ "rgctl-core",
+ "rgctl-dashboard",
+ "rgctl-error",
+ "rgctl-export",
+ "rgctl-extraction",
+ "rgctl-gql",
+ "rgctl-graph",
+ "rgctl-incremental",
+ "rgctl-lang-bash",
+ "rgctl-lang-c",
+ "rgctl-lang-cpp",
+ "rgctl-lang-csharp",
+ "rgctl-lang-dart",
+ "rgctl-lang-elixir",
+ "rgctl-lang-go",
+ "rgctl-lang-hcl",
+ "rgctl-lang-java",
+ "rgctl-lang-javascript",
+ "rgctl-lang-json",
+ "rgctl-lang-lua",
+ "rgctl-lang-puppet",
+ "rgctl-lang-runtime",
+ "rgctl-lang-rust",
+ "rgctl-lang-scala",
+ "rgctl-lang-sql",
+ "rgctl-lang-swift",
+ "rgctl-lang-toml",
+ "rgctl-lang-typescript",
+ "rgctl-lang-yaml",
+ "rgctl-languages",
+ "rgctl-pipeline",
+ "rgctl-plugin-api",
+ "rgctl-plugin-helpers",
+ "rgctl-project-config",
+ "rgctl-registry",
+ "rgctl-rules",
+ "rgctl-security",
+ "rgctl-semantic",
+ "rgctl-service",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "uuid",
+ "walkdir",
 ]
 
 [[package]]
@@ -4902,9 +4981,7 @@ dependencies = [
 
 [[package]]
 name = "tree-sitter-groovy"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5a20016017f0865ba902ca50354f92429de5de8df994e64ab7fae087a13c40ed"
+version = "0.1.2+rgctl.1"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -4982,9 +5059,7 @@ dependencies = [
 
 [[package]]
 name = "tree-sitter-kotlin-ng"
-version = "1.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e800ebbda938acfbf224f4d2c34947a31994b1295ee6e819b65226c7b51b4450"
+version = "1.1.0+rgctl.1"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -5128,9 +5203,7 @@ dependencies = [
 
 [[package]]
 name = "tree-sitter-puppet"
-version = "1.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f258d076394303cf7b3ddba2204ab9b0c06ff091bb5b58b1d5b68b64eeb5f126"
+version = "1.3.0+rgctl.1"
 dependencies = [
  "cc",
  "tree-sitter-language",
@@ -5208,9 +5281,7 @@ dependencies = [
 
 [[package]]
 name = "tree-sitter-sequel"
-version = "0.3.11"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9d198ad3c319c02e43c21efa1ec796b837afcb96ffaef1a40c1978fbdcec7d17"
+version = "0.3.11+rgctl.1"
 dependencies = [
  "cc",
  "tree-sitter-language",

@@ -1,16 +1,16 @@
 //! ERB `LanguagePlugin` — symbols, relations, translation metadata.
 
+use crate::dependencies::{BlockDependencies, DependencyIndex};
 use crate::single_pass::{erb_ast_handlers, extract_all_single_pass};
 use regex::Regex;
 use rgctl_plugin_api::{
     AstHandlerTable, ComplexityMetrics, Error, ExtractAllResult, LanguagePlugin, Relation,
     RelationType, Result, SourceLocation, Symbol, SymbolType, complexity_from_metadata,
-    parse_with_pool,
 };
 use rgctl_plugin_helpers::record_symbol_spans;
 use std::path::Path;
 use std::sync::OnceLock;
-use tree_sitter::{Node, Parser, Tree};
+use tree_sitter::{Node, Parser};
 
 /// Classification of ERB block translation complexity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,6 +81,11 @@ fn re_join_double() -> &'static Regex {
 
 // ── Plugin ──────────────────────────────────────────────────────────
 
+pub(crate) struct BlockOutput<'a> {
+    pub symbols: &'a mut Vec<Symbol>,
+    pub relations: &'a mut Vec<Relation>,
+}
+
 /// Puppet ERB template language plugin.
 pub struct ErbPlugin {
     _parser: Parser,
@@ -93,19 +98,6 @@ impl ErbPlugin {
             .set_language(&tree_sitter_embedded_template::LANGUAGE.into())
             .map_err(|e| Error::PluginError(format!("Failed to set ERB grammar: {e}")))?;
         Ok(Self { _parser: parser })
-    }
-
-    pub(crate) fn parse(&self, file_path: &Path, source: &[u8]) -> Result<Tree> {
-        parse_with_pool(
-            "erb",
-            tree_sitter_embedded_template::LANGUAGE.into(),
-            source,
-        )
-        .map_err(|e| Error::ParseError {
-            file: file_path.to_path_buf(),
-            line: 0,
-            message: e,
-        })
     }
 
     fn loc(node: Node, file_path: &str) -> SourceLocation {
@@ -208,7 +200,7 @@ impl ErbPlugin {
     }
 
     /// Extract `@variable` references from Ruby code.
-    fn extract_at_variables(code: &str) -> Vec<String> {
+    pub(crate) fn extract_at_variables(code: &str) -> Vec<String> {
         let mut vars: Vec<String> = re_at_var()
             .captures_iter(code)
             .filter_map(|c| c.get(1).map(|m| m.as_str().to_string()))
@@ -219,18 +211,10 @@ impl ErbPlugin {
     }
 
     /// Extract `@facts[...]` access paths.
-    fn extract_fact_paths(code: &str) -> Vec<String> {
+    pub(crate) fn extract_fact_paths(code: &str) -> Vec<String> {
         re_facts_path()
             .find_iter(code)
             .map(|m| m.as_str().to_string())
-            .collect()
-    }
-
-    /// Extract `scope['class::param']` references.
-    fn extract_scope_refs(code: &str) -> Vec<String> {
-        re_scope_ref()
-            .captures_iter(code)
-            .filter_map(|c| c.get(1).map(|m| m.as_str().to_string()))
             .collect()
     }
 
@@ -356,9 +340,10 @@ impl ErbPlugin {
         source: &[u8],
         file_path: &str,
         ordinals: &mut [usize; 4],
-        symbols: &mut Vec<Symbol>,
-        relations: &mut Vec<Relation>,
+        dependencies: &DependencyIndex,
+        output: BlockOutput<'_>,
     ) {
+        let BlockOutput { symbols, relations } = output;
         let kind = match node.kind() {
             "output_directive" => Some(BlockKind::Output),
             "directive" => Some(BlockKind::Code),
@@ -372,21 +357,11 @@ impl ErbPlugin {
             let code = Self::block_code(node, source).or_else(|| Self::block_comment(node, source));
             if let Some(code) = code {
                 let tier = Self::classify_tier(&code, kind);
-                let at_vars = if kind == BlockKind::Graphql {
-                    Vec::new()
-                } else {
-                    Self::extract_at_variables(&code)
-                };
-                let fact_paths = if kind == BlockKind::Graphql {
-                    Vec::new()
-                } else {
-                    Self::extract_fact_paths(&code)
-                };
-                let scope_refs = if kind == BlockKind::Graphql {
-                    Vec::new()
-                } else {
-                    Self::extract_scope_refs(&code)
-                };
+                let empty = BlockDependencies::default();
+                let dependencies = dependencies.block(node.start_byte()).unwrap_or(&empty);
+                let at_vars = &dependencies.variables;
+                let fact_paths = &dependencies.facts;
+                let scope_refs = &dependencies.scope_refs;
                 let jinja2 = if kind == BlockKind::Graphql {
                     None
                 } else {
@@ -445,7 +420,7 @@ impl ErbPlugin {
 
                 let rel_from = sym_name;
 
-                for var in &at_vars {
+                for var in at_vars {
                     if var == "facts" {
                         continue;
                     }
@@ -464,7 +439,7 @@ impl ErbPlugin {
                     });
                 }
 
-                for fact in &fact_paths {
+                for fact in fact_paths {
                     relations.push(Relation {
                         from: rel_from.clone(),
                         to: fact.clone(),
@@ -480,7 +455,7 @@ impl ErbPlugin {
                     });
                 }
 
-                for scope_ref in &scope_refs {
+                for scope_ref in scope_refs {
                     relations.push(Relation {
                         from: rel_from.clone(),
                         to: scope_ref.clone(),
@@ -498,25 +473,12 @@ impl ErbPlugin {
             }
         }
     }
-
-    fn walk_blocks(
-        &self,
-        node: Node,
-        source: &[u8],
-        file_path: &str,
-        ordinals: &mut [usize; 4],
-        symbols: &mut Vec<Symbol>,
-        relations: &mut Vec<Relation>,
-    ) {
-        self.collect_block_at(node, source, file_path, ordinals, symbols, relations);
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            self.walk_blocks(child, source, file_path, ordinals, symbols, relations);
-        }
-    }
 }
 
 impl LanguagePlugin for ErbPlugin {
+    fn semantics(&self) -> Option<&'static rgctl_plugin_api::LanguageSemantics> {
+        Some(&crate::semantics::SEMANTICS)
+    }
     fn language_id(&self) -> &str {
         "erb"
     }
@@ -530,20 +492,7 @@ impl LanguagePlugin for ErbPlugin {
     }
 
     fn extract_symbols(&self, file_path: &Path, source: &[u8]) -> Result<Vec<Symbol>> {
-        let tree = self.parse(file_path, source)?;
-        let path_str = file_path.to_string_lossy();
-        let mut ordinals = [0usize; 4];
-        let mut symbols = Vec::new();
-        let mut _rels = Vec::new();
-        self.walk_blocks(
-            tree.root_node(),
-            source,
-            &path_str,
-            &mut ordinals,
-            &mut symbols,
-            &mut _rels,
-        );
-        Ok(symbols)
+        Ok(extract_all_single_pass(self, file_path, source)?.symbols)
     }
 
     fn extract_relations(
@@ -552,20 +501,7 @@ impl LanguagePlugin for ErbPlugin {
         source: &[u8],
         _symbols: &[Symbol],
     ) -> Result<Vec<Relation>> {
-        let tree = self.parse(file_path, source)?;
-        let path_str = file_path.to_string_lossy();
-        let mut ordinals = [0usize; 4];
-        let mut _syms = Vec::new();
-        let mut relations = Vec::new();
-        self.walk_blocks(
-            tree.root_node(),
-            source,
-            &path_str,
-            &mut ordinals,
-            &mut _syms,
-            &mut relations,
-        );
-        Ok(relations)
+        Ok(extract_all_single_pass(self, file_path, source)?.relations)
     }
 
     fn extract_all(&self, file_path: &Path, source: &[u8]) -> Result<ExtractAllResult> {
@@ -598,7 +534,6 @@ impl LanguagePlugin for ErbPlugin {
         }))
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

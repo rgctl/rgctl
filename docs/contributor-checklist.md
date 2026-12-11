@@ -67,14 +67,14 @@ Copy-paste **PR checklist** block: [tier-1 §7](tier-1-language-support.md#7-pr-
 | MRO / DI parity | A | Inheritance → `Overrides` via `MroIndex`; framework `Injects` / `ExposesRoute` where applicable |
 | E1 Plugin symbols + `Calls` | E | `cargo test -p rgctl-lang-{id}` |
 | E2 CFG branching + loop | E | `cargo test --test {id}_cfg_analysis` · `cargo test -p rgctl-analysis cfg_builder` |
-| E3 Taint source→sink | E | `cargo test --test {id}_taint` · pack in `rules/taint/{id}.yaml` |
-| E4 Fixture / langfeatures | E | `cargo test --test {id}_langfeatures` |
-| E5 Dashboard bundle | E | `cargo test --release --test dashboard_ecommerce_{id}` + shared [dashboard_harness.rs](../tests/dashboard_harness.rs) |
+| E3 Taint source→sink | E | `cargo test -p rgctl-test-suite --test conformance {id}_taint` · pack in `rules/taint/{id}.yaml` |
+| E4 Fixture / langfeatures | E | `cargo test -p rgctl-test-suite --test conformance {id}` (or `--test cli_contracts {id}_langfeatures`) |
+| E5 Dashboard bundle | E | `cargo test --release --test cli_contracts dashboard_ecommerce_{id}::` + shared [dashboard_harness.rs](../tests/support/dashboard_harness.rs) |
 | E6 Graph correctness + invariants | E | `cargo test --test graph_correctness` (`ecommerce-{id}/correctness/expected-facts.json`) |
-| E7 Stable-key / determinism QE | E | `cargo test --test stable_key_invariance_qe` · `--test graph_determinism_qe` |
+| E7 Stable-key / determinism QE | E | `cargo test -p rgctl-test-suite --test metamorphic` (`stable_key_invariance_qe`, `graph_determinism_qe`) |
 | E8 Workspace clean | E | [§5 standard test workflow](#5-standard-test-workflow) |
-| F6 Field-write golden | F | `crates/rgctl-analysis/src/field_write.rs` — `{id}_cfg_captures_field_write_and_query` |
-| Gate B cold discover | scale | [AGENTS.md](../AGENTS.md) Gate B · `tests/cold_profile_gates.rs` |
+| F6 Field-write golden | F | `crates/rgctl-analysis/src/tests/field_write_tests.rs` — `{id}_cfg_captures_field_write_and_query` |
+| Gate B cold discover | scale | [AGENTS.md](../AGENTS.md) Gate B · `tests/scale_perf/cold_profile_gates.rs` |
 
 **Dashboard gates by language** (release mode; external fixture repos — set `RGCTL_*_REPO` if needed):
 
@@ -92,7 +92,7 @@ Copy-paste **PR checklist** block: [tier-1 §7](tier-1-language-support.md#7-pr-
 | PHP | `dashboard_ecommerce_php` |
 | Ruby | `dashboard_ecommerce_ruby` |
 
-Fast dashboard smoke (tiny in-tree fixture): `cargo test --test dashboard_bundle`.
+Fast dashboard smoke (tiny in-tree fixture): `cargo test --test cli_contracts dashboard_bundle::`.
 
 Parity snapshot: [tier-1 §8](tier-1-language-support.md#8-current-parity-snapshot-2026-07).
 
@@ -113,7 +113,7 @@ Deep guide: [Markdown context graph guide](https://rgctl.io/docs/guides/markdown
 
 | Gate | Command |
 |------|---------|
-| CLI discover + markdown queries | `cargo test --test markdown_context_cli` |
+| CLI discover + markdown queries | `cargo test --test cli_contracts markdown_context_cli::` |
 | In-memory spec matrix | `cargo test -p rgctl-extraction markdown_spec_coverage` |
 | Extraction unit tests | `cargo test -p rgctl-lang-markdown` · `cargo test -p rgctl-extraction` |
 
@@ -127,21 +127,21 @@ Map **what you touched** → **tests to run**. Design detail lives in [design/RE
 
 | Touch area | Primary tests | Notes |
 |------------|---------------|-------|
-| CLI JSON serializers | `cargo test --test cli_output` | [internal/integration-tests.md](internal/integration-tests.md) Layer 1 |
-| CLI subprocess / flags | `cargo test --release --test subprocess_golden_path` · `--test all_commands_sanity` | Layers 2–3 |
-| Blast radius / policy | `cargo test --test blast_radius` · `--release --test blast_radius_perf` | [blast-radius-design.md](design/blast-radius-design.md) |
-| Semantic search | `cargo test --test semantic_search_qe` · `semantic_audit` · `semantic_boundary` | [semantic-search-design.md](design/semantic-search-design.md) |
-| Graph / metrics / communities | `cargo test --test graph_correctness` · `map_collision_qe` · `cross_feature_qe` · `community_audit` | QE suite |
-| CFG / PDG / slice | `cargo test --test slicing` · `with_cfg_cli` · `dominance` | [cfg-design.md](design/cfg-design.md) · [pdg-design.md](design/pdg-design.md) |
-| Taint | `cargo test --test taint_analysis` · language `*_taint.rs` | [taint-analysis-design.md](design/taint-analysis-design.md) |
-| Hybrid CPG (`cpg` CLI) | `field_write` unit tests · `with_cfg_cli` | [hybrid-cpg-plan.md](design/hybrid-cpg-plan.md) |
-| Lossless writeback (`writeback` CLI) | `cargo test -p rgctl-graph` · `cargo test --test writeback_cli` | [lossless-writeback-architecture.md](design/lossless-writeback-architecture.md) |
-| Migration planner | `cargo test --test migration_plan_cli` · `with_dashboard_cli` | [migration-planner-design.md](design/migration-planner-design.md) |
-| CI policy `check` | subprocess golden paths · `graph_projections` | [ci-policy-checks-design.md](design/ci-policy-checks-design.md) |
-| HTTP `serve` | `cargo test --test http_serve` | [HTTP Server and Dashboard](https://rgctl.io/docs/guides/http-server-and-dashboard/) |
-| Dashboard export / UI | `cargo test dashboard_harness` · `./scripts/test-dashboard-golden.sh` | [dashboard-v2.md](design/dashboard-v2.md) |
-| User-guide workflow | `cargo test --test user_guide_scenarios` (needs release `rgctl`, `jq`) | [user-guide.md](user-guide.md) |
-| Core integration | `cargo test --test integration_core_features` · `bundles` | Edge extraction + persistence |
+| CLI JSON serializers | `cargo test --test cli_contracts cli_output::` | [internal/integration-tests.md](internal/integration-tests.md) Layer 1 |
+| CLI subprocess / flags | `cargo test --release --test cli_contracts subprocess_golden_path:: all_commands_sanity::` | Layers 2–3 |
+| Blast radius / policy | `cargo test -p rgctl-test-suite --test algorithms blast_radius::` · `cargo test --release --test scale_perf blast_radius_perf::` | [blast-radius-design.md](design/blast-radius-design.md) |
+| Semantic search | `cargo test --test cli_contracts semantic_search_qe::` · `cargo test -p rgctl-test-suite --test algorithms semantic_audit:: semantic_boundary::` | [semantic-search-design.md](design/semantic-search-design.md) |
+| Graph / metrics / communities | `cargo test --test graph_correctness` · `cli_contracts` (`map_collision_qe`, `cross_feature_qe`) · `algorithms` (`community_audit`) | QE suite |
+| CFG / PDG / slice | `cargo test --test cli_contracts slicing:: with_cfg_cli::` · `algorithms` (`dominance`) | [cfg-design.md](design/cfg-design.md) · [pdg-design.md](design/pdg-design.md) |
+| Taint | `cargo test -p rgctl-test-suite --test algorithms taint_analysis::` · `conformance` (`*_taint`) | [taint-analysis-design.md](design/taint-analysis-design.md) |
+| Hybrid CPG (`cpg` CLI) | `field_write` unit tests · `cli_contracts` (`with_cfg_cli`) | [hybrid-cpg-plan.md](design/hybrid-cpg-plan.md) |
+| Lossless writeback (`writeback` CLI) | `cargo test -p rgctl-graph` · `cargo test --test cli_contracts writeback_` | [lossless-writeback-architecture.md](design/lossless-writeback-architecture.md) |
+| Migration planner | `cargo test --test cli_contracts migration_plan_cli:: with_dashboard_cli::` | [migration-planner-design.md](design/migration-planner-design.md) |
+| CI policy `check` | `cli_contracts` (`subprocess_golden_path`) · `algorithms` (`graph_projections`) | [ci-policy-checks-design.md](design/ci-policy-checks-design.md) |
+| HTTP `serve` | `cargo test --test cli_contracts http_serve::` | [HTTP Server and Dashboard](https://rgctl.io/docs/guides/http-server-and-dashboard/) |
+| Dashboard export / UI | `cargo test --test cli_contracts dashboard_bundle::` · `./scripts/test-dashboard-golden.sh` | [dashboard-v2.md](design/dashboard-v2.md) |
+| User-guide workflow | `cargo test --test cli_contracts user_guide_scenarios::` (needs release `rgctl`, `jq`) | [user-guide.md](user-guide.md) |
+| Core integration | `cargo test -p rgctl-test-suite --test conformance integration_core_features:: bundles::` | Edge extraction + persistence |
 
 ### Dashboard PR checklist
 
@@ -183,18 +183,13 @@ cargo test --workspace --lib --bins --tests
 
 cargo build --release -p rgctl
 CARGO_BIN_EXE_rgctl="$PWD/target/release/rgctl" \
-  cargo test --test user_guide_scenarios
+  cargo test --test cli_contracts user_guide_scenarios::
 
-cargo test --test map_collision_qe
 cargo test --test graph_correctness
-cargo test --test semantic_search_qe
-cargo test --test cross_feature_qe
-
-cargo test --test cli_output
-cargo test --release --test subprocess_golden_path
-cargo test --release --test all_commands_sanity
-
-cargo test --release --test blast_radius_perf
+cargo test --test cli_contracts map_collision_qe:: semantic_search_qe:: cross_feature_qe::
+cargo test --test cli_contracts cli_output::
+cargo test --release --test cli_contracts subprocess_golden_path:: all_commands_sanity::
+cargo test --release --test scale_perf blast_radius_perf::
 ```
 
 Optional release-mode dashboard gates: add `--release --test dashboard_*` targets from [§2](#2-programming-languages).

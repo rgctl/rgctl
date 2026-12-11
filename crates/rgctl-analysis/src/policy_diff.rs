@@ -7,7 +7,9 @@ use crate::violation_ledger::{ViolationLedger, ledger_entry_from_delta};
 use rgctl_error::Result;
 use rgctl_graph::SnapshotNodeStore;
 use rgctl_graph::schema::NodeType;
-use rgctl_graph::stable_key::{StableNodeKey, node_row_ref, stable_key_from_row};
+use rgctl_graph::stable_key::{
+    StableNodeKey, infer_pair_root_prefixes, node_row_ref, stable_key_from_row_with_roots,
+};
 use std::collections::HashMap;
 use uuid::Uuid;
 
@@ -62,8 +64,17 @@ pub fn evaluate_temporal(
     registry: &PolicyRegistry,
     centrality: &HashMap<Uuid, CentralityScores>,
 ) -> Result<Vec<PolicyDelta>> {
-    let base_index = stable_symbol_index(base_store)?;
-    let head_index = stable_symbol_index(head_store)?;
+    let base_col = base_store.columnar().ok_or_else(|| {
+        rgctl_error::Error::GraphError("temporal policy requires columnar snapshot".into())
+    })?;
+    let head_col = head_store.columnar().ok_or_else(|| {
+        rgctl_error::Error::GraphError("temporal policy requires columnar snapshot".into())
+    })?;
+    let (base_roots, head_roots) = infer_pair_root_prefixes(base_col, head_col)?;
+    let base_refs: Vec<&str> = base_roots.iter().map(String::as_str).collect();
+    let head_refs: Vec<&str> = head_roots.iter().map(String::as_str).collect();
+    let base_index = stable_symbol_index(base_store, &base_refs)?;
+    let head_index = stable_symbol_index(head_store, &head_refs)?;
     let mut deltas = Vec::new();
 
     for key in scope_keys {
@@ -162,6 +173,7 @@ fn violation_for(
 
 fn stable_symbol_index(
     store: &SnapshotNodeStore,
+    root_prefixes: &[&str],
 ) -> Result<HashMap<StableNodeKey, (Uuid, String)>> {
     let col = store.columnar().ok_or_else(|| {
         rgctl_error::Error::GraphError("temporal policy requires columnar snapshot".into())
@@ -172,7 +184,7 @@ fn stable_symbol_index(
         if row.node_type != NodeType::Function {
             continue;
         }
-        let key = stable_key_from_row(col, idx)?;
+        let key = stable_key_from_row_with_roots(col, idx, root_prefixes)?;
         let name = col.materialize_node_at(idx)?.name.to_string();
         index.insert(key, (row.id, name));
     }
@@ -234,7 +246,7 @@ mod tests {
         for idx in 0..col.node_count() {
             let node = col.materialize_node_at(idx).unwrap();
             if node.node_type == NodeType::Function && node.name.as_str() == "target_fn" {
-                return stable_key_from_row(col, idx).unwrap();
+                return rgctl_graph::stable_key::stable_key_from_row(col, idx).unwrap();
             }
         }
         panic!("target_fn not found");

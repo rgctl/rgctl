@@ -32,8 +32,9 @@ impl GoPlugin {
         node: Node,
         source: &[u8],
         file_path: &str,
+        literal_name: Option<&str>,
     ) -> Result<Symbol> {
-        let mut name = None;
+        let mut name = literal_name.map(str::to_owned);
         let mut parameters = Vec::new();
         let mut return_type = None;
         let mut receiver_name: Option<String> = None;
@@ -145,6 +146,14 @@ impl GoPlugin {
             source,
             rgctl_plugin_helpers::callable_identity::Policy::Go,
         );
+        symbol.callable_signature = Some(Box::new(crate::semantics::callable_signature(
+            node, source, &symbol,
+        )));
+        if let Some(receiver) = receiver_type.as_deref() {
+            symbol.dispatch_owner = Some(receiver.trim_start_matches('*').into());
+            symbol.override_identity = Some(crate::dispatch::contract(node, source).into());
+        }
+
         Ok(symbol)
     }
 
@@ -325,6 +334,18 @@ impl GoPlugin {
                             field_type = Some(t.utf8_text(source)?.to_string());
                         }
 
+                        // The Go grammar exposes '*' on an anonymous field as
+                        // a sibling token, outside its named type field.
+                        if names.is_empty()
+                            && field_child
+                                .children(&mut field_child.walk())
+                                .any(|part| part.kind() == "*")
+                            && let Some(ty) = field_type.as_mut()
+                            && !ty.starts_with('*')
+                        {
+                            ty.insert(0, '*');
+                        }
+
                         // Embedded field: no explicit name (LF-06).
                         if names.is_empty() {
                             if let Some(ty) = &field_type {
@@ -416,10 +437,9 @@ impl GoPlugin {
         iface_name: &str,
         source: &[u8],
         file_path: &str,
-        prior_symbols: &[Symbol],
+        _prior_symbols: &[Symbol],
     ) -> Result<Vec<Symbol>> {
         let mut methods = Vec::new();
-        let mut embedded: Vec<String> = Vec::new();
         let mut cursor = interface_type.walk();
         for child in interface_type.children(&mut cursor) {
             match child.kind() {
@@ -483,46 +503,18 @@ impl GoPlugin {
                         source,
                         rgctl_plugin_helpers::callable_identity::Policy::Go,
                     );
+                    symbol.callable_signature = Some(Box::new(
+                        crate::semantics::callable_signature(child, source, &symbol),
+                    ));
+                    symbol.override_identity =
+                        Some(crate::dispatch::contract(child, source).into());
+                    symbol.dispatch_owner = Some(iface_name.into());
                     methods.push(symbol);
-                }
-                "type_identifier" | "qualified_type" | "type_elem" => {
-                    // Embedded interface (e.g. RuntimeService embeds PodSandboxManager).
-                    if let Ok(t) = child.utf8_text(source) {
-                        let bare = t.trim().rsplit('.').next().unwrap_or(t).trim().to_string();
-                        if !bare.is_empty() && bare != iface_name {
-                            embedded.push(bare);
-                        }
-                    }
                 }
                 _ => {}
             }
         }
 
-        for embed in &embedded {
-            for s in prior_symbols {
-                if s.symbol_type != SymbolType::Function {
-                    continue;
-                }
-                let Some(qn) = s.qualified_name.as_deref() else {
-                    continue;
-                };
-                let prefix = format!("{embed}.");
-                if let Some(method_name) = qn.strip_prefix(&prefix) {
-                    if methods.iter().any(|m| m.name == method_name) {
-                        continue;
-                    }
-                    let mut promoted = s.clone();
-                    promoted.qualified_name = Some(format!("{iface_name}.{method_name}"));
-                    promoted.metadata = serde_json::json!({
-                        "language": "go",
-                        "interface_method": true,
-                        "receiver_type": iface_name,
-                        "promoted_from": embed,
-                    });
-                    methods.push(promoted);
-                }
-            }
-        }
         Ok(methods)
     }
 
@@ -715,6 +707,14 @@ impl GoPlugin {
                         name: name.clone(),
                         symbol_type: SymbolType::Import,
                         qualified_name: Some(path.clone()),
+                        import_binding: (!matches!(name.as_str(), "_" | ".")).then(|| {
+                            Box::new(ImportBinding {
+                                local: name.clone().into_boxed_str(),
+                                target: path.clone().into_boxed_str(),
+                                module: Some(path.clone().into_boxed_str()),
+                                ..Default::default()
+                            })
+                        }),
                         location: SourceLocation {
                             file: file_path.to_string(),
                             start_line: node.start_position().row + 1,
@@ -902,109 +902,6 @@ impl GoPlugin {
         Ok(out)
     }
 
-    /// Best-effort method-set satisfaction → `Implements`, and embed → `Extends`.
-    pub(crate) fn emit_implements_and_embeds(
-        &self,
-        symbols: &[Symbol],
-        file_path: &Path,
-        relations: &mut Vec<Relation>,
-    ) {
-        let file = file_path.to_string_lossy().to_string();
-        let loc = SourceLocation {
-            file: file.clone(),
-            start_line: 1,
-            end_line: 1,
-            start_column: 0,
-            end_column: 0,
-        };
-
-        let mut type_methods: std::collections::HashMap<String, std::collections::HashSet<String>> =
-            std::collections::HashMap::new();
-        for s in symbols {
-            if s.symbol_type != SymbolType::Function {
-                continue;
-            }
-            // Interface method stubs are not concrete implementors.
-            if s.metadata.get("interface_method").and_then(|v| v.as_bool()) == Some(true) {
-                continue;
-            }
-            if let Some(rt) = s.metadata.get("receiver_type").and_then(|v| v.as_str()) {
-                type_methods
-                    .entry(rt.to_string())
-                    .or_default()
-                    .insert(s.name.clone());
-            }
-        }
-
-        let mut iface_methods: std::collections::HashMap<
-            String,
-            std::collections::HashSet<String>,
-        > = std::collections::HashMap::new();
-        for s in symbols {
-            if s.symbol_type != SymbolType::Function {
-                continue;
-            }
-            if s.metadata.get("interface_method").and_then(|v| v.as_bool()) != Some(true) {
-                continue;
-            }
-            if let Some(rt) = s.metadata.get("receiver_type").and_then(|v| v.as_str()) {
-                iface_methods
-                    .entry(rt.to_string())
-                    .or_default()
-                    .insert(s.name.clone());
-            }
-        }
-
-        for (ty, methods) in &type_methods {
-            for (iface, required) in &iface_methods {
-                if required.is_empty() {
-                    continue;
-                }
-                if required.iter().all(|m| methods.contains(m)) {
-                    relations.push(Relation {
-                        from: ty.clone(),
-                        to: iface.clone(),
-                        relation_type: RelationType::Implements,
-                        location: loc.clone(),
-                        metadata: serde_json::json!({ "language": "go" }),
-                        to_qualified_hint: Some(iface.clone()),
-                        to_type_hint: None,
-                        ..Default::default()
-                    });
-                }
-            }
-        }
-
-        for s in symbols {
-            if s.symbol_type != SymbolType::Struct {
-                continue;
-            }
-            for f in &s.fields {
-                if f.visibility.as_deref() != Some("embedded") {
-                    continue;
-                }
-                let embed = f
-                    .field_type
-                    .as_deref()
-                    .unwrap_or(f.name.as_str())
-                    .trim_start_matches('*');
-                relations.push(Relation {
-                    from: s.name.clone(),
-                    to: embed.to_string(),
-                    relation_type: RelationType::Extends,
-                    location: loc.clone(),
-                    metadata: serde_json::json!({
-                        "language": "go",
-                        "embed": true,
-                    }),
-                    to_qualified_hint: Some(embed.to_string()),
-                    to_type_hint: None,
-                    ..Default::default()
-                });
-            }
-        }
-    }
-
     fn parse(&self, file_path: &Path, source: &[u8]) -> Result<tree_sitter::Tree> {
         parse_with_pool("go", tree_sitter_go::LANGUAGE.into(), source).map_err(|e| {
             Error::ParseError {
@@ -1023,29 +920,16 @@ impl GoPlugin {
     ) -> Result<Vec<Symbol>> {
         let mut symbols = Vec::new();
         let file_path_str = file_path.to_string_lossy();
-        go_traverse_for_symbols(root, source, &file_path_str, &mut symbols, self)?;
-        Ok(symbols)
-    }
-
-    fn relations_from_tree(
-        &self,
-        root: Node,
-        source: &[u8],
-        file_path: &Path,
-        symbols: &[Symbol],
-    ) -> Result<Vec<Relation>> {
-        let mut relations = Vec::new();
-        walk_calls(
+        let literal_names = rgctl_plugin_helpers::go::literal_names(root);
+        go_traverse_for_symbols(
             root,
             source,
-            file_path,
-            symbols,
-            GO_CALL_KINDS,
-            "go",
-            &mut relations,
-        );
-        self.emit_implements_and_embeds(symbols, file_path, &mut relations);
-        Ok(relations)
+            &file_path_str,
+            &mut symbols,
+            self,
+            &literal_names,
+        )?;
+        Ok(symbols)
     }
 }
 
@@ -1055,6 +939,7 @@ fn go_traverse_for_symbols(
     file_path: &str,
     symbols: &mut Vec<Symbol>,
     plugin: &GoPlugin,
+    literal_names: &std::collections::HashMap<usize, String>,
 ) -> Result<()> {
     match node.kind() {
         "type_declaration" => {
@@ -1118,8 +1003,13 @@ fn go_traverse_for_symbols(
         "const_declaration" => {
             symbols.extend(plugin.extract_consts(node, source, file_path)?);
         }
-        "function_declaration" | "method_declaration" => {
-            let mut func = plugin.extract_function(node, source, file_path)?;
+        "function_declaration" | "method_declaration" | "func_literal" => {
+            let mut func = plugin.extract_function(
+                node,
+                source,
+                file_path,
+                literal_names.get(&node.id()).map(String::as_str),
+            )?;
             if let Some(tp) = plugin.type_params_of(node, source) {
                 func.metadata["type_params"] = serde_json::Value::String(tp);
             }
@@ -1130,7 +1020,7 @@ fn go_traverse_for_symbols(
 
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
-        go_traverse_for_symbols(child, source, file_path, symbols, plugin)?;
+        go_traverse_for_symbols(child, source, file_path, symbols, plugin, literal_names)?;
     }
 
     Ok(())
@@ -1143,12 +1033,19 @@ impl Default for GoPlugin {
 }
 
 impl LanguagePlugin for GoPlugin {
+    fn semantics(&self) -> Option<&'static rgctl_plugin_api::LanguageSemantics> {
+        Some(&crate::semantics::SEMANTICS)
+    }
     fn language_id(&self) -> &str {
         "go"
     }
 
     fn file_extensions(&self) -> Vec<&str> {
         vec!["go"]
+    }
+
+    fn cache_fingerprint(&self) -> Option<&[u8]> {
+        Some(b"go-native-function-literals-v1")
     }
 
     fn grammar(&self) -> Option<tree_sitter::Language> {
@@ -1169,6 +1066,7 @@ impl LanguagePlugin for GoPlugin {
             &mut symbols,
             &mut [],
         );
+        crate::dispatch::finalize_symbols(&mut symbols);
         Ok(symbols)
     }
 
@@ -1176,31 +1074,10 @@ impl LanguagePlugin for GoPlugin {
         &self,
         file_path: &Path,
         source: &[u8],
-        symbols: &[Symbol],
+        _symbols: &[Symbol],
     ) -> Result<Vec<Relation>> {
-        let tree = self.parse(file_path, source)?;
-        let root = tree.root_node();
-        let mut relations = self.relations_from_tree(root, source, file_path, symbols)?;
-        let mut sym_copy = symbols.to_vec();
-        rgctl_plugin_helpers::apply_framework_catalog(
-            "go",
-            source,
-            Some(root),
-            &mut sym_copy,
-            &mut relations,
-        );
-        rgctl_plugin_helpers::qualified_names::qualify_go_file(
-            file_path,
-            package_name(root, source),
-            &mut sym_copy,
-            &mut relations,
-        );
-        rgctl_plugin_helpers::callable_identity::finish(
-            rgctl_plugin_helpers::callable_identity::Policy::Go,
-            &mut sym_copy,
-            &mut relations,
-        );
-        Ok(relations)
+        // Both entrypoints preserve the same source binding before target rewriting.
+        extract_all_single_pass(self, file_path, source).map(|all| all.relations)
     }
 
     fn extract_all(&self, file_path: &Path, source: &[u8]) -> Result<ExtractAllResult> {
@@ -1273,396 +1150,6 @@ impl LanguagePlugin for GoPlugin {
         }
     }
 }
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_go_plugin_language_id() {
-        let plugin = GoPlugin::new().unwrap();
-        assert_eq!(plugin.language_id(), "go");
-    }
-
-    #[test]
-    fn test_go_plugin_file_extensions() {
-        let plugin = GoPlugin::new().unwrap();
-        assert_eq!(plugin.file_extensions(), vec!["go"]);
-    }
-
-    #[test]
-    fn test_extract_function() {
-        let plugin = GoPlugin::new().unwrap();
-        let source = b"func Add(a int, b int) int { return a + b }";
-        let symbols = plugin
-            .extract_symbols(Path::new("test.go"), source)
-            .unwrap();
-
-        assert_eq!(symbols.len(), 1);
-        assert_eq!(symbols[0].name, "Add");
-        assert_eq!(symbols[0].symbol_type, SymbolType::Function);
-        assert_eq!(symbols[0].parameters.len(), 2);
-    }
-
-    #[test]
-    fn test_extract_struct_fields_typed_params_and_new_ctor() {
-        let source = br#"
-package demo
-
-type User struct {
-	Name string
-	Age  int
-}
-
-func NewUser(name string, age int) *User {
-	return &User{Name: name, Age: age}
-}
-
-func Sum(a, b int) int {
-	return a + b
-}
-"#;
-        let plugin = GoPlugin::new().unwrap();
-        let symbols = plugin
-            .extract_symbols(Path::new("user.go"), source)
-            .unwrap();
-        let st = symbols
-            .iter()
-            .find(|s| s.name == "User" && s.symbol_type == SymbolType::Struct)
-            .expect("struct");
-        assert!(st.fields.iter().any(|f| f.name == "Name"));
-        assert!(st.fields.iter().any(|f| f.name == "Age"));
-        assert_eq!(
-            st.fields
-                .iter()
-                .find(|f| f.name == "Name")
-                .and_then(|f| f.field_type.as_deref()),
-            Some("string")
-        );
-
-        let sum = symbols.iter().find(|s| s.name == "Sum").expect("Sum");
-        assert_eq!(sum.parameters.len(), 2);
-        assert_eq!(sum.parameters[0].name, "a");
-        assert_eq!(sum.parameters[1].name, "b");
-        assert_eq!(sum.parameters[0].param_type.as_deref(), Some("int"));
-        assert_eq!(sum.parameters[1].param_type.as_deref(), Some("int"));
-
-        let ctor = symbols
-            .iter()
-            .find(|s| {
-                s.symbol_type == SymbolType::Function
-                    && s.metadata.get("is_constructor").and_then(|v| v.as_bool()) == Some(true)
-            })
-            .expect("constructor");
-        assert_eq!(ctor.name, "NewUser");
-        assert_eq!(ctor.qualified_name.as_deref(), Some("User.<init>"));
-        assert_eq!(ctor.parameters.len(), 2);
-        assert_eq!(ctor.parameters[0].param_type.as_deref(), Some("string"));
-        assert_eq!(ctor.parameters[1].param_type.as_deref(), Some("int"));
-    }
-
-    #[test]
-    fn test_extract_struct() {
-        let plugin = GoPlugin::new().unwrap();
-        let source = b"type User struct { Name string; Age int }";
-        let symbols = plugin
-            .extract_symbols(Path::new("test.go"), source)
-            .unwrap();
-
-        assert_eq!(symbols.len(), 1);
-        assert_eq!(symbols[0].name, "User");
-        assert_eq!(symbols[0].symbol_type, SymbolType::Struct);
-        assert_eq!(symbols[0].fields.len(), 2);
-    }
-
-    #[test]
-    fn test_extract_interface() {
-        let plugin = GoPlugin::new().unwrap();
-        let source = b"type Reader interface { Read(p []byte) (n int, err error) }";
-        let symbols = plugin
-            .extract_symbols(Path::new("test.go"), source)
-            .unwrap();
-
-        assert!(
-            symbols
-                .iter()
-                .any(|s| s.name == "Reader" && s.symbol_type == SymbolType::Interface)
-        );
-        let method = symbols
-            .iter()
-            .find(|s| s.name == "Read" && s.symbol_type == SymbolType::Function)
-            .expect("interface method");
-        assert_eq!(method.qualified_name.as_deref(), Some("Reader.Read"));
-    }
-
-    #[test]
-    fn test_method_receiver_qualified_and_selector_calls() {
-        let source = br#"
-package demo
-
-type Alpha struct{}
-func (a *Alpha) ListItems() int { return 1 }
-
-type Beta struct{}
-func (b *Beta) ListItems() int { return 2 }
-
-type Orch struct {
-	beta *Beta
-}
-func (o *Orch) Run() int {
-	return o.beta.ListItems()
-}
-"#;
-        let plugin = GoPlugin::new().unwrap();
-        let path = Path::new("demo.go");
-        let symbols = plugin.extract_symbols(path, source).unwrap();
-        let run = symbols.iter().find(|s| s.name == "Run").expect("Run");
-        assert_eq!(run.qualified_name.as_deref(), Some("Orch.Run"));
-        let rels = plugin.extract_relations(path, source, &symbols).unwrap();
-        let hit = rels.iter().find(|r| {
-            matches!(r.relation_type, RelationType::Calls)
-                && (r.from == "Orch.Run" || r.from == "Run")
-                && (r.to.contains("ListItems"))
-        });
-        assert!(hit.is_some(), "expected Run → ListItems, got {rels:?}");
-        let hit = hit.unwrap();
-        assert_eq!(hit.to_type_hint.as_deref(), Some("Beta"));
-        assert!(
-            hit.to.ends_with("Beta.ListItems")
-                || hit.to_qualified_hint.as_deref() == Some("Beta.ListItems"),
-            "got to={} hint={:?}",
-            hit.to,
-            hit.to_qualified_hint
-        );
-    }
-
-    #[test]
-    fn test_extract_all_single_pass_forward_calls_and_complexity() {
-        let source = br#"
-package demo
-
-func caller() {
-	helper()
-	if true {
-		return
-	}
-}
-
-func helper() {}
-"#;
-        let plugin = GoPlugin::new().unwrap();
-        let path = Path::new("test.go");
-        let result = plugin.extract_all(path, source).unwrap();
-        assert!(
-            result
-                .relations
-                .iter()
-                .any(|r| { r.relation_type == RelationType::Calls && r.to.contains("helper") }),
-            "forward Calls -> helper: {:?}",
-            result.relations
-        );
-        let caller = result
-            .symbols
-            .iter()
-            .find(|s| s.name == "caller")
-            .expect("caller");
-        let from_meta = complexity_from_metadata(caller).expect("rgctl_complexity on extract_all");
-        assert_eq!(from_meta.cyclomatic, 2);
-        assert_eq!(from_meta.returns, 1);
-        let via_api = plugin
-            .calculate_complexity(caller, source)
-            .unwrap()
-            .unwrap();
-        assert_eq!(via_api, from_meta);
-    }
-
-    #[test]
-    fn test_extract_relations_calls() {
-        let source = br#"
-package demo
-
-func caller() {
-    helper()
-}
-
-func helper() {}
-"#;
-        let plugin = GoPlugin::new().unwrap();
-        let path = Path::new("test.go");
-        let symbols = plugin.extract_symbols(path, source).unwrap();
-        let relations = plugin.extract_relations(path, source, &symbols).unwrap();
-        assert!(
-            relations.iter().any(|r| {
-                matches!(r.relation_type, RelationType::Calls)
-                    && r.to == "helper"
-                    && r.to_qualified_hint.as_deref() == Some("demo.helper")
-            }),
-            "expected Calls -> helper (hint demo.helper), got {relations:?}"
-        );
-    }
-
-    #[test]
-    fn test_implements_and_embed_extends() {
-        let source = br#"
-package demo
-
-type Runner interface {
-	Run()
-}
-
-type Remote struct{}
-func (r *Remote) Run() {}
-
-type Base struct{}
-func (b *Base) BaseMethod() {}
-
-type Derived struct {
-	Base
-}
-"#;
-        let plugin = GoPlugin::new().unwrap();
-        let path = Path::new("demo.go");
-        let symbols = plugin.extract_symbols(path, source).unwrap();
-        let relations = plugin.extract_relations(path, source, &symbols).unwrap();
-        assert!(
-            relations.iter().any(|r| {
-                matches!(r.relation_type, RelationType::Implements)
-                    && r.from == "Remote"
-                    && r.to == "Runner"
-            }),
-            "expected Remote IMPLEMENTS Runner, got {relations:?}"
-        );
-        assert!(
-            !relations.iter().any(|r| {
-                matches!(r.relation_type, RelationType::Implements) && r.from == "Runner"
-            }),
-            "interface must not IMPLEMENTS itself: {relations:?}"
-        );
-        assert!(
-            relations.iter().any(|r| {
-                matches!(r.relation_type, RelationType::Extends)
-                    && r.from == "Derived"
-                    && r.to == "Base"
-            }),
-            "expected Derived EXTENDS Base, got {relations:?}"
-        );
-    }
-
-    #[test]
-    fn test_imports_consts_alias_generics_metadata() {
-        let source = br#"
-package demo
-
-import (
-	"fmt"
-	tu "example.com/timeutil"
-)
-
-type Status int
-const (
-	StatusPending Status = iota
-	StatusActive
-)
-
-type UserID string
-
-type Box[T any] struct { Value T }
-
-func Identity[T any](v T) T { return v }
-"#;
-        let plugin = GoPlugin::new().unwrap();
-        let symbols = plugin
-            .extract_symbols(Path::new("demo.go"), source)
-            .unwrap();
-
-        assert!(
-            symbols.iter().any(|s| {
-                s.symbol_type == SymbolType::Import
-                    && s.name == "fmt"
-                    && s.qualified_name.as_deref() == Some("fmt")
-            }),
-            "missing fmt Import: {symbols:?}"
-        );
-        assert!(
-            symbols.iter().any(|s| {
-                s.symbol_type == SymbolType::Import
-                    && s.name == "tu"
-                    && s.qualified_name.as_deref() == Some("example.com/timeutil")
-            }),
-            "missing aliased Import: {symbols:?}"
-        );
-        assert!(
-            symbols.iter().any(|s| {
-                s.name == "StatusPending"
-                    && s.modifiers.iter().any(|m| m == "const")
-                    && s.metadata.get("is_const").and_then(|v| v.as_bool()) == Some(true)
-            }),
-            "missing const StatusPending"
-        );
-        assert!(
-            symbols
-                .iter()
-                .any(|s| { s.name == "UserID" && s.symbol_type == SymbolType::TypeAlias }),
-            "missing TypeAlias UserID"
-        );
-        let box_sym = symbols
-            .iter()
-            .find(|s| s.name == "Box" && s.symbol_type == SymbolType::Struct)
-            .expect("Box");
-        assert!(
-            box_sym
-                .metadata
-                .get("type_params")
-                .and_then(|v| v.as_str())
-                .is_some_and(|t| t.contains("T")),
-            "Box type_params: {:?}",
-            box_sym.metadata
-        );
-        let id = symbols
-            .iter()
-            .find(|s| s.name == "Identity")
-            .expect("Identity");
-        assert!(
-            id.metadata
-                .get("type_params")
-                .and_then(|v| v.as_str())
-                .is_some_and(|t| t.contains("T")),
-            "Identity type_params: {:?}",
-            id.metadata
-        );
-    }
-}
-
-#[cfg(test)]
-mod cri_promote {
-    use super::*;
-    #[test]
-    fn runtime_service_promotes_runpodsandbox() {
-        let path = Path::new(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../example/kubernetes/staging/src/k8s.io/cri-api/pkg/apis/services.go"
-        ));
-        let Ok(src) = std::fs::read(path) else {
-            eprintln!(
-                "skipping: kubernetes corpus not present at {}",
-                path.display()
-            );
-            return;
-        };
-        let plugin = GoPlugin::new().unwrap();
-        let symbols = plugin.extract_symbols(path, &src).unwrap();
-        let qns: Vec<_> = symbols
-            .iter()
-            .filter(|s| s.name == "RunPodSandbox")
-            .filter_map(|s| s.qualified_name.clone())
-            .collect();
-        assert!(
-            qns.iter().any(|q| q == "RuntimeService.RunPodSandbox"),
-            "{qns:?}"
-        );
-        assert!(
-            qns.iter().any(|q| q == "PodSandboxManager.RunPodSandbox"),
-            "{qns:?}"
-        );
-    }
-}
+#[path = "tests/plugin_tests.rs"]
+mod tests;

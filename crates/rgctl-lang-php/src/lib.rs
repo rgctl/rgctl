@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 #[cfg(test)]
 mod ast_coverage;
+mod dispatch;
 mod plugin;
 mod single_pass;
 pub use plugin::PhpPlugin;
@@ -20,3 +21,5 @@ pub use plugin::PhpPlugin;
 pub fn register(registry: &mut LanguageRegistry) {
     registry.register_language_plugin(Arc::new(PhpPlugin::new().expect("init PhpPlugin")));
 }
+
+mod semantics;

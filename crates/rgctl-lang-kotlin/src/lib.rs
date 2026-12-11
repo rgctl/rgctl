@@ -17,3 +17,6 @@ pub use plugin::KotlinPlugin;
 pub fn register(registry: &mut LanguageRegistry) {
     registry.register_language_plugin(Arc::new(KotlinPlugin::new().expect("init KotlinPlugin")));
 }
+
+mod semantics;
+mod signature;

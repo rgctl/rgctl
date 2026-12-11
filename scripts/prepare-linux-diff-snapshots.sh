@@ -110,4 +110,4 @@ echo "  RUST_LOG=info,profile=info $RGCTL -f json diff \\"
 echo "    --base $OUT/base --head $OUT/head"
 echo
 echo "Or gate:"
-echo "  cargo test --release --test cold_profile_gates linux_cold_diff_within_baseline -- --ignored --nocapture"
+echo "  cargo test --release --test scale_perf linux_cold_diff_within_baseline -- --ignored --nocapture"

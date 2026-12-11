@@ -1,0 +1,22 @@
+[package]
+name = "tree-sitter-groovy"
+version = "0.1.2+rgctl.1"
+edition = "2021"
+license = "MIT"
+description = "Pinned Groovy grammar with legacy-compatible rgctl corrections"
+repository = "https://github.com/amaanq/tree-sitter-groovy"
+build = "bindings/rust/build.rs"
+autotests = false
+autoexamples = false
+
+[lib]
+path = "bindings/rust/lib.rs"
+doctest = false
+
+[dependencies]
+tree-sitter-language = "0.1"
+
+[build-dependencies]
+cc = "1.2"
+
+[workspace]

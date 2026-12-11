@@ -22,7 +22,7 @@ Hardware and OS where the **latest numbers below** were recorded. This is a **de
 | Mode | In-repo artifacts in `{corpus}/.rgctl/` |
 | Isolation | **None** — desktop apps, thermal limits, and APFS cache affect wall time |
 
-Re-profile on **your** hardware before changing baselines in `tests/cold_profile_gates.rs`.
+Re-profile on **your** hardware before changing baselines in `tests/scale_perf/cold_profile_gates.rs`.
 
 ---
 
@@ -58,7 +58,7 @@ Warm or partial `.rgctl/` caches **invalidate** wall times (often seconds instea
 
 ```bash
 cargo build --release --bin rgctl
-cargo test --release --test cold_profile_gates -- --ignored --nocapture --test-threads=1
+cargo test --release --test scale_perf cold_profile_gates -- --ignored --nocapture --test-threads=1
 ```
 
 | Gate | Corpus | Discover flags | Baseline (wall, +10%) |
@@ -82,7 +82,7 @@ cargo test --release --test cold_profile_gates -- --ignored --nocapture --test-t
 | `pr_check_rgctl_graph_slice_within_baseline` | `crates/rgctl-graph` | delta `pr-check` (base cache only) | **1.0 s** |
 | `linux_cold_diff_within_baseline` | `example/linux/.rgctl-diff` | `diff` (prep script; not discover) | **30 s** provisional |
 
-Gates call `run_cold_discover_timed` in `tests/cold_profile_gates.rs` (`-r <corpus>`, `discover . -v`).
+Gates call `run_cold_discover_timed` in `tests/scale_perf/cold_profile_gates.rs` (`-r <corpus>`, `discover . -v`).
 
 **Cold diff** (compare path only): `./scripts/prepare-linux-diff-snapshots.sh` then `linux_cold_diff_within_baseline`. See [Cold diff profile](#cold-diff-profile-linux-two-ref-pair).
 
@@ -141,7 +141,7 @@ document metasfresh sampling; Gate A (linux cold discover) is N/A unless the def
 
 | Line | Meaning |
 |------|---------|
-| `[profile] discover summary` | Wall time, `pre_index_secs` (`file_discover` + `detect_changes`), `index_secs`, `post_index_secs`, `accounted_secs` (`\|wall_secs - accounted_secs\| < 0.5 s` gated in `tests/profile_stage_accounting.rs`), peak RSS (`peak_rss_mb`, `ingest_peak_rss_mb`, `analysis_peak_rss_mb`), node/function counts |
+| `[profile] discover summary` | Wall time, `pre_index_secs` (`file_discover` + `detect_changes`), `index_secs`, `post_index_secs`, `accounted_secs` (`\|wall_secs - accounted_secs\| < 0.5 s` gated in `tests/cli_contracts/profile_stage_accounting.rs`), peak RSS (`peak_rss_mb`, `ingest_peak_rss_mb`, `analysis_peak_rss_mb`), node/function counts |
 | `[profile] stage` | Per-stage wall seconds and `%` of discover wall (`file_discover`, `detect_changes`, `index_extract`, `extract_pass1`, `index_graph_build`, `graph_resolution_index`, `graph_pass2`, `graph_spill_columnar`, `parked_save`, `cold_open`, `topology`, `community`, `community_labels`, `complexity`, `centrality`, `structural_sketch`, `semantic_index`, …) |
 | `[profile] extract cpu stage` | CPU-sum across extract workers (`extract_read`, `extract_parse`); may exceed `index_extract` wall |
 | `[profile] centrality breakdown` | PageRank / betweenness / harmonic sub-times |
@@ -332,7 +332,7 @@ cargo build --release --bin rgctl
 RUST_LOG=info,profile=info ./target/release/rgctl -f json diff \
   example/linux/.rgctl-diff/base \
   example/linux/.rgctl-diff/head
-cargo test --release --test cold_profile_gates linux_cold_diff_within_baseline -- --ignored --nocapture
+cargo test --release --test scale_perf linux_cold_diff_within_baseline -- --ignored --nocapture
 ```
 
 | Gate | Artifacts | Baseline (wall, +10%) |
@@ -424,7 +424,7 @@ Tier-1 language `extract_all` migrated to `ScopeStack` + `KindDispatchTable` + `
 
 ## Related
 
-- `tests/cold_profile_gates.rs` — baselines and `TOLERANCE` (+10%)
+- `tests/scale_perf/cold_profile_gates.rs` — baselines and `TOLERANCE` (+10%)
 - `example/README.md` — fetch script and optional corpora
 - `docs/analysis-architecture.md` — discover pipeline and centrality gating
 - [`AGENTS.md`](../../AGENTS.md) — agent-facing cold-profile + Gate A/B summary (canonical for contributors)

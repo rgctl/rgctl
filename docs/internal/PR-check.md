@@ -61,9 +61,9 @@ Evidence:
 - [ ] Confirm no accidental functionality loss in core behavior.
 - [ ] Validate new/changed behaviors with targeted tests.
 - [ ] Check cross-feature consistency (graph, blast, semantic, CFG agreement):
-  - `cargo test --test cross_feature_qe`
+  - `cargo test --test cli_contracts cross_feature_qe::`
 - [ ] Check CLI behavior for affected features:
-  - `cargo test --test markdown_context_cli`
+  - `cargo test --test cli_contracts markdown_context_cli::`
 
 Evidence:
 
@@ -130,7 +130,7 @@ Evidence table:
 
 Example:
 
-- `cargo test --release --test cold_profile_gates -- --ignored --nocapture --test-threads=1 <gate_name>`
+- `cargo test --release --test scale_perf cold_profile_gates -- --ignored --nocapture --test-threads=1 <gate_name>`
 
 Evidence:
 

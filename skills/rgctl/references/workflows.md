@@ -261,7 +261,7 @@ Report `.pagerank.top` entries — JSON already includes `name`, `qualified_name
 **User intent:** *"Export a GraphSON archive to preserve the baseline before refactoring"*
 
 ```bash
-rgctl cpg export --format graphson --output cpg.json --path-contains src/
+rgctl cpg export --export-format graphson --export-output cpg.json --path-contains src/
 ```
 
 Writes a **file**; success is typically a text summary. Needs prior `discover --with-cfg` for a useful L_proc-rich export.

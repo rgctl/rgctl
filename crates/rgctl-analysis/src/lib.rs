@@ -11,6 +11,7 @@ pub mod blast_radius_scc;
 pub mod blast_slice_handoff;
 pub mod boundary;
 pub mod calendar_policy;
+pub mod call_bindings;
 pub mod callgraph;
 pub mod centrality;
 pub mod centrality_approx;
@@ -40,11 +41,13 @@ pub mod hash_maps;
 pub mod interprocedural_cfg;
 pub mod interprocedural_slicing;
 pub mod language_profile;
+pub mod local_value_flow;
 pub mod macro_call_index;
 pub mod macro_call_lookup;
 pub mod migration;
 pub mod mro;
 pub mod node_lookup;
+pub mod operands;
 pub mod pdg;
 pub mod policy;
 pub mod policy_diff;
@@ -237,7 +240,7 @@ pub use review_paths::{
     AmbiguousCandidate, CallEdgeCounts, ChangeSummary, DEFAULT_DOWNSTREAM_DEPTH,
     DEFAULT_FANOUT_CAP, DEFAULT_MAX_NEIGHBOR_NODES, DEFAULT_MAX_SYMBOLS, DEFAULT_UPSTREAM_DEPTH,
     PathDelta, ReviewPathsOptions, ReviewPathsReport, SideLocation, SymbolPathReport,
-    TruncationFlags, UnscoredFile, build_review_paths_report,
+    TruncationFlags, UnscoredFile, build_review_paths_report, build_review_paths_report_with_roots,
 };
 pub use scip_overlay::{
     ScipOverlayStats, apply_scip_index, apply_scip_overlay, load_scip_index, normalize_path,
@@ -245,7 +248,7 @@ pub use scip_overlay::{
 };
 pub use scoped_policy::{
     build_pr_check_centrality, collect_upstream_call_closure, hydrate_subset,
-    load_centrality_cache, scope_entity_ids,
+    load_centrality_cache, scope_entity_ids, scope_entity_ids_with_roots,
 };
 pub use semantic_code_daemon::{
     CODE_DAEMON_MAX_SEQ_LEN, CODE_DAEMON_MODEL_ID, CODE_DAEMON_MRL_DIMS, CODE_DAEMON_NATIVE_DIMS,
@@ -302,3 +305,31 @@ pub use violation_ledger::{
     VIOLATION_LEDGER_FILE, ViolationLedger, ViolationLedgerEntry, ledger_entry_from_delta,
 };
 pub use wl_hash::{CanonicalEdgeTag, CanonicalStatementKind, WeisfeilerLehmanHasher};
+
+/// Bounded possible-type origins over native value transfers.
+pub mod value_origins;
+
+/// Declaration-qualified scope/environment transfers from cached native syntax.
+pub mod environment;
+#[cfg(test)]
+#[path = "tests/tier1_deferred_tests.rs"]
+mod tier1_deferred_tests;
+#[cfg(test)]
+#[path = "tests/tier1_environment_tests.rs"]
+mod tier1_environment_tests;
+#[cfg(test)]
+#[path = "tests/tier1_lookup_tests.rs"]
+mod tier1_lookup_tests;
+#[cfg(test)]
+#[path = "tests/tier1_operand_tests.rs"]
+mod tier1_operand_tests;
+
+/// Bounded dispatch refinement from completely known local receiver producers.
+pub mod receiver_closure;
+
+pub mod context_receivers;
+/// Complete producer checks across native direct argument/return bindings.
+pub mod receiver_program;
+
+/// Cached native declaration guards for receiver completeness consumers.
+pub mod receiver_scope;

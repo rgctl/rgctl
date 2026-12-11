@@ -196,6 +196,11 @@ class Widget extends Base implements Repo<String> {
 def scriptHelper(String x) {
     x
 }
+
+trait GrammarCoverageTrait {
+    int grammarTarget() { return 1; }
+    def grammarPointer() { return this.&grammarTarget; }
+}
 "#,
         ),
         (

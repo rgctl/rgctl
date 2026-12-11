@@ -317,7 +317,7 @@ When adding or fixing language support:
 | Add a graph algorithm (impact, metrics, flow) | `rgctl-analysis` |
 | Add a CLI flag or subcommand | `src/cli/` + call into library crate |
 | Add `--depth` or query-tier behavior | `graph_utils` filter + `blast_radius.rs` paths (cache, lite, full) |
-| Add CLI JSON schema / field | `src/cli/<command>_output.rs` + `tests/cli_output/` (Layer 1) |
+| Add CLI JSON schema / field | `src/cli/<command>_output.rs` + `tests/cli_contracts/cli_output/` (Layer 1) |
 | Add subprocess regression for CLI | `subprocess_golden_path.rs` (narrow) or `all_commands_sanity.rs` (full audit) + `tests/fixtures/` |
 | Add a structured query filter or verb | `rgctl-graph` + `src/cli/structured_query.rs` |
 | Add HTML/Mermaid/GraphML output | `rgctl-export` |

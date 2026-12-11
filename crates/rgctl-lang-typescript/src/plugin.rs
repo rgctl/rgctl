@@ -29,6 +29,13 @@ impl TypeScriptPlugin {
     fn find_containing_class_name(&self, node: Node, source: &[u8]) -> Option<String> {
         let mut current = node;
         while let Some(parent) = current.parent() {
+            if parent.kind() == "class"
+                && parent.child_by_field_name("name").is_none()
+                && let Some(name) =
+                    rgctl_plugin_helpers::ecmascript::default_export_class_name(parent, source)
+            {
+                return Some(name);
+            }
             if matches!(
                 parent.kind(),
                 "class_declaration" | "abstract_class_declaration"
@@ -350,7 +357,7 @@ impl TypeScriptPlugin {
 
         for child in node.children(&mut cursor) {
             match child.kind() {
-                "identifier" | "property_identifier" => {
+                "identifier" | "property_identifier" | "private_property_identifier" => {
                     if name.is_none() && !is_expr {
                         name = Some(child.utf8_text(source)?.to_string());
                     }
@@ -517,11 +524,13 @@ impl TypeScriptPlugin {
             }
         }
 
-        let name = name.ok_or_else(|| Error::ParseError {
-            file: file_path.into(),
-            line: node.start_position().row + 1,
-            message: "Class missing name".to_string(),
-        })?;
+        let name = name
+            .or_else(|| rgctl_plugin_helpers::ecmascript::default_export_class_name(node, source))
+            .ok_or_else(|| Error::ParseError {
+                file: file_path.into(),
+                line: node.start_position().row + 1,
+                message: "Class missing name".to_string(),
+            })?;
 
         let mut symbol = Symbol {
             name: name.clone(),
@@ -978,7 +987,29 @@ impl TypeScriptPlugin {
                 symbols.push(plugin.extract_function(node, source, file_path)?);
             }
             match node.kind() {
-                "class_declaration" | "abstract_class_declaration" => {
+                "function_signature" => {
+                    symbols.push(plugin.extract_function(node, source, file_path)?);
+                }
+                "method_signature"
+                    if node
+                        .parent()
+                        .is_some_and(|parent| parent.kind() == "class_body") =>
+                {
+                    if let Some(owner) = plugin.find_containing_class_name(node, source) {
+                        symbols.push(
+                            plugin.extract_method_signature(node, source, file_path, &owner)?,
+                        );
+                    }
+                }
+
+                "class_declaration" | "abstract_class_declaration" | "class"
+                    if node.kind() != "class"
+                        || (node.child_by_field_name("name").is_none()
+                            && rgctl_plugin_helpers::ecmascript::default_export_class_name(
+                                node, source,
+                            )
+                            .is_some()) =>
+                {
                     symbols.push(plugin.extract_class(node, source, file_path)?);
                 }
                 "abstract_method_signature" => {
@@ -1026,6 +1057,12 @@ impl TypeScriptPlugin {
                     ));
                 }
                 "export_statement" => {
+                    symbols.extend(rgctl_plugin_helpers::ecmascript::extract_reexport_symbols(
+                        node,
+                        source,
+                        file_path,
+                        "typescript",
+                    ));
                     if let Some(sym) = plugin.extract_export_type_symbol(node, source, file_path) {
                         symbols.push(sym);
                     }
@@ -1078,8 +1115,11 @@ impl TypeScriptPlugin {
             .filter(|s| s.symbol_type == SymbolType::Class)
             .map(|s| (s.name.clone(), s.fields.clone()))
             .collect();
-        let mut lexical_targets = rgctl_plugin_api::LexicalCallTargets::new("typescript");
+        let mut lexical_targets =
+            rgctl_plugin_api::LexicalCallTargets::with_semantics(&crate::semantics::SEMANTICS);
+        let call_file_index = CallFileIndex::new(file_path, symbols);
         let mut stack = vec![(root, 0usize)];
+        let mut import_call_sites = Vec::new();
 
         while let Some((node, depth)) = stack.pop() {
             lexical_targets.observe(node, source);
@@ -1090,47 +1130,18 @@ impl TypeScriptPlugin {
             if node.kind() == "call_expression"
                 && let Some(from_fn) = containing_function(node, &function_symbols)
             {
-                let callee = node
-                    .child_by_field_name("function")
-                    .and_then(|n| callee_name(n, source))
-                    .or_else(|| callee_name(node, source));
-                if let Some(callee) = callee.filter(|c| !c.is_empty()) {
-                    let from = from_fn
-                        .qualified_name
-                        .clone()
-                        .unwrap_or_else(|| from_fn.name.clone());
-                    let (to_type_hint, to_qualified_hint) =
-                        self.infer_ts_call_hints(node, source, from_fn, &class_fields);
-                    let mut meta = serde_json::json!({ "language": "typescript" });
-                    if self.is_unresolved_call(node, source) {
-                        meta["unresolved"] = serde_json::Value::Bool(true);
-                    }
-                    let same_file_matches: Vec<_> = symbols
-                        .iter()
-                        .filter(|s| {
-                            s.name == callee
-                                && s.symbol_type == SymbolType::Function
-                                && s.location.file == file_path.to_string_lossy()
-                        })
-                        .collect();
-                    let local_target = match same_file_matches.as_slice() {
-                        [only] => only
-                            .qualified_name
-                            .clone()
-                            .unwrap_or_else(|| callee.clone()),
-                        _ => to_qualified_hint.clone().unwrap_or_else(|| callee.clone()),
-                    };
-                    relations.push(Relation {
-                        from,
-                        to: local_target,
-                        relation_type: RelationType::Calls,
-                        location: source_location(node, &file_path.to_string_lossy()),
-                        metadata: meta,
-                        to_qualified_hint,
-                        to_type_hint,
-                        ..Default::default()
-                    });
-                }
+                let before = relations.len();
+                self.emit_ts_call(
+                    node,
+                    source,
+                    file_path,
+                    symbols,
+                    &call_file_index,
+                    from_fn,
+                    &class_fields,
+                    relations,
+                );
+                import_call_sites.push((node, before..relations.len()));
             }
 
             let mut cursor = node.walk();
@@ -1139,24 +1150,26 @@ impl TypeScriptPlugin {
                 stack.push((child, depth + 1));
             }
         }
-        lexical_targets.apply(file_path, symbols, relations);
-    }
-
-    pub(crate) fn is_unresolved_call(&self, call: Node, source: &[u8]) -> bool {
-        let Some(func) = call.child_by_field_name("function") else {
-            return false;
-        };
-        if func.kind() != "member_expression" {
-            return false;
-        }
-        let property = func.child_by_field_name("property");
-        match property.map(|p| p.kind()) {
-            Some("property_identifier") | Some("private_property_identifier") => false,
-            Some("computed_property_name") => true,
-            None => true,
-            _ => property
-                .and_then(|p| p.utf8_text(source).ok())
-                .is_some_and(|t| t.starts_with('[')),
+        let contracts = crate::member_contracts::CallContracts::new(
+            symbols,
+            root,
+            source,
+            rgctl_plugin_helpers::qualified_names::file_module(file_path),
+        );
+        let values = lexical_targets.value_visibility();
+        lexical_targets.apply_with_visibility(file_path, symbols, relations, &values);
+        let import_index = rgctl_plugin_api::ImportCallIndex::new(symbols);
+        let namespace_calls = crate::semantics::NamespaceCalls::new(symbols);
+        for (node, range) in import_call_sites {
+            namespace_calls.annotate(node, source, &values, &mut relations[range.clone()]);
+            crate::semantics::annotate_import_call(
+                node,
+                source,
+                &import_index,
+                &values,
+                &mut relations[range.clone()],
+            );
+            contracts.annotate(node, source, symbols, &values, &mut relations[range]);
         }
     }
 
@@ -1569,52 +1582,33 @@ impl TypeScriptPlugin {
         source: &[u8],
         file_path: &Path,
         symbols: &[Symbol],
+        call_file_index: &CallFileIndex<'_>,
         from_fn: &Symbol,
         class_fields: &HashMap<String, Vec<Field>>,
         relations: &mut Vec<Relation>,
     ) {
-        let callee = node
-            .child_by_field_name("function")
-            .and_then(|n| callee_name(n, source))
-            .or_else(|| callee_name(node, source));
-        let Some(callee) = callee.filter(|c| !c.is_empty()) else {
-            return;
-        };
-        let from = from_fn
-            .qualified_name
-            .clone()
-            .unwrap_or_else(|| from_fn.name.clone());
-        let (to_type_hint, to_qualified_hint) =
-            self.infer_ts_call_hints(node, source, from_fn, class_fields);
-        let mut meta = serde_json::json!({ "language": "typescript" });
-        if self.is_unresolved_call(node, source) {
-            meta["unresolved"] = serde_json::Value::Bool(true);
+        let binding = crate::semantics::call_binding(node);
+        let start = relations.len();
+        push_call_relation_from_indexed_with_binding(
+            node,
+            source,
+            file_path,
+            symbols,
+            call_file_index,
+            from_fn,
+            "typescript",
+            binding,
+            relations,
+        );
+        if binding == CallBinding::Receiver {
+            let (type_hint, qualified_hint) =
+                self.infer_ts_call_hints(node, source, from_fn, class_fields);
+            for relation in &mut relations[start..] {
+                relation.to_type_hint.clone_from(&type_hint);
+                relation.to_qualified_hint.clone_from(&qualified_hint);
+                relation.inferred_callable_owner = false;
+            }
         }
-        let same_file_matches: Vec<_> = symbols
-            .iter()
-            .filter(|s| {
-                s.name == callee
-                    && s.symbol_type == SymbolType::Function
-                    && s.location.file == file_path.to_string_lossy()
-            })
-            .collect();
-        let local_target = match same_file_matches.as_slice() {
-            [only] => only
-                .qualified_name
-                .clone()
-                .unwrap_or_else(|| callee.clone()),
-            _ => to_qualified_hint.clone().unwrap_or_else(|| callee.clone()),
-        };
-        relations.push(Relation {
-            from,
-            to: local_target,
-            relation_type: RelationType::Calls,
-            location: source_location(node, &file_path.to_string_lossy()),
-            metadata: meta,
-            to_qualified_hint,
-            to_type_hint,
-            ..Default::default()
-        });
     }
 }
 
@@ -1738,6 +1732,9 @@ impl Default for TypeScriptPlugin {
 }
 
 impl LanguagePlugin for TypeScriptPlugin {
+    fn semantics(&self) -> Option<&'static rgctl_plugin_api::LanguageSemantics> {
+        Some(&crate::semantics::SEMANTICS)
+    }
     fn language_id(&self) -> &str {
         "typescript"
     }
@@ -1759,6 +1756,7 @@ impl LanguagePlugin for TypeScriptPlugin {
             &mut symbols,
             &mut [],
         );
+        crate::member_contracts::stamp_owners(&mut symbols);
         Ok(symbols)
     }
 
@@ -1789,6 +1787,7 @@ impl LanguagePlugin for TypeScriptPlugin {
             &mut sym_copy,
             &mut relations,
         );
+        crate::member_contracts::qualify_heritage(&sym_copy, &mut relations);
         Ok(relations)
     }
 
@@ -1868,427 +1867,6 @@ impl LanguagePlugin for TypeScriptPlugin {
         }
     }
 }
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_typescript_plugin_language_id() {
-        let plugin = TypeScriptPlugin::new().unwrap();
-        assert_eq!(plugin.language_id(), "typescript");
-    }
-
-    #[test]
-    fn test_typescript_plugin_file_extensions() {
-        let plugin = TypeScriptPlugin::new().unwrap();
-        assert_eq!(plugin.file_extensions(), vec!["ts", "tsx"]);
-    }
-
-    #[test]
-    fn test_extract_function() {
-        let plugin = TypeScriptPlugin::new().unwrap();
-        let source = b"function add(a: number, b: number): number { return a + b; }";
-        let symbols = plugin
-            .extract_symbols(Path::new("test.ts"), source)
-            .unwrap();
-
-        assert!(!symbols.is_empty());
-        let add_fn = symbols
-            .iter()
-            .find(|s| s.name == "add")
-            .expect("add function not found");
-        assert_eq!(add_fn.symbol_type, SymbolType::Function);
-        assert_eq!(add_fn.parameters.len(), 2);
-    }
-
-    #[test]
-    fn test_extract_arrow_function() {
-        let plugin = TypeScriptPlugin::new().unwrap();
-        let source = b"const multiply = (x: number, y: number): number => x * y;";
-        let symbols = plugin
-            .extract_symbols(Path::new("test.ts"), source)
-            .unwrap();
-
-        assert_eq!(symbols.len(), 1);
-        assert_eq!(symbols[0].symbol_type, SymbolType::Function);
-        assert_eq!(symbols[0].name, "multiply");
-    }
-
-    #[test]
-    fn test_extract_named_arrows_distinct() {
-        let plugin = TypeScriptPlugin::new().unwrap();
-        let source = br#"
-export function declaredAdd(a: number, b: number): number { return a + b; }
-export const arrowAdd = (a: number, b: number): number => a + b;
-const arrowHelper = (): number => 1;
-const api = { fetchAll: async (): Promise<number> => 0 };
-class C { foo = (): number => 2; }
-[1].map((x) => x + 1);
-"#;
-        let symbols = plugin
-            .extract_symbols(Path::new("arrows.ts"), source)
-            .unwrap();
-        let names: Vec<_> = symbols
-            .iter()
-            .filter(|s| s.symbol_type == SymbolType::Function)
-            .map(|s| s.name.as_str())
-            .collect();
-        assert!(names.contains(&"declaredAdd"), "{names:?}");
-        assert!(names.contains(&"arrowAdd"), "{names:?}");
-        assert!(names.contains(&"arrowHelper"), "{names:?}");
-        assert!(names.contains(&"fetchAll"), "{names:?}");
-        assert!(names.contains(&"foo"), "{names:?}");
-        assert!(
-            names.iter().any(|n| n.starts_with("anonymous@L")),
-            "callback should stay span-disambiguated anonymous: {names:?}"
-        );
-        // Declarations must not also emit a body-less keyword duplicate.
-        let decl_dupes: Vec<_> = names
-            .iter()
-            .filter(|n| n.starts_with("anonymous@L"))
-            .collect();
-        assert_eq!(
-            decl_dupes.len(),
-            1,
-            "only the map callback should be anonymous, got {names:?}"
-        );
-    }
-
-    #[test]
-    fn test_function_declaration_has_no_anonymous_duplicate() {
-        let plugin = TypeScriptPlugin::new().unwrap();
-        let source = br#"
-export function gamma(n: number): number {
-  return n + 1;
-}
-"#;
-        let symbols = plugin
-            .extract_symbols(Path::new("gamma.ts"), source)
-            .unwrap();
-        let fns: Vec<_> = symbols
-            .iter()
-            .filter(|s| s.symbol_type == SymbolType::Function)
-            .map(|s| s.name.as_str())
-            .collect();
-        assert_eq!(fns, vec!["gamma"], "unexpected functions: {fns:?}");
-    }
-
-    #[test]
-    fn test_extract_class() {
-        let plugin = TypeScriptPlugin::new().unwrap();
-        let source = b"class User { name: string; age: number; }";
-        let symbols = plugin
-            .extract_symbols(Path::new("test.ts"), source)
-            .unwrap();
-
-        assert_eq!(symbols.len(), 1);
-        assert_eq!(symbols[0].name, "User");
-        assert_eq!(symbols[0].symbol_type, SymbolType::Class);
-        assert_eq!(symbols[0].fields.len(), 2);
-    }
-
-    #[test]
-    fn test_extract_interface() {
-        let plugin = TypeScriptPlugin::new().unwrap();
-        let source = b"interface Person { name: string; age: number; }";
-        let symbols = plugin
-            .extract_symbols(Path::new("test.ts"), source)
-            .unwrap();
-
-        assert!(!symbols.is_empty());
-        let person_iface = symbols
-            .iter()
-            .find(|s| s.name == "Person")
-            .expect("Person interface not found");
-        assert_eq!(person_iface.symbol_type, SymbolType::Interface);
-        // Fields extraction may vary based on tree-sitter parsing
-        // The important thing is we found the interface
-    }
-
-    #[test]
-    fn test_extract_enum_and_type_alias() {
-        let plugin = TypeScriptPlugin::new().unwrap();
-        let source = br#"
-enum Status { Pending, Done }
-type Id = string | number;
-"#;
-        let symbols = plugin
-            .extract_symbols(Path::new("types.ts"), source)
-            .unwrap();
-        let en = symbols
-            .iter()
-            .find(|s| s.name == "Status" && s.symbol_type == SymbolType::Enum)
-            .expect("Status enum");
-        assert!(
-            en.fields.iter().any(|f| f.name == "Pending"),
-            "enum members: {:?}",
-            en.fields
-        );
-        let alias = symbols
-            .iter()
-            .find(|s| s.name == "Id" && s.symbol_type == SymbolType::TypeAlias)
-            .expect("Id type alias");
-        assert!(
-            alias
-                .signature
-                .as_deref()
-                .is_some_and(|s| s.contains("string")),
-            "alias signature: {:?}",
-            alias.signature
-        );
-    }
-
-    #[test]
-    fn test_extract_relations_calls() {
-        let source = br#"
-function caller(): void {
-    helper();
-}
-
-function helper(): void {}
-"#;
-        let plugin = TypeScriptPlugin::new().unwrap();
-        let path = Path::new("test.ts");
-        let symbols = plugin.extract_symbols(path, source).unwrap();
-        let relations = plugin.extract_relations(path, source, &symbols).unwrap();
-        assert!(
-            relations
-                .iter()
-                .any(|r| matches!(r.relation_type, RelationType::Calls) && r.to == "test.helper"),
-            "expected Calls -> helper, got {relations:?}"
-        );
-    }
-
-    #[test]
-    fn test_extract_fields_and_constructor() {
-        let source = br#"
-class OrderDTO {
-  orderId: string;
-  status: string;
-
-  constructor(orderId: string, status: string) {
-    this.orderId = orderId;
-    this.status = status;
-  }
-}
-"#;
-        let plugin = TypeScriptPlugin::new().unwrap();
-        let symbols = plugin
-            .extract_symbols(Path::new("OrderDTO.ts"), source)
-            .unwrap();
-        let class = symbols
-            .iter()
-            .find(|s| s.name == "OrderDTO" && s.symbol_type == SymbolType::Class)
-            .expect("class");
-        assert!(class.fields.iter().any(|f| f.name == "orderId"));
-        assert!(class.fields.iter().any(|f| f.name == "status"));
-        assert_eq!(
-            class
-                .fields
-                .iter()
-                .find(|f| f.name == "orderId")
-                .and_then(|f| f.field_type.as_deref()),
-            Some("string")
-        );
-        let ctor = symbols
-            .iter()
-            .find(|s| {
-                s.symbol_type == SymbolType::Function
-                    && s.metadata.get("is_constructor").and_then(|v| v.as_bool()) == Some(true)
-            })
-            .expect("constructor");
-        assert_eq!(ctor.name, "OrderDTO");
-        assert_eq!(ctor.qualified_name.as_deref(), Some("OrderDTO.<init>"));
-        assert_eq!(ctor.parameters.len(), 2);
-        assert_eq!(ctor.parameters[0].param_type.as_deref(), Some("string"));
-        assert_eq!(ctor.parameters[1].param_type.as_deref(), Some("string"));
-    }
-
-    #[test]
-    fn test_import_and_type_only() {
-        let source = br#"import type { Foo } from './foo';
-import { bar } from 'lodash';"#;
-        let plugin = TypeScriptPlugin::new().unwrap();
-        let symbols = plugin.extract_symbols(Path::new("m.ts"), source).unwrap();
-        let imports: Vec<_> = symbols
-            .iter()
-            .filter(|s| s.symbol_type == SymbolType::Import)
-            .collect();
-        assert!(imports.len() >= 2, "expected imports, got {imports:?}");
-        assert!(
-            imports.iter().any(|s| {
-                s.metadata.get("is_type_only").and_then(|v| v.as_bool()) == Some(true)
-            })
-        );
-    }
-
-    #[test]
-    fn test_heritage_implements_and_interface_extends() {
-        let source = br#"
-interface IBase { run(): void; }
-interface IDerived extends IBase { extra(): void; }
-class Service implements IDerived {
-  run() {}
-  extra() {}
-}"#;
-        let plugin = TypeScriptPlugin::new().unwrap();
-        let path = Path::new("h.ts");
-        let symbols = plugin.extract_symbols(path, source).unwrap();
-        let relations = plugin.extract_relations(path, source, &symbols).unwrap();
-        assert!(
-            relations
-                .iter()
-                .any(|r| r.relation_type == RelationType::Implements),
-            "missing Implements: {relations:?}"
-        );
-        assert!(
-            relations
-                .iter()
-                .any(|r| r.relation_type == RelationType::Extends && r.to == "IBase"),
-            "missing interface Extends: {relations:?}"
-        );
-    }
-
-    #[test]
-    fn test_decorators_annotated_with() {
-        let source = br#"
-@Controller('orders')
-class OrdersController {
-  @Get()
-  list() {}
-}"#;
-        let plugin = TypeScriptPlugin::new().unwrap();
-        let path = Path::new("d.ts");
-        let symbols = plugin.extract_symbols(path, source).unwrap();
-        let relations = plugin.extract_relations(path, source, &symbols).unwrap();
-        assert!(
-            relations
-                .iter()
-                .any(|r| r.relation_type == RelationType::AnnotatedWith && r.to == "Controller"),
-            "expected Controller decorator: {relations:?}"
-        );
-    }
-
-    #[test]
-    fn test_decorators_on_exported_class() {
-        let source = br#"
-@Controller('orders')
-export class OrdersControllerFixture {
-  @Get()
-  list() {}
-}"#;
-        let plugin = TypeScriptPlugin::new().unwrap();
-        let path = Path::new("d.ts");
-        let symbols = plugin.extract_symbols(path, source).unwrap();
-        let relations = plugin.extract_relations(path, source, &symbols).unwrap();
-        assert!(
-            relations
-                .iter()
-                .any(|r| r.relation_type == RelationType::AnnotatedWith),
-            "expected AnnotatedWith on exported class: {relations:?}"
-        );
-    }
-
-    #[test]
-    fn test_method_fqn_and_instantiates() {
-        let source = br#"
-class OrderService {
-  checkout(): void {
-    const dto = new OrderDto();
-    this.repo.save(dto);
-  }
-}
-class OrderDto {}
-class Repo { save(x: OrderDto): void {} }
-"#;
-        let plugin = TypeScriptPlugin::new().unwrap();
-        let path = Path::new("s.ts");
-        let symbols = plugin.extract_symbols(path, source).unwrap();
-        let checkout = symbols.iter().find(|s| s.name == "checkout").unwrap();
-        assert_eq!(
-            checkout.qualified_name.as_deref(),
-            Some("OrderService.checkout")
-        );
-        let relations = plugin.extract_relations(path, source, &symbols).unwrap();
-        assert!(
-            relations
-                .iter()
-                .any(|r| r.relation_type == RelationType::Instantiates && r.to == "OrderDto"),
-            "expected Instantiates: {relations:?}"
-        );
-    }
-
-    #[test]
-    fn nestjs_extract_all_emits_exposes_route_and_controller_tags() {
-        let source = br#"
-@Controller('users')
-export class UsersController {
-  constructor(private readonly svc: UserService) {}
-
-  @Get(':id')
-  findOne(@Param('id') id: string) {
-    return this.svc.get(id);
-  }
-}
-
-@Injectable()
-export class UserService {
-  get(id: string) { return id; }
-}
-"#;
-        let plugin = TypeScriptPlugin::new().unwrap();
-        let result = plugin
-            .extract_all(Path::new("users.controller.ts"), source)
-            .unwrap();
-        let routes: Vec<_> = result
-            .relations
-            .iter()
-            .filter(|r| r.relation_type == RelationType::ExposesRoute)
-            .map(|r| r.to.as_str())
-            .collect();
-        assert_eq!(
-            routes,
-            vec!["GET /users/:id"],
-            "expected only GET /users/:id (no false-positive from this.svc.get(id)), got {routes:?}"
-        );
-        let injects: Vec<_> = result
-            .relations
-            .iter()
-            .filter(|r| r.relation_type == RelationType::Injects)
-            .map(|r| (r.from.as_str(), r.to.as_str()))
-            .collect();
-        assert!(
-            injects.contains(&("users.controller.UsersController", "UserService")),
-            "expected Injects UsersController -> UserService, got {injects:?}"
-        );
-        let ctrl = result
-            .symbols
-            .iter()
-            .find(|s| s.name == "UsersController" && s.symbol_type == SymbolType::Class)
-            .expect("UsersController");
-        let tags = ctrl
-            .metadata
-            .get("semantic_tags")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        assert!(
-            tags.contains("controller"),
-            "controller semantic_tags={tags:?}"
-        );
-        let svc = result
-            .symbols
-            .iter()
-            .find(|s| s.name == "UserService" && s.symbol_type == SymbolType::Class)
-            .expect("UserService");
-        let svc_tags = svc
-            .metadata
-            .get("semantic_tags")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        assert!(
-            svc_tags.contains("provider") || svc_tags.contains("service"),
-            "service semantic_tags={svc_tags:?}"
-        );
-    }
-}
+#[path = "tests/plugin_tests.rs"]
+mod tests;

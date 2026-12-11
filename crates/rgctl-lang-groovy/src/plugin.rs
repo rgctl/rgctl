@@ -107,20 +107,33 @@ impl GroovyPlugin {
 
     pub(crate) fn enclosing_class(node: Node, source: &[u8]) -> Option<String> {
         let mut current = node.parent();
-        while let Some(n) = current {
-            if matches!(
-                n.kind(),
+        let mut traits = Vec::new();
+        for _ in 0..2048 {
+            let Some(parent) = current else { break };
+            if parent.kind() == "trait_declaration" {
+                traits.push(Self::type_name(parent, source)?);
+            } else if matches!(
+                parent.kind(),
                 "class_declaration"
                     | "interface_declaration"
                     | "enum_declaration"
                     | "record_declaration"
                     | "annotation_type_declaration"
             ) {
-                return Self::type_name(n, source);
+                let mut owner = Self::type_name(parent, source)?;
+                for name in traits.iter().rev() {
+                    owner.push('.');
+                    owner.push_str(name);
+                }
+                return Some(owner);
             }
-            current = n.parent();
+            current = parent.parent();
         }
-        None
+        if current.is_some() || traits.is_empty() {
+            return None;
+        }
+        traits.reverse();
+        Some(traits.join("."))
     }
 
     fn enclosing_callable_qn(node: Node, source: &[u8], package: Option<&str>) -> Option<String> {
@@ -306,6 +319,9 @@ impl GroovyPlugin {
             source,
             rgctl_plugin_helpers::callable_identity::Policy::Groovy,
         );
+        // The closure node is its executable body. The Java-shaped generic
+        // body probe cannot see through Groovy's arrow-expression wrapper.
+        symbol.callable_role = Some(CallableRole::Implementation);
         Some(symbol)
     }
 
@@ -643,6 +659,7 @@ impl GroovyPlugin {
         let mut symbol = Symbol {
             name: simple,
             symbol_type: SymbolType::Import,
+            import_binding: crate::semantics::import_binding(node, source),
             qualified_name: Some(imported.to_string()),
             location: Self::loc(file, node),
             signature: Some(text.to_string()),
@@ -678,42 +695,6 @@ impl GroovyPlugin {
                             .ok()
                             .map(|s| s.lines().next().unwrap_or("").to_string())
                             .unwrap_or_default();
-                        if let Some(rest) = header.split_once("extends").map(|(_, r)| r) {
-                            let parent = rest.split(['{', ',', 'i']).next().unwrap_or("").trim();
-                            if !parent.is_empty() {
-                                relations.push(Relation {
-                                    from: from_qn.clone(),
-                                    to: parent.to_string(),
-                                    relation_type: RelationType::Extends,
-                                    location: Self::loc(&file, node),
-                                    metadata: serde_json::json!({ "language": "groovy" }),
-                                    to_qualified_hint: None,
-                                    to_type_hint: None,
-                                    ..Default::default()
-                                });
-                            }
-                        }
-                        if let Some(rest) = header.split_once("implements").map(|(_, r)| r) {
-                            for iface in rest
-                                .split(['{', ',', 'p'])
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty() && *s != "permits")
-                            {
-                                if iface.starts_with("permits") {
-                                    continue;
-                                }
-                                relations.push(Relation {
-                                    from: from_qn.clone(),
-                                    to: iface.to_string(),
-                                    relation_type: RelationType::Implements,
-                                    location: Self::loc(&file, node),
-                                    metadata: serde_json::json!({ "language": "groovy" }),
-                                    to_qualified_hint: None,
-                                    to_type_hint: None,
-                                    ..Default::default()
-                                });
-                            }
-                        }
                         if let Some(rest) = header.split_once("permits").map(|(_, r)| r) {
                             for permitted in rest
                                 .split(['{', ','])
@@ -808,30 +789,10 @@ impl GroovyPlugin {
                         }
                     }
                 }
-                "method_reference" => {
-                    if let Some(from) =
-                        Self::enclosing_callable_qn(node, source, package.as_deref())
-                    {
-                        let to = node
-                            .child_by_field_name("name")
-                            .or_else(|| node.child_by_field_name("method"))
-                            .and_then(|n| n.utf8_text(source).ok())
-                            .map(|s| s.trim().to_string())
-                            .unwrap_or_else(|| "method_ref".into());
-                        relations.push(Relation {
-                            from,
-                            to,
-                            relation_type: RelationType::Calls,
-                            location: Self::loc(&file, node),
-                            metadata: serde_json::json!({
-                                "language": "groovy",
-                                "method_reference": true
-                            }),
-                            to_qualified_hint: None,
-                            to_type_hint: None,
-                            ..Default::default()
-                        });
-                    }
+                "method_reference" | "method_pointer_expression" => {
+                    // Taking a method value is not an invocation. The ordinary
+                    // traversal still sees actual calls in its receiver; do not
+                    // guess a concrete target from a possibly overloaded name.
                 }
                 "method_declaration" | "constructor_declaration" | "function_definition" => {
                     if let Some(throws) = {
@@ -910,6 +871,7 @@ impl GroovyPlugin {
             if matches!(
                 node.kind(),
                 "class_declaration"
+                    | "trait_declaration"
                     | "interface_declaration"
                     | "enum_declaration"
                     | "annotation_type_declaration"
@@ -993,320 +955,6 @@ impl GroovyPlugin {
             to_type_hint: None,
             ..Default::default()
         });
-    }
-
-    fn symbols_from_tree(
-        &self,
-        root: Node,
-        source: &[u8],
-        file_path: &Path,
-    ) -> Result<Vec<Symbol>> {
-        let file = file_path.to_string_lossy();
-        let package = Self::package_name(root, source);
-        let mut symbols = Vec::with_capacity(32);
-        let mut stack = vec![root];
-
-        while let Some(node) = stack.pop() {
-            match node.kind() {
-                "class_declaration"
-                | "interface_declaration"
-                | "enum_declaration"
-                | "annotation_type_declaration" => {
-                    let Some(simple) = Self::type_name(node, source) else {
-                        let mut cursor = node.walk();
-                        for child in node
-                            .children(&mut cursor)
-                            .collect::<Vec<_>>()
-                            .into_iter()
-                            .rev()
-                        {
-                            stack.push(child);
-                        }
-                        continue;
-                    };
-                    let symbol_type = match node.kind() {
-                        "interface_declaration" => SymbolType::Interface,
-                        "enum_declaration" => SymbolType::Enum,
-                        "annotation_type_declaration" => SymbolType::Annotation,
-                        _ => SymbolType::Class,
-                    };
-                    let qn = Self::qualify(package.as_deref(), &simple);
-                    let mut symbol = Symbol {
-                        name: simple,
-                        symbol_type,
-                        qualified_name: Some(qn),
-                        location: Self::loc(&file, node),
-                        signature: node
-                            .utf8_text(source)
-                            .ok()
-                            .map(|s| s.lines().next().unwrap_or("").trim().to_string()),
-                        return_type: None,
-                        parameters: vec![],
-                        fields: vec![],
-                        modifiers: vec![],
-                        documentation: None,
-                        metadata: serde_json::json!({ "language": "groovy" }),
-                        ..Default::default()
-                    };
-                    record_symbol_spans(&mut symbol, node, node.child_by_field_name("name"));
-                    symbol = rgctl_plugin_helpers::callable_identity::symbol(
-                        symbol,
-                        node,
-                        source,
-                        rgctl_plugin_helpers::callable_identity::Policy::Groovy,
-                    );
-                    symbols.push(symbol);
-                }
-                "method_declaration" | "function_definition" => {
-                    let name = node
-                        .child_by_field_name("name")
-                        .and_then(|n| n.utf8_text(source).ok())
-                        .map(|s| s.trim().to_string())
-                        .or_else(|| {
-                            let mut c = node.walk();
-                            node.children(&mut c).find_map(|n| {
-                                if n.kind() == "identifier" {
-                                    n.utf8_text(source).ok().map(|s| s.trim().to_string())
-                                } else {
-                                    None
-                                }
-                            })
-                        });
-                    let Some(name) = name else {
-                        let mut cursor = node.walk();
-                        for child in node
-                            .children(&mut cursor)
-                            .collect::<Vec<_>>()
-                            .into_iter()
-                            .rev()
-                        {
-                            stack.push(child);
-                        }
-                        continue;
-                    };
-                    let enclosing = Self::enclosing_class(node, source);
-                    // Groovy grammar often emits constructors as method_declaration
-                    // named after the class (no return type) rather than constructor_declaration.
-                    let is_ctor = enclosing.as_ref().is_some_and(|cls| cls == &name);
-                    let (sym_name, qn, metadata) = if is_ctor {
-                        let cls = enclosing.clone().unwrap_or_else(|| name.clone());
-                        (
-                            cls.clone(),
-                            Self::qualify(package.as_deref(), &format!("{cls}.<init>")),
-                            serde_json::json!({
-                                "language": "groovy",
-                                "is_constructor": true,
-                            }),
-                        )
-                    } else {
-                        let qn = if let Some(cls) = &enclosing {
-                            Self::qualify(package.as_deref(), &format!("{cls}.{name}"))
-                        } else {
-                            Self::qualify(package.as_deref(), &name)
-                        };
-                        (name, qn, serde_json::json!({ "language": "groovy" }))
-                    };
-                    let mut symbol = Symbol {
-                        name: sym_name,
-                        symbol_type: SymbolType::Function,
-                        qualified_name: Some(qn),
-                        location: Self::loc(&file, node),
-                        signature: node
-                            .utf8_text(source)
-                            .ok()
-                            .map(|s| s.lines().next().unwrap_or("").trim().to_string()),
-                        return_type: if is_ctor {
-                            None
-                        } else {
-                            node.child_by_field_name("type")
-                                .and_then(|n| n.utf8_text(source).ok())
-                                .map(|s| s.trim().to_string())
-                        },
-                        parameters: self.extract_parameters(node, source),
-                        fields: vec![],
-                        modifiers: vec![],
-                        documentation: None,
-                        metadata,
-                        ..Default::default()
-                    };
-                    record_symbol_spans(&mut symbol, node, node.child_by_field_name("name"));
-                    symbol = rgctl_plugin_helpers::callable_identity::symbol(
-                        symbol,
-                        node,
-                        source,
-                        rgctl_plugin_helpers::callable_identity::Policy::Groovy,
-                    );
-                    symbols.push(symbol);
-                }
-                "constructor_declaration" | "compact_constructor_declaration" => {
-                    let cls = Self::enclosing_class(node, source)
-                        .or_else(|| Self::type_name(node, source))
-                        .unwrap_or_else(|| "Unknown".into());
-                    let qn = Self::qualify(package.as_deref(), &format!("{cls}.<init>"));
-                    let mut symbol = Symbol {
-                        name: cls,
-                        symbol_type: SymbolType::Function,
-                        qualified_name: Some(qn),
-                        location: Self::loc(&file, node),
-                        signature: node
-                            .utf8_text(source)
-                            .ok()
-                            .map(|s| s.lines().next().unwrap_or("").trim().to_string()),
-                        return_type: None,
-                        parameters: self.extract_parameters(node, source),
-                        fields: vec![],
-                        modifiers: vec![],
-                        documentation: None,
-                        metadata: serde_json::json!({
-                            "language": "groovy",
-                            "is_constructor": true,
-                        }),
-                        ..Default::default()
-                    };
-                    record_symbol_spans(&mut symbol, node, node.child_by_field_name("name"));
-                    symbol = rgctl_plugin_helpers::callable_identity::symbol(
-                        symbol,
-                        node,
-                        source,
-                        rgctl_plugin_helpers::callable_identity::Policy::Groovy,
-                    );
-                    symbols.push(symbol);
-                }
-                "import_declaration" => {
-                    let text = node.utf8_text(source).unwrap_or("").trim();
-                    let imported = text
-                        .trim_start_matches("import")
-                        .trim()
-                        .trim_end_matches(".*")
-                        .trim()
-                        .trim_end_matches(';')
-                        .trim();
-                    if !imported.is_empty() {
-                        let simple = imported.rsplit('.').next().unwrap_or(imported).to_string();
-                        let mut symbol = Symbol {
-                            name: simple,
-                            symbol_type: SymbolType::Import,
-                            qualified_name: Some(imported.to_string()),
-                            location: Self::loc(&file, node),
-                            signature: Some(text.to_string()),
-                            return_type: None,
-                            parameters: vec![],
-                            fields: vec![],
-                            modifiers: vec![],
-                            documentation: None,
-                            metadata: serde_json::json!({ "language": "groovy" }),
-                            ..Default::default()
-                        };
-                        record_symbol_spans(&mut symbol, node, node.child_by_field_name("name"));
-                        symbols.push(symbol);
-                    }
-                }
-                _ => {}
-            }
-            let mut cursor = node.walk();
-            for child in node
-                .children(&mut cursor)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-            {
-                stack.push(child);
-            }
-        }
-        Ok(symbols)
-    }
-
-    fn relations_from_tree(
-        &self,
-        root: Node,
-        source: &[u8],
-        file_path: &Path,
-        symbols: &[Symbol],
-    ) -> Result<Vec<Relation>> {
-        let mut relations = Vec::new();
-        // method_invocation is Java-shaped; walk_calls uses call_kinds
-        walk_calls(
-            root,
-            source,
-            file_path,
-            symbols,
-            GROOVY_CALL_KINDS,
-            "groovy",
-            &mut relations,
-        );
-
-        // Extends / implements from class header text (best-effort)
-        let mut stack = vec![root];
-        while let Some(node) = stack.pop() {
-            if node.kind() == "class_declaration"
-                && let Some(from) = Self::type_name(node, source)
-            {
-                let package = Self::package_name(root, source);
-                let from_qn = Self::qualify(package.as_deref(), &from);
-                let header = node
-                    .utf8_text(source)
-                    .ok()
-                    .map(|s| s.lines().next().unwrap_or("").to_string())
-                    .unwrap_or_default();
-                if let Some(rest) = header.split_once("extends").map(|(_, r)| r) {
-                    let parent = rest.split(['{', ',', 'i']).next().unwrap_or("").trim();
-                    if !parent.is_empty() {
-                        relations.push(Relation {
-                            from: from_qn.clone(),
-                            to: parent.to_string(),
-                            relation_type: RelationType::Extends,
-                            location: Self::loc(&file_path.to_string_lossy(), node),
-                            metadata: serde_json::json!({ "language": "groovy" }),
-                            to_qualified_hint: None,
-                            to_type_hint: None,
-                            ..Default::default()
-                        });
-                    }
-                }
-                if let Some(rest) = header.split_once("implements").map(|(_, r)| r) {
-                    for iface in rest
-                        .split(['{', ','])
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                    {
-                        relations.push(Relation {
-                            from: from_qn.clone(),
-                            to: iface.to_string(),
-                            relation_type: RelationType::Implements,
-                            location: Self::loc(&file_path.to_string_lossy(), node),
-                            metadata: serde_json::json!({ "language": "groovy" }),
-                            to_qualified_hint: None,
-                            to_type_hint: None,
-                            ..Default::default()
-                        });
-                    }
-                }
-            }
-            // AnnotatedWith on types / methods / constructors (Java-shaped modifiers).
-            if matches!(
-                node.kind(),
-                "class_declaration"
-                    | "interface_declaration"
-                    | "enum_declaration"
-                    | "annotation_type_declaration"
-                    | "method_declaration"
-                    | "function_definition"
-                    | "constructor_declaration"
-                    | "compact_constructor_declaration"
-            ) {
-                Self::push_annotated_with_for(node, source, file_path, root, &mut relations);
-            }
-            let mut cursor = node.walk();
-            for child in node
-                .children(&mut cursor)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-            {
-                stack.push(child);
-            }
-        }
-        Ok(relations)
     }
 
     /// Emit `AnnotatedWith` for `@Foo` / `@Foo(...)` on a declaration.
@@ -1435,6 +1083,9 @@ impl Default for GroovyPlugin {
 }
 
 impl LanguagePlugin for GroovyPlugin {
+    fn semantics(&self) -> Option<&'static rgctl_plugin_api::LanguageSemantics> {
+        Some(&crate::semantics::SEMANTICS)
+    }
     fn language_id(&self) -> &str {
         "groovy"
     }
@@ -1449,18 +1100,18 @@ impl LanguagePlugin for GroovyPlugin {
     }
 
     fn extract_symbols(&self, file_path: &Path, source: &[u8]) -> Result<Vec<Symbol>> {
-        let tree = self.parse(file_path, source)?;
-        self.symbols_from_tree(tree.root_node(), source, file_path)
+        Ok(extract_all_single_pass(self, file_path, source)?.symbols)
     }
 
     fn extract_relations(
         &self,
         file_path: &Path,
         source: &[u8],
-        symbols: &[Symbol],
+        _symbols: &[Symbol],
     ) -> Result<Vec<Relation>> {
-        let tree = self.parse(file_path, source)?;
-        self.relations_from_tree(tree.root_node(), source, file_path, symbols)
+        // Names, callable identity and execution evidence come from the same
+        // source walk as extract_symbols; supplied subsets cannot change them.
+        Ok(extract_all_single_pass(self, file_path, source)?.relations)
     }
 
     fn extract_all(&self, file_path: &Path, source: &[u8]) -> Result<ExtractAllResult> {
@@ -1523,7 +1174,6 @@ impl LanguagePlugin for GroovyPlugin {
         }))
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -6,7 +6,11 @@
 
 use rgctl_error::Result;
 use rgctl_graph::backend::MemoryBackend;
+use rgctl_graph::override_resolution::{
+    OverrideConstraint, OverrideMethod, OverrideResolver, capability_from_node,
+};
 use rgctl_graph::schema::{Edge, EdgeType, Node, NodeType, SharedStr};
+use rgctl_plugin_api::{DispatchPolicy, DispatchTypeKind, HeritageKind};
 use smallvec::SmallVec;
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
@@ -161,17 +165,47 @@ pub struct MroIndex {
     pub override_owners: HashMap<Uuid, String>,
     /// One runtime implementation may satisfy several TypeScript overload declarations.
     pub signature_families: HashSet<Uuid>,
+    resolver: OverrideResolver,
 }
 
 impl MroIndex {
     /// Build MRO for every type using `strategy`.
     pub fn build(graph: InheritanceGraph, strategy: MroStrategy) -> Result<Self> {
         let n = graph.len();
-        let mut mro = vec![SmallVec::new(); n];
-        let mut visiting = vec![0u8; n]; // 0 = white, 1 = gray, 2 = black
-        for t in 0..n {
-            compute_mro(t as u32, &graph, strategy, &mut mro, &mut visiting)?;
+        let mut resolver = OverrideResolver::default();
+        for (index, id) in graph.type_ids.iter().copied().enumerate() {
+            resolver.add_type(
+                id,
+                if graph.is_interface[index] {
+                    DispatchTypeKind::Interface
+                } else {
+                    DispatchTypeKind::Class
+                },
+                dispatch_policy(strategy),
+            );
         }
+        for (index, bases) in graph.bases.iter().enumerate() {
+            for &(base, interface) in bases {
+                let kind = if interface {
+                    HeritageKind::Interface
+                } else {
+                    HeritageKind::Class
+                };
+                resolver.add_base(graph.type_ids[index], graph.type_ids[base as usize], kind);
+            }
+        }
+        resolver.prepare();
+        let mro = graph
+            .type_ids
+            .iter()
+            .map(|id| {
+                resolver
+                    .chain(*id)
+                    .iter()
+                    .filter_map(|ancestor| graph.id_of.get(ancestor).copied())
+                    .collect()
+            })
+            .collect();
         Ok(Self {
             strategy,
             graph,
@@ -180,11 +214,57 @@ impl MroIndex {
             method_identities: HashMap::new(),
             override_owners: HashMap::new(),
             signature_families: HashSet::new(),
+            resolver,
         })
     }
 
     /// Index Function nodes onto owning types via qualified-name prefix.
     pub fn index_methods_from_backend(&mut self, backend: &MemoryBackend) -> Result<()> {
+        self.resolver = OverrideResolver::default();
+        let mut kinds = Vec::with_capacity(self.graph.len());
+        let mut policies = Vec::with_capacity(self.graph.len());
+        for (index, id) in self.graph.type_ids.iter().copied().enumerate() {
+            let source = backend
+                .with_node(id, |node| {
+                    let policy = node
+                        .get_property("dispatch_policy")
+                        .and_then(DispatchPolicy::parse)
+                        .unwrap_or(dispatch_policy(self.strategy));
+                    let kind = match node.get_property("dispatch_kind") {
+                        Some("mixin") => DispatchTypeKind::Mixin,
+                        Some("interface") => DispatchTypeKind::Interface,
+                        _ if self.graph.is_interface[index] => DispatchTypeKind::Interface,
+                        _ => DispatchTypeKind::Class,
+                    };
+                    (kind, policy)
+                })?
+                .unwrap_or((DispatchTypeKind::Class, dispatch_policy(self.strategy)));
+            kinds.push(source.0);
+            policies.push(source.1);
+            self.resolver.add_type(id, source.0, source.1);
+        }
+        for (index, bases) in self.graph.bases.iter().enumerate() {
+            for &(base, interface) in bases {
+                let kind = if policies[index] == DispatchPolicy::GoPromotion && !interface {
+                    HeritageKind::Embedding
+                } else if kinds[base as usize] == DispatchTypeKind::Mixin
+                    || (policies[index] == DispatchPolicy::RubyModules
+                        && interface
+                        && !self.graph.is_interface[base as usize])
+                {
+                    HeritageKind::Mixin
+                } else if interface {
+                    HeritageKind::Interface
+                } else {
+                    HeritageKind::Class
+                };
+                self.resolver.add_base(
+                    self.graph.type_ids[index],
+                    self.graph.type_ids[base as usize],
+                    kind,
+                );
+            }
+        }
         let nodes = backend.find_nodes_by_type(NodeType::Function)?;
         let implemented: HashSet<_> = nodes
             .iter()
@@ -193,17 +273,14 @@ impl MroIndex {
                     && n.get_property("superseded_definition") != Some("true")
             })
             .filter_map(|n| {
-                split_owner_method(n.qualified_name.as_deref(), &n.name)
-                    .map(|(owner, method)| (owner, method, dispatch_identity(n)))
+                source_owner_method(n).map(|(owner, method)| (owner, method, dispatch_identity(n)))
             })
             .collect();
         for node in &nodes {
             if node.get_property("callable_role") == Some("declaration")
-                && split_owner_method(node.qualified_name.as_deref(), &node.name).is_some_and(
-                    |(owner, method)| {
-                        implemented.contains(&(owner, method, dispatch_identity(node)))
-                    },
-                )
+                && source_owner_method(node).is_some_and(|(owner, method)| {
+                    implemented.contains(&(owner, method, dispatch_identity(node)))
+                })
             {
                 continue;
             }
@@ -219,8 +296,7 @@ impl MroIndex {
             if let Some(owner) = node.get_property("override_owner") {
                 self.override_owners.insert(node.id, owner.to_owned());
             }
-            if let Some((owner, method)) =
-                split_owner_method(node.qualified_name.as_deref(), &node.name)
+            if let Some((owner, method)) = source_owner_method(node)
                 && let Some(&tid) = self.graph.name_of.get(owner)
             {
                 self.methods[tid as usize]
@@ -229,23 +305,47 @@ impl MroIndex {
                     .push(node.id);
                 self.method_identities
                     .insert(node.id, dispatch_identity(node).map(str::to_owned));
+                let constraint = match node.get_property("override_owner") {
+                    None => OverrideConstraint::Any,
+                    Some(owner) => self
+                        .graph
+                        .name_of
+                        .get(owner.strip_prefix("trait:").unwrap_or(owner))
+                        .map(|dense| OverrideConstraint::Only(self.graph.type_ids[*dense as usize]))
+                        .unwrap_or(OverrideConstraint::None),
+                };
+                self.resolver.add_method(OverrideMethod {
+                    id: node.id,
+                    owner: self.graph.type_ids[tid as usize],
+                    name: method.into(),
+                    identity: dispatch_identity(node).map(Into::into),
+                    capability: capability_from_node(node),
+                    constraint,
+                    signature_family: self.signature_families.contains(&node.id),
+                    declaration: node.get_property("callable_role") == Some("declaration"),
+                });
             }
         }
+        self.resolver.prepare();
+        self.mro = self
+            .graph
+            .type_ids
+            .iter()
+            .map(|id| {
+                self.resolver
+                    .chain(*id)
+                    .iter()
+                    .filter_map(|ancestor| self.graph.id_of.get(ancestor).copied())
+                    .collect()
+            })
+            .collect();
         Ok(())
     }
 
     /// Walk `mro[recv]` for the first type defining `method`.
     pub fn resolve_method(&self, recv_type: u32, method: &str) -> Option<Uuid> {
-        let chain = self.mro.get(recv_type as usize)?;
-        for &tid in chain {
-            if let Some(ids) = self.methods.get(tid as usize)?.get(method) {
-                return match ids.as_slice() {
-                    [id] => Some(*id),
-                    _ => None,
-                };
-            }
-        }
-        None
+        self.resolver
+            .resolve_method(*self.graph.type_ids.get(recv_type as usize)?, method, false)
     }
 
     /// Resolve by type name (simple or qualified) + method name.
@@ -256,58 +356,17 @@ impl MroIndex {
 
     /// Emit Overrides edges: subtype method → nearest ancestor method of the same name.
     pub fn overrides_edges(&self) -> Vec<Edge> {
-        let mut out = Vec::new();
-        for (tid, methods) in self.methods.iter().enumerate() {
-            for (name, children) in methods {
-                for &child in children {
-                    let identity = self
-                        .method_identities
-                        .get(&child)
-                        .and_then(|i| i.as_deref());
-                    for &ancestor in self.mro[tid].iter().skip(1) {
-                        if self.override_owners.get(&child).is_some_and(|owner| {
-                            self.graph.name_of.get(owner.as_str()) != Some(&ancestor)
-                        }) {
-                            continue;
-                        }
-                        let Some(candidates) = self.methods[ancestor as usize].get(name) else {
-                            continue;
-                        };
-                        let matches: Vec<_> = candidates
-                            .iter()
-                            .copied()
-                            .filter(|id| {
-                                let parent =
-                                    self.method_identities.get(id).and_then(|i| i.as_deref());
-                                identity == parent
-                                    && (identity.is_some()
-                                        || candidates.len() == 1 && children.len() == 1
-                                        || self.signature_families.contains(&child)
-                                            && self.signature_families.contains(id))
-                            })
-                            .collect();
-                        if matches.len() == 1
-                            || !matches.is_empty()
-                                && self.signature_families.contains(&child)
-                                && matches
-                                    .iter()
-                                    .all(|id| self.signature_families.contains(id))
-                        {
-                            for parent in matches {
-                                if child != parent {
-                                    out.push(
-                                        Edge::new(child, parent, EdgeType::Overrides)
-                                            .with_property("method".into(), name.clone()),
-                                    );
-                                }
-                            }
-                            break;
-                        }
-                    }
+        self.resolver
+            .override_pairs()
+            .into_iter()
+            .map(|(child, parent)| {
+                let edge = Edge::new(child, parent, EdgeType::Overrides);
+                match self.resolver.method(child) {
+                    Some(method) => edge.with_property("method".into(), method.name.to_string()),
+                    None => edge,
                 }
-            }
-        }
-        out
+            })
+            .collect()
     }
 }
 
@@ -315,32 +374,8 @@ impl MroIndex {
 ///
 /// Returns `None` when the hierarchy is inconsistent (no legal merge).
 pub fn c3_merge(lists: &[SmallVec<[u32; 8]>]) -> Option<SmallVec<[u32; 8]>> {
-    let mut lists: Vec<SmallVec<[u32; 8]>> = lists.to_vec();
-    let mut result = SmallVec::new();
-    loop {
-        lists.retain(|l| !l.is_empty());
-        if lists.is_empty() {
-            return Some(result);
-        }
-        let mut candidate: Option<u32> = None;
-        for list in &lists {
-            let head = list[0];
-            let appears_in_tail = lists
-                .iter()
-                .any(|other| other.iter().skip(1).any(|&x| x == head));
-            if !appears_in_tail {
-                candidate = Some(head);
-                break;
-            }
-        }
-        let head = candidate?;
-        result.push(head);
-        for list in &mut lists {
-            if list.first().copied() == Some(head) {
-                list.remove(0);
-            }
-        }
-    }
+    let lists: Vec<Vec<u32>> = lists.iter().map(|list| list.to_vec()).collect();
+    rgctl_graph::override_resolution::c3_merge(&lists).map(|merged| merged.into_iter().collect())
 }
 
 /// Pure C3 linearization for one type given precomputed ancestor MROs.
@@ -358,140 +393,21 @@ pub fn c3_linearize(
     Some(out)
 }
 
-fn compute_mro(
-    t: u32,
-    graph: &InheritanceGraph,
-    strategy: MroStrategy,
-    mro: &mut [SmallVec<[u32; 8]>],
-    visiting: &mut [u8],
-) -> Result<()> {
-    let ti = t as usize;
-    if visiting[ti] == 2 {
-        return Ok(());
+fn dispatch_policy(strategy: MroStrategy) -> DispatchPolicy {
+    match strategy {
+        MroStrategy::PythonC3 => DispatchPolicy::PythonC3,
+        MroStrategy::CppLeftmost => DispatchPolicy::CppLeftmost,
+        MroStrategy::ClassOverInterface => DispatchPolicy::ClassOverInterface,
+        MroStrategy::RubyModules => DispatchPolicy::RubyModules,
+        MroStrategy::RustInherentOverTrait => DispatchPolicy::RustInherentOverTrait,
     }
-    if visiting[ti] == 1 {
-        // Cycle — fall back to `[self]` only.
-        let mut only = SmallVec::new();
-        only.push(t);
-        mro[ti] = only;
-        visiting[ti] = 2;
-        return Ok(());
-    }
-    visiting[ti] = 1;
-
-    for &(base, _) in &graph.bases[ti] {
-        compute_mro(base, graph, strategy, mro, visiting)?;
-    }
-
-    mro[ti] = match strategy {
-        MroStrategy::PythonC3 => linearize_c3(t, graph, mro),
-        MroStrategy::CppLeftmost => linearize_leftmost(t, graph, mro),
-        MroStrategy::ClassOverInterface => linearize_class_over_interface(t, graph, mro),
-        MroStrategy::RubyModules => linearize_ruby(t, graph, mro),
-        MroStrategy::RustInherentOverTrait => linearize_rust(t, graph, mro),
-    };
-    visiting[ti] = 2;
-    Ok(())
 }
 
-fn linearize_c3(
-    t: u32,
-    graph: &InheritanceGraph,
-    mro: &[SmallVec<[u32; 8]>],
-) -> SmallVec<[u32; 8]> {
-    let bases: Vec<u32> = graph.bases[t as usize].iter().map(|(b, _)| *b).collect();
-    let base_mros: Vec<SmallVec<[u32; 8]>> =
-        bases.iter().map(|&b| mro[b as usize].clone()).collect();
-    c3_linearize(t, &base_mros, &bases).unwrap_or_else(|| {
-        let mut out = SmallVec::new();
-        out.push(t);
-        out
-    })
-}
-
-fn linearize_leftmost(
-    t: u32,
-    graph: &InheritanceGraph,
-    mro: &[SmallVec<[u32; 8]>],
-) -> SmallVec<[u32; 8]> {
-    let mut out = SmallVec::new();
-    out.push(t);
-    let mut seen = HashSet::from([t]);
-    for &(base, _) in &graph.bases[t as usize] {
-        for &x in &mro[base as usize] {
-            if seen.insert(x) {
-                out.push(x);
-            }
-        }
+fn source_owner_method(node: &Node) -> Option<(&str, &str)> {
+    if let Some(owner) = node.get_property("dispatch_owner") {
+        return Some((owner, node.name.as_str()));
     }
-    out
-}
-
-fn linearize_class_over_interface(
-    t: u32,
-    graph: &InheritanceGraph,
-    mro: &[SmallVec<[u32; 8]>],
-) -> SmallVec<[u32; 8]> {
-    let mut out = SmallVec::new();
-    out.push(t);
-    let mut seen = HashSet::from([t]);
-    // Class bases first (is_interface == false), then interfaces.
-    let mut class_bases = Vec::new();
-    let mut iface_bases = Vec::new();
-    for &(base, iface) in &graph.bases[t as usize] {
-        if iface || graph.is_interface[base as usize] {
-            iface_bases.push(base);
-        } else {
-            class_bases.push(base);
-        }
-    }
-    for base in class_bases.into_iter().chain(iface_bases) {
-        for &x in &mro[base as usize] {
-            if seen.insert(x) {
-                out.push(x);
-            }
-        }
-    }
-    out
-}
-
-fn linearize_ruby(
-    t: u32,
-    graph: &InheritanceGraph,
-    mro: &[SmallVec<[u32; 8]>],
-) -> SmallVec<[u32; 8]> {
-    // Ruby: self → reverse(included modules) → superclass chain.
-    // `from_backend` pushes Extends before IncludesClass; partition so modules
-    // (is_interface) are searched before the superclass, last-include first.
-    let mut out = SmallVec::new();
-    out.push(t);
-    let mut seen = HashSet::from([t]);
-    let mut modules = Vec::new();
-    let mut supers = Vec::new();
-    for &(base, iface) in &graph.bases[t as usize] {
-        if iface || graph.is_interface[base as usize] {
-            modules.push(base);
-        } else {
-            supers.push(base);
-        }
-    }
-    for &base in modules.iter().rev().chain(supers.iter()) {
-        for &x in &mro[base as usize] {
-            if seen.insert(x) {
-                out.push(x);
-            }
-        }
-    }
-    out
-}
-
-fn linearize_rust(
-    t: u32,
-    graph: &InheritanceGraph,
-    mro: &[SmallVec<[u32; 8]>],
-) -> SmallVec<[u32; 8]> {
-    // Inherent type first; trait (interface) bases after.
-    linearize_class_over_interface(t, graph, mro)
+    split_owner_method(node.qualified_name.as_deref(), &node.name)
 }
 
 /// Split `Owner.method` / `Owner::method` / Ruby `Owner#method` / bare `method`.
@@ -530,7 +446,11 @@ pub fn apply_mro_pass(backend: &mut MemoryBackend, strategy: MroStrategy) -> Res
     let mut index = MroIndex::build(graph, strategy)?;
     index.index_methods_from_backend(backend)?;
 
-    let overrides = index.overrides_edges();
+    let overrides: Vec<_> = index
+        .overrides_edges()
+        .into_iter()
+        .filter(|edge| !backend.has_edge(edge.from, edge.to, EdgeType::Overrides))
+        .collect();
     let overrides_emitted = overrides.len();
     if !overrides.is_empty() {
         backend.insert_edges_batch(overrides)?;
@@ -587,6 +507,17 @@ fn retarget_calls_via_mro(backend: &mut MemoryBackend, index: &MroIndex) -> Resu
                 _ => continue,
             },
         };
+        // A resolved source declaration remains canonical even without an
+        // overload discriminator. Only genuine missing/stub targets are filled.
+        if backend
+            .with_node(edge.to, |node| {
+                node.name.as_str() == method
+                    && node.get_property("is_external_stub") != Some("true")
+            })?
+            .unwrap_or(false)
+        {
+            continue;
+        }
         let Some(resolved) = index.resolve_method_by_type_name(type_name, &method) else {
             continue;
         };
@@ -625,7 +556,6 @@ pub fn annotate_call_edge(mut edge: Edge, to_type_hint: Option<&str>, callee: &s
     }
     edge
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
