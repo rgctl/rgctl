@@ -1266,14 +1266,25 @@ impl ColumnarGraphMmap {
 
     /// Query one property without hydrating the parameter map, labels or node.
     pub fn node_property_starts_with(&self, idx: usize, key: &str, prefix: &str) -> Result<bool> {
+        Ok(self
+            .node_property_str(idx, key)?
+            .is_some_and(|value| value.starts_with(prefix)))
+    }
+
+    /// Read a string property without hydrating a columnar node.
+    pub(crate) fn node_property_str(
+        &self,
+        idx: usize,
+        key: &str,
+    ) -> Result<Option<std::borrow::Cow<'_, str>>> {
         if self.format_version < 3 {
             return Ok(self
                 .materialize_node_at(idx)?
                 .get_property(key)
-                .is_some_and(|s| s.starts_with(prefix)));
+                .map(|s| std::borrow::Cow::Owned(s.to_owned())));
         }
         let Some(bytes) = self.extension_bytes_at(idx)? else {
-            return Ok(false);
+            return Ok(None);
         };
         let malformed = || Error::SerdeError("node extension property out of range".into());
         let props = split_v3_extension_slices(bytes)
@@ -1296,10 +1307,12 @@ impl ColumnarGraphMmap {
             let name = field().ok_or_else(malformed)?;
             let value = field().ok_or_else(malformed)?;
             if name == key.as_bytes() {
-                return Ok(value.starts_with(prefix.as_bytes()));
+                return std::str::from_utf8(value)
+                    .map(|value| Some(std::borrow::Cow::Borrowed(value)))
+                    .map_err(|_| malformed());
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
     /// Whether a base node should be dropped for invalidated file paths (no full materialize).

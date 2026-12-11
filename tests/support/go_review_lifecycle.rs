@@ -779,6 +779,93 @@ fn empty_interface_membership_is_projected_without_storing_pairs() {
 }
 
 #[test]
+fn go_embedded_any_resolves_in_its_package_scope() {
+    use std::{fs, process::Command};
+
+    for (shadowed, expected) in [(true, &["Worker"][..]), (false, &["Backup", "Worker"][..])] {
+        let repo = tempfile::tempdir().unwrap();
+        let root = repo.path();
+        fs::write(
+            root.join("main.go"),
+            "package demo\ntype Contract interface{ any }\ntype Backup struct{}\n\
+             type Worker struct{}\nfunc (Worker) Run() {}\n",
+        )
+        .unwrap();
+        if shadowed {
+            fs::write(
+                root.join("requirement.go"),
+                "package demo\ntype any interface{ Run() }\n",
+            )
+            .unwrap();
+        }
+        discover_lifecycle(root, &[]);
+        let result = command_output(
+            Command::new(env!("CARGO_BIN_EXE_rgctl"))
+                .current_dir(root)
+                .args([
+                    "-f",
+                    "json",
+                    "relations",
+                    "Contract",
+                    "--edge",
+                    "implements",
+                    "--direction",
+                    "in",
+                ]),
+        );
+        let json: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+        let actual: std::collections::BTreeSet<_> = json["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|edge| edge["source"]["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            actual,
+            expected.iter().copied().collect(),
+            "package-level any declared: {shadowed}"
+        );
+    }
+}
+
+#[test]
+fn go_empty_interface_inventory_matches_projected_relations() {
+    use std::{fs, process::Command};
+
+    let repo = tempfile::tempdir().unwrap();
+    let root = repo.path();
+    fs::write(
+        root.join("main.go"),
+        "package demo\ntype Marker interface{}\ntype Embedded interface{Marker}\n\
+         type Worker struct{}\ntype Backup struct{}\n",
+    )
+    .unwrap();
+    discover_lifecycle(root, &[]);
+    let run = |args: &[&str]| {
+        let output = command_output(
+            Command::new(env!("CARGO_BIN_EXE_rgctl"))
+                .current_dir(root)
+                .args(["-f", "json"])
+                .args(args),
+        );
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    let relations = run(&["relations", "--edge", "implements", "--limit", "1"]);
+    let inventory = run(&["inventory", "--by", "edge"]);
+    let implements = inventory["counts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|bucket| bucket["key"] == "implements")
+        .unwrap();
+
+    // The limit bounds the rows returned while both views count the logical pairs.
+    assert_eq!(relations["edges"].as_array().unwrap().len(), 1);
+    assert_eq!(relations["total"], 4);
+    assert_eq!(implements["count"], relations["total"]);
+}
+
+#[test]
 fn incremental_go_selector_context_ignores_unrelated_comment_tokens() {
     let repo = tempfile::tempdir().unwrap();
     let root = repo.path();

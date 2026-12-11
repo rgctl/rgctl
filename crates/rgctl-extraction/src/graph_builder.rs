@@ -2718,6 +2718,21 @@ impl GraphBuilder {
         {
             *to_id = Some(target);
         }
+        if relation.relation_type == RelationType::Extends
+            && relation.language_str() == Some("go")
+            && relation.heritage_kind == Some(rgctl_plugin_api::HeritageKind::Interface)
+            && relation.to == "any"
+            && from_id.is_some()
+            && let Some(file) = self.lookup_file_id(&relation.location.file)
+        {
+            *to_id = self.resolve_go_embedded_any(file, relation, *to_id);
+            if let (Some(from), Some(to)) = (from_id, *to_id)
+                && to == Self::go_empty_interface_id()
+            {
+                self.add_edge(from, to, EdgeType::Extends);
+                return Ok(());
+            }
+        }
         if relation.language_str() == Some("csharp")
             && is_inheritance_relation(relation.relation_type)
             && let Some(owner) = from_id.filter(|id| self.dispatch_type_kinds.contains_key(id))

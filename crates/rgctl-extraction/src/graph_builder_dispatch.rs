@@ -29,6 +29,63 @@ pub(super) fn capability(symbol: &Symbol) -> OverrideCapability {
     }
 }
 impl GraphBuilder {
+    pub(super) fn go_empty_interface_id() -> Uuid {
+        rgctl_graph::stable_key::deterministic_node_id_with_discriminator(
+            Some("<builtin>"),
+            "any",
+            NodeType::Interface,
+            Some("builtin.any"),
+            None,
+        )
+    }
+
+    pub(super) fn resolve_go_embedded_any(
+        &mut self,
+        file: u32,
+        relation: &Relation,
+        resolved: Option<Uuid>,
+    ) -> Option<Uuid> {
+        // Unqualified lowercase names cannot come from a dot import. Check
+        // the admitted package declarations before falling back to the universe.
+        let directory = std::path::Path::new(self.file_str(file)?).parent()?;
+        let is_local = |id: &Uuid| {
+            self.symbol_files.get(id).is_some_and(|&decl_file| {
+                self.import_file_modules.get(&decl_file) == self.import_file_modules.get(&file)
+                    && self
+                        .file_str(decl_file)
+                        .and_then(|path| std::path::Path::new(path).parent())
+                        == Some(directory)
+            })
+        };
+        if let Some(local) = resolved.filter(is_local) {
+            return Some(local);
+        }
+        if let Some(ids) = relation
+            .to_qualified_hint
+            .as_ref()
+            .and_then(|name| self.symbols_by_qualified.get(name))
+        {
+            let mut local = ids.iter().filter(|id| is_local(id)).copied();
+            if let Some(target) = local.next() {
+                return (local.next().is_none() && self.dispatch_type_kinds.contains_key(&target))
+                    .then_some(target);
+            }
+        }
+        let id = Self::go_empty_interface_id();
+        if !self.node_types.contains_key(&id) {
+            // Use the same zero-parent structural fact as a literal empty
+            // interface. The builtin serves as an embedding parent only.
+            let mut node = rgctl_graph::schema::Node::new(NodeType::Interface, "any")
+                .with_qualified_name("builtin.any")
+                .with_property("language".into(), "go".into())
+                .with_property("structural_contract_parents".into(), "0".into())
+                .with_property("is_builtin".into(), "true".into());
+            node.id = id;
+            self.commit_node(node);
+        }
+        Some(id)
+    }
+
     pub(crate) fn register_dispatch_policy(&mut self, file: &str, policy: DispatchPolicy) {
         let file_id = self.intern_file(file);
         self.dispatch_policies.insert(file_id, policy);

@@ -5,7 +5,7 @@ use rgctl_plugin_api::Relation;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-pub const SEMANTICS_VERSION: u32 = 53;
+pub const SEMANTICS_VERSION: u32 = 54;
 pub const DIAGNOSTIC_LIMIT: usize = 1024;
 const SEMANTICS_FILE: &str = "extraction_semantics.json";
 #[derive(Serialize, Deserialize)]

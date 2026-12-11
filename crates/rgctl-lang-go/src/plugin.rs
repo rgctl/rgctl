@@ -425,8 +425,8 @@ impl GoPlugin {
             message: "Interface missing name".to_string(),
         })?;
 
-        // Only an empty basic interface is universal. Constraint terms and unresolved
-        // embeddings must not turn into conformance facts for every concrete type.
+        // Record unresolved named parents, including any. The resolved
+        // parent graph determines whether the interface is methodless.
         let empty_contract = node.child_by_field_name("type").and_then(|body| {
             let mut count = 0;
             for elem in body
@@ -434,9 +434,6 @@ impl GoPlugin {
                 .filter(|e| e.kind() != "comment")
             {
                 let text = elem.utf8_text(source).ok()?.trim();
-                if text == "any" {
-                    continue;
-                }
                 if !matches!(elem.kind(), "type_elem" | "type_identifier")
                     || !text
                         .chars()
@@ -451,8 +448,6 @@ impl GoPlugin {
         let mut symbol = Symbol {
             name: name.clone(),
             symbol_type: SymbolType::Interface,
-            override_identity: empty_contract
-                .map(|count| format!("0goBasicEmbeds_{count}").into_boxed_str()),
             structural_contract_parents: empty_contract,
             qualified_name: Some(name),
             location: SourceLocation {

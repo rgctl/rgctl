@@ -11,9 +11,12 @@
 use crate::csr::edge_type_to_u8;
 use crate::schema::{EdgeType, Node, NodeType, SharedStr};
 use crate::snapshot::SnapshotNodeStore;
+use crate::structural_membership::SymbolicMembership;
 use rgctl_error::{Error, Result};
 use serde::Serialize;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::borrow::Cow;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -290,6 +293,44 @@ pub struct QueryFilters {
     pub show_attributes: bool,
     /// Optional map `source_id\0annotation_simple` → arguments (from sidecar).
     pub annotation_arg_index: Option<HashMap<String, String>>,
+}
+
+type Endpoints<'a> = Vec<(Cow<'a, str>, Uuid)>;
+type EndpointGroups<'a> = HashMap<(&'a str, bool), Endpoints<'a>>;
+
+struct SymbolicGroups<'a> {
+    owners: EndpointGroups<'a>,
+    contracts: EndpointGroups<'a>,
+    scope_mode: Option<ScopeMode>,
+}
+
+impl SymbolicGroups<'_> {
+    fn pairs(&self) -> impl Iterator<Item = (&Endpoints<'_>, &Endpoints<'_>)> {
+        self.owners
+            .iter()
+            .flat_map(move |(&(language, owner_inside), owners)| {
+                [false, true]
+                    .into_iter()
+                    .filter_map(move |contract_inside| {
+                        let admitted = match self.scope_mode {
+                            None => true,
+                            Some(ScopeMode::Inside) => owner_inside,
+                            Some(ScopeMode::Outside) => !owner_inside,
+                            Some(ScopeMode::Crossing) => owner_inside != contract_inside,
+                        };
+                        admitted
+                            .then(|| self.contracts.get(&(language, contract_inside)))
+                            .flatten()
+                            .map(|contracts| (owners, contracts))
+                    })
+            })
+    }
+
+    fn count(&self) -> usize {
+        self.pairs()
+            .map(|(owners, contracts)| owners.len() * contracts.len())
+            .sum()
+    }
 }
 
 /// Session over an open snapshot store.
@@ -1190,38 +1231,146 @@ impl<'a> StructuredQuery<'a> {
         self.relations_seedless(edge, direction, from_type, to_type, filters)
     }
 
-    fn project_symbolic_membership(
-        &self,
-        from: Uuid,
-        to: Uuid,
-        incoming: bool,
+    fn symbolic_groups<'b>(
+        &'b self,
+        membership: &'b SymbolicMembership,
         from_type: Option<NodeType>,
         to_type: Option<NodeType>,
         filters: &QueryFilters,
-    ) -> Result<Option<EdgeRow>> {
-        let (Some(source), Some(target)) = (self.store.get_node(from)?, self.store.get_node(to)?)
-        else {
-            return Ok(None);
+    ) -> Result<SymbolicGroups<'b>> {
+        let group = |endpoints: &'b HashMap<Uuid, String>,
+                     kind: Option<NodeType>|
+         -> Result<EndpointGroups<'b>> {
+            let mut groups = EndpointGroups::new();
+            for (&id, language) in endpoints {
+                let (node_kind, name, inside) = if let Some(col) = self.store.columnar() {
+                    let Some(row) = col.find_node_index(id) else {
+                        continue;
+                    };
+                    let inside = if let Some(scope) = filters.scope.as_deref() {
+                        in_scope(
+                            col.node_qualified_name_str(row)?,
+                            col.node_file_path_str(row)?,
+                            scope,
+                        )
+                    } else {
+                        false
+                    };
+                    (
+                        col.node_type_at(row)?,
+                        Cow::Borrowed(col.node_name_str(row)?),
+                        inside,
+                    )
+                } else {
+                    let Some(node) = self.store.get_node(id)? else {
+                        continue;
+                    };
+                    let inside = filters
+                        .scope
+                        .as_deref()
+                        .is_some_and(|scope| node_in_scope(&node, scope));
+                    (node.node_type, Cow::Owned(node.name.to_string()), inside)
+                };
+                if kind.is_none_or(|kind| kind == node_kind) {
+                    groups
+                        .entry((language, inside))
+                        .or_default()
+                        .push((name, id));
+                }
+            }
+            Ok(groups)
         };
-        if from_type.is_some_and(|kind| source.node_type != kind)
-            || to_type.is_some_and(|kind| target.node_type != kind)
-            || !Self::edge_scope_ok(
-                &source,
-                &target,
-                filters.scope.as_deref(),
-                filters.scope_mode,
-            )
+        Ok(SymbolicGroups {
+            owners: group(&membership.owners, from_type)?,
+            contracts: group(&membership.contracts, to_type)?,
+            scope_mode: filters.scope.as_ref().map(|_| filters.scope_mode),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn symbolic_rows(
+        &self,
+        mut groups: SymbolicGroups<'_>,
+        incoming: bool,
+        reverse_endpoints: bool,
+        limit: usize,
+        mut already_stored: impl FnMut(Uuid, Uuid) -> bool,
+    ) -> Result<Vec<EdgeRow>> {
+        for group in groups
+            .owners
+            .values_mut()
+            .chain(groups.contracts.values_mut())
         {
-            return Ok(None);
+            group.sort_unstable();
         }
-        Ok(Some(EdgeRow {
-            source: Self::project(&source),
-            edge: edge_type_cli(EdgeType::Implements),
-            direction: if incoming { "in" } else { "out" }.into(),
-            target: Self::project(&target),
-            hops: Some(1),
-            occurrences: 1,
-        }))
+        let pairs: Vec<_> = groups
+            .pairs()
+            .map(|(owners, contracts)| {
+                if reverse_endpoints {
+                    (contracts, owners)
+                } else {
+                    (owners, contracts)
+                }
+            })
+            .collect();
+        // Merge the sorted targets of each source. Keep one cursor per source
+        // and project only rows that can survive the requested limit.
+        let entry = |group: usize, source: usize, target: usize| {
+            let (sources, targets) = pairs[group];
+            let (source_name, source_id) = &sources[source];
+            let (target_name, target_id) = &targets[target];
+            Reverse((
+                source_name.as_ref(),
+                target_name.as_ref(),
+                *source_id,
+                *target_id,
+                group,
+                source,
+                target,
+            ))
+        };
+        let mut rows = Vec::new();
+        if limit == 0 {
+            return Ok(rows);
+        }
+        let mut heap = BinaryHeap::from(
+            pairs
+                .iter()
+                .enumerate()
+                .flat_map(|(group, (sources, _))| {
+                    (0..sources.len()).map(move |source| entry(group, source, 0))
+                })
+                .collect::<Vec<_>>(),
+        );
+        while let Some(Reverse((_, _, source_id, target_id, group, source, target))) = heap.pop() {
+            let (owner, contract) = if reverse_endpoints {
+                (target_id, source_id)
+            } else {
+                (source_id, target_id)
+            };
+            if !already_stored(owner, contract)
+                && let (Some(source), Some(target)) = (
+                    self.store.get_node(source_id)?,
+                    self.store.get_node(target_id)?,
+                )
+            {
+                rows.push(EdgeRow {
+                    source: Self::project(&source),
+                    edge: edge_type_cli(EdgeType::Implements),
+                    direction: if incoming { "in" } else { "out" }.into(),
+                    target: Self::project(&target),
+                    hops: Some(1),
+                    occurrences: 1,
+                });
+                if rows.len() == limit {
+                    break;
+                }
+            }
+            if target + 1 < pairs[group].1.len() {
+                heap.push(entry(group, source, target + 1));
+            }
+        }
+        Ok(rows)
     }
 
     fn relations_seedless(
@@ -1277,27 +1426,30 @@ impl<'a> StructuredQuery<'a> {
                 });
             Ok(())
         })?;
+        let limit = filters.limit.unwrap_or(usize::MAX);
+        let mut total = agg.len();
+        let mut projected = Vec::new();
         if edge == EdgeType::Implements {
-            let symbolic = crate::structural_membership::SymbolicMembership::build(self.store)?;
+            let symbolic = SymbolicMembership::build(self.store)?;
             let incoming = matches!(direction, RelationDirection::In);
-            symbolic.visit(None, None, |from, to| {
-                let key = if incoming { (to, from) } else { (from, to) };
-                if let std::collections::hash_map::Entry::Vacant(entry) = agg.entry(key)
-                    && let Some(mut row) = self.project_symbolic_membership(
-                        from, to, incoming, from_type, to_type, filters,
-                    )?
-                {
+            let groups = self.symbolic_groups(&symbolic, from_type, to_type, filters)?;
+            let overlap = agg
+                .keys()
+                .filter(|&&(from, to)| {
                     if incoming {
-                        std::mem::swap(&mut row.source, &mut row.target);
+                        symbolic.contains(to, from)
+                    } else {
+                        symbolic.contains(from, to)
                     }
-                    entry.insert(row);
-                }
-                Ok(())
+                })
+                .count();
+            total += groups.count() - overlap;
+            projected = self.symbolic_rows(groups, incoming, incoming, limit, |from, to| {
+                agg.contains_key(&if incoming { (to, from) } else { (from, to) })
             })?;
         }
-        let total = agg.len();
-        let limit = filters.limit.unwrap_or(usize::MAX);
         let mut edges: Vec<EdgeRow> = agg.into_values().collect();
+        edges.extend(projected);
         // Stable order for agents / goldens: source name, then target name.
         edges.sort_by(|a, b| {
             (&a.source.name, &a.target.name, &a.source.id, &a.target.id).cmp(&(
@@ -1505,32 +1657,40 @@ impl<'a> StructuredQuery<'a> {
             }
         }
 
+        let limit = filters.limit.unwrap_or(usize::MAX);
+        let mut total = agg.len();
+        let mut projected = Vec::new();
         if edge == EdgeType::Implements {
-            let symbolic = crate::structural_membership::SymbolicMembership::build(self.store)?;
-            for incoming in [false, true] {
-                if (incoming && matches!(direction, RelationDirection::Out))
-                    || (!incoming && matches!(direction, RelationDirection::In))
-                {
-                    continue;
-                }
-                let from = (!incoming).then_some(seed.id);
-                let to = incoming.then_some(seed.id);
-                symbolic.visit(from, to, |from, to| {
-                    let key = (from, to, incoming);
-                    if let std::collections::hash_map::Entry::Vacant(entry) = agg.entry(key)
-                        && let Some(row) = self.project_symbolic_membership(
-                            from, to, incoming, from_type, to_type, filters,
-                        )?
-                    {
-                        entry.insert(row);
-                    }
-                    Ok(())
+            let incoming = seed.node_type == NodeType::Interface;
+            let enabled = if incoming {
+                !matches!(direction, RelationDirection::Out)
+            } else {
+                matches!(
+                    seed.node_type,
+                    NodeType::Struct | NodeType::Class | NodeType::TypeAlias
+                ) && !matches!(direction, RelationDirection::In)
+            };
+            if enabled {
+                let symbolic = SymbolicMembership::build_for(
+                    self.store,
+                    (!incoming).then_some(seed.id),
+                    incoming.then_some(seed.id),
+                )?;
+                let groups = self.symbolic_groups(&symbolic, from_type, to_type, filters)?;
+                let overlap = agg
+                    .keys()
+                    .filter(|&&(from, to, row_incoming)| {
+                        incoming == row_incoming && symbolic.contains(from, to)
+                    })
+                    .count();
+                total += groups.count() - overlap;
+                projected = self.symbolic_rows(groups, incoming, false, limit, |from, to| {
+                    agg.contains_key(&(from, to, incoming))
                 })?;
             }
         }
-        let total = agg.len();
-        let limit = filters.limit.unwrap_or(usize::MAX);
         let mut rows: Vec<EdgeRow> = agg.into_values().collect();
+        rows.extend(projected);
         rows.sort_by(|a, b| {
             (&a.source.name, &a.target.name, &a.source.id, &a.target.id).cmp(&(
                 &b.source.name,
@@ -1584,12 +1744,30 @@ impl<'a> StructuredQuery<'a> {
                 })
             }
             InventoryBy::Edge => {
+                let symbolic = SymbolicMembership::build(self.store)?;
+                let projected = self
+                    .symbolic_groups(&symbolic, None, None, filters)?
+                    .count();
                 if filters.scope.is_none()
-                    && let Some(csr) = self.store.columnar().and_then(|c| c.csr())
+                    && let Some((col, csr)) = self
+                        .store
+                        .columnar()
+                        .and_then(|col| col.csr().map(|csr| (col, csr)))
                 {
                     let mut hist = [0usize; 256];
                     for &code in csr.edge_types() {
                         hist[code as usize] += 1;
+                    }
+                    let mut overlap = 0;
+                    for &contract in symbolic.contracts.keys() {
+                        if let Some(row) = col.find_node_index(contract) {
+                            for &owner in csr.in_neighbors_of_type(row as u32, EdgeType::Implements)
+                            {
+                                overlap += usize::from(
+                                    symbolic.contains(col.node_id_at(owner as usize)?, contract),
+                                );
+                            }
+                        }
                     }
                     let counts = ALL_EDGE_TYPES
                         .iter()
@@ -1597,7 +1775,11 @@ impl<'a> StructuredQuery<'a> {
                             let c = hist[edge_type_to_u8(*t) as usize];
                             InventoryCount {
                                 key: edge_type_cli(*t),
-                                count: c,
+                                count: if *t == EdgeType::Implements {
+                                    c + projected - overlap
+                                } else {
+                                    c
+                                },
                                 occurrences: Some(c),
                             }
                         })
@@ -1608,7 +1790,7 @@ impl<'a> StructuredQuery<'a> {
                         counts,
                     });
                 }
-                // `count` = distinct (from,to) pairs; `occurrences` = raw stored edges.
+                // `count` = distinct logical pairs; `occurrences` = raw stored edges.
                 let mut distinct: HashMap<EdgeType, HashSet<(Uuid, Uuid)>> = ALL_EDGE_TYPES
                     .iter()
                     .map(|t| (*t, HashSet::new()))
@@ -1643,10 +1825,21 @@ impl<'a> StructuredQuery<'a> {
                     .iter()
                     .map(|t| {
                         let occ = *occurrences.get(t).unwrap_or(&0);
-                        let dist = distinct.get(t).map(|s| s.len()).unwrap_or(0);
+                        let dist = distinct.get(t).map_or(0, HashSet::len);
+                        let extra = if *t == EdgeType::Implements {
+                            projected
+                                - distinct
+                                    .get(t)
+                                    .into_iter()
+                                    .flatten()
+                                    .filter(|&&(from, to)| symbolic.contains(from, to))
+                                    .count()
+                        } else {
+                            0
+                        };
                         InventoryCount {
                             key: edge_type_cli(*t),
-                            count: dist,
+                            count: dist + extra,
                             occurrences: Some(occ),
                         }
                     })
@@ -1963,19 +2156,25 @@ pub fn normalize_scope_key(s: &str) -> String {
 ///
 /// Go/TS often leave `qualified_name` unset on types; package identity lives in `file_path`.
 fn node_in_scope(node: &Node, scope_prefix: &str) -> bool {
+    in_scope(
+        node.qualified_name.as_deref(),
+        node.file_path.as_deref(),
+        scope_prefix,
+    )
+}
+
+fn in_scope(qualified_name: Option<&str>, path: Option<&str>, scope_prefix: &str) -> bool {
     let want = normalize_scope_key(scope_prefix);
     if want.is_empty() {
         return true;
     }
-    if let Some(qn) = node.qualified_name.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(qn) = qualified_name.filter(|s| !s.is_empty()) {
         let hay = normalize_scope_key(qn);
         return hay.starts_with(&want);
     }
-    // Fallback when qualified_name is absent (common for Go/TS types).
-    let path = node.file_path.as_deref().unwrap_or("");
-    if path.is_empty() {
+    let Some(path) = path.filter(|s| !s.is_empty()) else {
         return false;
-    }
+    };
     let hay = normalize_scope_key(path);
     path_contains_scope_segment(&hay, &want)
 }
