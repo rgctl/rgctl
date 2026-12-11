@@ -221,17 +221,42 @@ impl FlatGraphIndex {
         let node_count = view.node_count();
         let mut flat_edges = Vec::new();
         let mut participates = vec![false; node_count];
-        let allowed = edge_type_set(allowed_types);
 
-        let _ = view.for_each_edge(|src, dst, ty| {
-            if allowed.contains(&ty) {
-                let s = src.index();
-                let t = dst.index();
-                flat_edges.push((s, t));
-                participates[s] = true;
-                participates[t] = true;
+        if let [single_ty] = allowed_types {
+            let single_ty = *single_ty;
+            for s in 0..node_count {
+                let slice = view.topo.csr.out_neighbors_of_type(s as u32, single_ty);
+                if !slice.is_empty() {
+                    participates[s] = true;
+                    for &dst in slice {
+                        let t = dst as usize;
+                        flat_edges.push((s, t));
+                        participates[t] = true;
+                    }
+                }
             }
-        });
+            return Self {
+                node_count,
+                flat_edges,
+                participates,
+            };
+        }
+
+        let mut mask = [false; 256];
+        for &ty in allowed_types {
+            mask[rgctl_graph::csr::edge_type_to_u8(ty) as usize] = true;
+        }
+        for s in 0..node_count {
+            let (targets, types) = view.topo.csr.out_neighbors(s as u32);
+            for (i, &dst) in targets.iter().enumerate() {
+                if mask[types[i] as usize] {
+                    let t = dst as usize;
+                    flat_edges.push((s, t));
+                    participates[s] = true;
+                    participates[t] = true;
+                }
+            }
+        }
 
         Self {
             node_count,
@@ -246,12 +271,54 @@ impl FlatGraphIndex {
         store: &rgctl_graph::SnapshotNodeStore,
         allowed_types: &[EdgeType],
     ) -> rgctl_error::Result<(Self, Vec<Uuid>)> {
-        let allowed = edge_type_set(allowed_types);
         if let Some(col) = store.columnar() {
             let node_count = col.node_count();
             let uuids: Vec<Uuid> = col.node_ids_by_index().map(|(_, id)| id).collect();
             let mut flat_edges = Vec::with_capacity(col.edge_count().min(262_144));
             let mut participates = vec![false; node_count];
+
+            if let Some(csr) = col.csr() {
+                if let [single_ty] = allowed_types {
+                    let single_ty = *single_ty;
+                    for s in 0..node_count {
+                        let slice = csr.out_neighbors_of_type(s as u32, single_ty);
+                        if !slice.is_empty() {
+                            participates[s] = true;
+                            for &dst in slice {
+                                let t = dst as usize;
+                                flat_edges.push((s, t));
+                                participates[t] = true;
+                            }
+                        }
+                    }
+                } else {
+                    let mut mask = [false; 256];
+                    for &ty in allowed_types {
+                        mask[rgctl_graph::csr::edge_type_to_u8(ty) as usize] = true;
+                    }
+                    for s in 0..node_count {
+                        let (targets, types) = csr.out_neighbors(s as u32);
+                        for (i, &dst) in targets.iter().enumerate() {
+                            if mask[types[i] as usize] {
+                                let t = dst as usize;
+                                flat_edges.push((s, t));
+                                participates[s] = true;
+                                participates[t] = true;
+                            }
+                        }
+                    }
+                }
+                return Ok((
+                    Self {
+                        node_count,
+                        flat_edges,
+                        participates,
+                    },
+                    uuids,
+                ));
+            }
+
+            let allowed = edge_type_set(allowed_types);
             col.for_each_edge(|from, to, ty| {
                 if allowed.contains(&ty)
                     && let (Some(s), Some(t)) = (col.find_node_index(from), col.find_node_index(to))
@@ -322,6 +389,27 @@ impl FlatGraphIndex {
         }
         CsrOutAdj { offsets, targets }
     }
+
+    /// Build a compact CSR incoming adjacency (destination -> sources) in two passes.
+    pub fn build_in_csr(&self) -> CsrOutAdj {
+        let n = self.node_count;
+        let mut degree = vec![0u32; n];
+        for &(_, dst) in &self.flat_edges {
+            degree[dst] += 1;
+        }
+        let mut offsets = vec![0u32; n + 1];
+        for i in 0..n {
+            offsets[i + 1] = offsets[i] + degree[i];
+        }
+        let mut targets = vec![0u32; self.flat_edges.len()];
+        let mut cursor = offsets.clone();
+        for &(src, dst) in &self.flat_edges {
+            let pos = cursor[dst] as usize;
+            targets[pos] = src as u32;
+            cursor[dst] += 1;
+        }
+        CsrOutAdj { offsets, targets }
+    }
 }
 
 /// Compressed sparse row outgoing adjacency for flat graph projections.
@@ -381,6 +469,32 @@ impl FastPageRank {
         view: &PetGraphView,
         allowed_types: &[EdgeType],
     ) -> (HashMap<Uuid, f64>, PageRankStats) {
+        if let [single_ty] = allowed_types {
+            let single_ty = *single_ty;
+            let (ranks, stats) = self.compute_view_single_type(view, single_ty);
+            let mut scores = HashMap::with_capacity(view.node_count());
+            for (idx, uuid) in view.index_uuid_iter() {
+                let u = idx.index();
+                let active = !view
+                    .topo
+                    .csr
+                    .out_neighbors_of_type(u as u32, single_ty)
+                    .is_empty()
+                    || !view
+                        .topo
+                        .csr
+                        .in_neighbors_of_type(u as u32, single_ty)
+                        .is_empty();
+                let score = if active {
+                    ranks.get(u).copied().unwrap_or(0.0)
+                } else {
+                    0.0
+                };
+                scores.insert(uuid, score);
+            }
+            return (scores, stats);
+        }
+
         let index = FlatGraphIndex::from_view(view, allowed_types);
         let (ranks, stats) = self.compute_flat(&index);
         let mut scores = HashMap::new();
@@ -398,14 +512,69 @@ impl FastPageRank {
         (scores, stats)
     }
 
-    /// Run power iteration on a pre-built flat index (hot path).
+    /// Run pull-based CSR power iteration on `view` restricted to a single `EdgeType`
+    /// with zero `CsrOutAdj` allocation (borrows incoming CSR slices directly).
+    pub fn compute_view_single_type(
+        &self,
+        view: &PetGraphView,
+        edge_type: EdgeType,
+    ) -> (Vec<f64>, PageRankStats) {
+        let node_count = view.node_count();
+        let csr = &view.topo.csr;
+        let out_degrees: Vec<u32> = (0..node_count)
+            .map(|u| csr.out_neighbors_of_type(u as u32, edge_type).len() as u32)
+            .collect();
+        self.compute_pull_impl(node_count, &out_degrees, |dst| {
+            csr.in_neighbors_of_type(dst as u32, edge_type)
+        })
+    }
+
+    /// Run pull-based parallel CSR power iteration on a pre-built flat index (hot path).
     ///
-    /// Each iteration precomputes `node_contrib[src] = damping * rank[src] / out_degree`
-    /// (Rayon) and reduces dangling mass / max Δ with parallel folds (`f64` throughout).
+    /// Each iteration pulls `sum_{src in in_csr.neighbors(dst)} node_contrib[src]` into
+    /// disjoint destination slots (`par_iter_mut` on graphs >= 4,096 nodes) with zero
+    /// per-worker `Vec<f64>` scratch buffers and fused `max_delta` reduction.
     pub fn compute_flat(&self, index: &FlatGraphIndex) -> (Vec<f64>, PageRankStats) {
+        let node_count = index.node_count;
+        if node_count == 0 {
+            return (
+                Vec::new(),
+                PageRankStats {
+                    iterations_run: 0,
+                    converged: true,
+                    max_delta: 0.0,
+                },
+            );
+        }
+        let mut out_degrees = vec![0u32; node_count];
+        for &(src, _) in &index.flat_edges {
+            out_degrees[src] += 1;
+        }
+        let in_csr = index.build_in_csr();
+        self.compute_with_in_csr(node_count, &out_degrees, &in_csr)
+    }
+
+    /// Run pull-based parallel CSR power iteration over an explicit incoming CSR.
+    pub fn compute_with_in_csr(
+        &self,
+        node_count: usize,
+        out_degrees: &[u32],
+        in_csr: &CsrOutAdj,
+    ) -> (Vec<f64>, PageRankStats) {
+        self.compute_pull_impl(node_count, out_degrees, |dst| in_csr.neighbors(dst))
+    }
+
+    fn compute_pull_impl<'a, F>(
+        &self,
+        node_count: usize,
+        out_degrees: &[u32],
+        in_neighbors: F,
+    ) -> (Vec<f64>, PageRankStats)
+    where
+        F: Fn(usize) -> &'a [u32] + Sync,
+    {
         use rayon::prelude::*;
 
-        let node_count = index.node_count;
         if node_count == 0 {
             return (
                 Vec::new(),
@@ -420,11 +589,6 @@ impl FastPageRank {
         let mut current_ranks = vec![1.0 / node_count as f64; node_count];
         let mut next_ranks = vec![0.0; node_count];
         let mut node_contrib = vec![0.0f64; node_count];
-
-        let mut out_degrees = vec![0u32; node_count];
-        for &(src, _) in &index.flat_edges {
-            out_degrees[src] += 1;
-        }
 
         let sink_nodes: Vec<usize> = (0..node_count).filter(|&i| out_degrees[i] == 0).collect();
 
@@ -441,8 +605,6 @@ impl FastPageRank {
         let parallel = node_count >= PARALLEL_THRESHOLD;
 
         for iter in 0..self.max_iterations {
-            next_ranks.fill(base_score);
-
             let dangling_mass: f64 = if parallel {
                 sink_nodes
                     .par_iter()
@@ -454,12 +616,8 @@ impl FastPageRank {
                     .map(|&sink_idx| current_ranks[sink_idx])
                     .sum()
             };
-            let dangling_allocation = (damping * dangling_mass) / node_count as f64;
-            for score in next_ranks.iter_mut() {
-                *score += dangling_allocation;
-            }
+            let base_plus_dangling = base_score + (damping * dangling_mass) / node_count as f64;
 
-            // Hoist per-source contribution outside the edge loop.
             if parallel {
                 node_contrib
                     .par_iter_mut()
@@ -483,22 +641,36 @@ impl FastPageRank {
                 }
             }
 
-            for &(src, dst) in &index.flat_edges {
-                next_ranks[dst] += node_contrib[src];
-            }
-
+            // Pull-based CSR sweep: each destination vertex owns `next_ranks[dst]` exclusively,
+            // fusing base + dangling + incoming sum + max_delta reduction in a single pass.
             let max_delta = if parallel {
-                current_ranks
-                    .par_iter()
-                    .zip(next_ranks.par_iter())
-                    .map(|(a, b)| (a - b).abs())
+                next_ranks
+                    .par_iter_mut()
+                    .zip(current_ranks.par_iter())
+                    .enumerate()
+                    .map(|(dst, (slot, &prev))| {
+                        let mut sum = base_plus_dangling;
+                        for &src in in_neighbors(dst) {
+                            sum += node_contrib[src as usize];
+                        }
+                        *slot = sum;
+                        (sum - prev).abs()
+                    })
                     .reduce(|| 0.0, f64::max)
             } else {
-                current_ranks
-                    .iter()
-                    .zip(next_ranks.iter())
-                    .map(|(a, b)| (a - b).abs())
-                    .fold(0.0, f64::max)
+                let mut max_d = 0.0f64;
+                for (dst, slot) in next_ranks.iter_mut().enumerate() {
+                    let mut sum = base_plus_dangling;
+                    for &src in in_neighbors(dst) {
+                        sum += node_contrib[src as usize];
+                    }
+                    let d = (sum - current_ranks[dst]).abs();
+                    if d > max_d {
+                        max_d = d;
+                    }
+                    *slot = sum;
+                }
+                max_d
             };
 
             stats.max_delta = max_delta;
@@ -603,7 +775,7 @@ impl BetweennessCentrality {
     }
 }
 
-/// Normalized out-harmonic centrality via all-pairs BFS on filtered edges.
+/// Normalized out-harmonic centrality via Beamer direction-optimizing BFS on bidirectional CSR.
 pub struct HarmonicCentrality;
 
 impl HarmonicCentrality {
@@ -619,44 +791,106 @@ impl HarmonicCentrality {
         }
         let index = FlatGraphIndex::from_view(view, allowed_types);
         let out_adj = index.build_out_csr();
-        Self::compute_with_adj(view, &index, &out_adj)
+        let in_adj = index.build_in_csr();
+        Self::compute_with_bi_adj(view, &index, &out_adj, &in_adj)
     }
 
-    /// Compute normalized harmonic scores from a pre-built index and CSR adjacency.
+    /// Compute normalized harmonic scores from a pre-built index and outgoing CSR adjacency.
     pub fn compute_with_adj(
         view: &PetGraphView,
         index: &FlatGraphIndex,
         out_adj: &CsrOutAdj,
     ) -> HashMap<Uuid, f64> {
-        use std::collections::VecDeque;
+        let in_adj = index.build_in_csr();
+        Self::compute_with_bi_adj(view, index, out_adj, &in_adj)
+    }
 
+    /// Compute normalized harmonic scores using Beamer direction-optimizing (top-down /
+    /// bottom-up) BFS over forward and reverse CSR arrays, reusing frontier buffers
+    /// across all source vertices.
+    pub fn compute_with_bi_adj(
+        view: &PetGraphView,
+        index: &FlatGraphIndex,
+        out_adj: &CsrOutAdj,
+        in_adj: &CsrOutAdj,
+    ) -> HashMap<Uuid, f64> {
         let n = index.node_count;
         if n == 0 {
             return HashMap::new();
         }
 
         let norm_factor = if n <= 1 { 0.0 } else { 1.0 / (n as f64 - 1.0) };
+        let total_edges = out_adj.targets.len();
+        let bottom_up_edge_threshold = (total_edges / 20).max(64);
+        let allow_bottom_up = n >= 64 && total_edges > 0;
+
         let mut visited = vec![false; n];
+        let mut in_frontier = vec![false; n];
+        let mut frontier: Vec<usize> = Vec::with_capacity(n.min(1024));
+        let mut next_frontier: Vec<usize> = Vec::with_capacity(n.min(1024));
         let mut result = HashMap::with_capacity(n);
 
         for start_i in 0..n {
-            visited.fill(false);
-            let mut sum_reciprocal = 0.0;
-            let mut queue = VecDeque::new();
-            visited[start_i] = true;
-            queue.push_back((start_i, 0u32));
-
-            while let Some((current, dist)) = queue.pop_front() {
-                if dist > 0 {
-                    sum_reciprocal += 1.0 / f64::from(dist);
+            if out_adj.neighbors(start_i).is_empty() {
+                if let Some(uuid) = view.get_uuid(NodeIndex::new(start_i)) {
+                    result.insert(uuid, 0.0);
                 }
-                for &next in out_adj.neighbors(current) {
-                    let next = next as usize;
-                    if !visited[next] {
-                        visited[next] = true;
-                        queue.push_back((next, dist + 1));
+                continue;
+            }
+            visited.fill(false);
+            frontier.clear();
+            next_frontier.clear();
+
+            visited[start_i] = true;
+            frontier.push(start_i);
+            let mut sum_reciprocal = 0.0;
+            let mut dist = 0u32;
+
+            while !frontier.is_empty() {
+                dist += 1;
+                let use_bottom_up = if allow_bottom_up {
+                    let frontier_edges: usize =
+                        frontier.iter().map(|&u| out_adj.neighbors(u).len()).sum();
+                    frontier_edges > bottom_up_edge_threshold
+                } else {
+                    false
+                };
+
+                if use_bottom_up {
+                    for &u in &frontier {
+                        in_frontier[u] = true;
+                    }
+                    for (v, vis) in visited.iter_mut().enumerate() {
+                        if !*vis
+                            && in_adj
+                                .neighbors(v)
+                                .iter()
+                                .any(|&pred| in_frontier[pred as usize])
+                        {
+                            *vis = true;
+                            next_frontier.push(v);
+                        }
+                    }
+                    for &u in &frontier {
+                        in_frontier[u] = false;
+                    }
+                } else {
+                    for &u in &frontier {
+                        for &w in out_adj.neighbors(u) {
+                            let w = w as usize;
+                            if !visited[w] {
+                                visited[w] = true;
+                                next_frontier.push(w);
+                            }
+                        }
                     }
                 }
+
+                if !next_frontier.is_empty() {
+                    sum_reciprocal += (next_frontier.len() as f64) / f64::from(dist);
+                }
+                std::mem::swap(&mut frontier, &mut next_frontier);
+                next_frontier.clear();
             }
 
             if let Some(uuid) = view.get_uuid(NodeIndex::new(start_i)) {
@@ -963,7 +1197,11 @@ impl CentralityAnalyzer {
 
         let pagerank_start = Instant::now();
         let pagerank_engine = FastPageRank::new(max_iters, self.damping).with_tolerance(tolerance);
-        let pagerank = pagerank_engine.compute_flat_only(&index);
+        let pagerank = if let [single_ty] = self.allowed_types.as_slice() {
+            pagerank_engine.compute_view_single_type(view, *single_ty).0
+        } else {
+            pagerank_engine.compute_flat_only(&index)
+        };
         approx_stats.pagerank_ms = pagerank_start.elapsed().as_millis() as u64;
 
         // Build outgoing adjacency once, after PageRank (which doesn't need it).
@@ -1184,333 +1422,5 @@ pub fn degree_centrality(backend: &MemoryBackend) -> Result<Vec<CentralityScore>
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use rgctl_graph::backend::GraphBackend;
-    use rgctl_graph::schema::{Edge, Node};
-
-    #[test]
-    fn test_pagerank_behavioral_filter() {
-        let mut backend = MemoryBackend::new();
-        let main = Node::new(NodeType::Function, "main".to_string());
-        let helper = Node::new(NodeType::Function, "helper".to_string());
-        let leaf = Node::new(NodeType::Function, "leaf".to_string());
-        let id_main = main.id;
-        let id_helper = helper.id;
-        let id_leaf = leaf.id;
-        backend.insert_node(main).unwrap();
-        backend.insert_node(helper).unwrap();
-        backend.insert_node(leaf).unwrap();
-        backend
-            .insert_edge(Edge::new(id_main, id_helper, EdgeType::Calls))
-            .unwrap();
-        backend
-            .insert_edge(Edge::new(id_helper, id_leaf, EdgeType::Calls))
-            .unwrap();
-        backend
-            .insert_edge(Edge::new(id_leaf, id_helper, EdgeType::Calls))
-            .unwrap();
-
-        let report = CentralityAnalyzer::new().analyze(&backend).unwrap();
-        assert!(report.scores[&id_main].pagerank > 0.0);
-    }
-
-    #[test]
-    fn test_harmonic_rewards_reachability() {
-        let mut backend = MemoryBackend::new();
-        let hub = Node::new(NodeType::Function, "hub".to_string());
-        let leaf = Node::new(NodeType::Function, "leaf".to_string());
-        let id_hub = hub.id;
-        let id_leaf = leaf.id;
-        backend.insert_node(hub).unwrap();
-        backend.insert_node(leaf).unwrap();
-        backend
-            .insert_edge(Edge::new(id_hub, id_leaf, EdgeType::Calls))
-            .unwrap();
-
-        let view = PetGraphView::from_backend(&backend).unwrap();
-        let scores = HarmonicCentrality::compute(&view, &[EdgeType::Calls], 500);
-        assert!(scores.get(&id_hub).copied().unwrap_or(0.0) > 0.0);
-        assert_eq!(scores.get(&id_leaf).copied().unwrap_or(0.0), 0.0);
-    }
-
-    #[test]
-    fn test_with_harmonic_false_skips_hyperball() {
-        let mut backend = MemoryBackend::new();
-        let hub = Node::new(NodeType::Function, "hub".to_string());
-        let leaf = Node::new(NodeType::Function, "leaf".to_string());
-        let id_hub = hub.id;
-        backend.insert_node(hub).unwrap();
-        backend.insert_node(leaf.clone()).unwrap();
-        backend
-            .insert_edge(Edge::new(id_hub, leaf.id, EdgeType::Calls))
-            .unwrap();
-
-        let view = PetGraphView::from_backend(&backend).unwrap();
-        let report = CentralityAnalyzer::new()
-            .with_harmonic(false)
-            .analyze_with_view(&view)
-            .unwrap();
-
-        assert_eq!(
-            report.approx_stats.harmonic_mode,
-            Some(crate::centrality_approx::HarmonicMode::Skipped)
-        );
-        assert_eq!(report.approx_stats.harmonic_ms, 0);
-        assert!(
-            report.scores.values().all(|s| s.harmonic == 0.0),
-            "harmonic must stay zero when disabled"
-        );
-        assert!(
-            report.scores.values().any(|s| s.pagerank > 0.0),
-            "PageRank must still run"
-        );
-    }
-
-    #[test]
-    fn test_with_harmonic_false_columnar_leaves_zeros() {
-        let mut backend = MemoryBackend::new();
-        let hub = Node::new(NodeType::Function, "hub".to_string());
-        let leaf = Node::new(NodeType::Function, "leaf".to_string());
-        let id_hub = hub.id;
-        let id_leaf = leaf.id;
-        backend.insert_node(hub).unwrap();
-        backend.insert_node(leaf).unwrap();
-        backend
-            .insert_edge(Edge::new(id_hub, id_leaf, EdgeType::Calls))
-            .unwrap();
-
-        let view = PetGraphView::from_backend(&backend).unwrap();
-        let mut results = crate::results::AnalysisResults::new(vec![id_hub, id_leaf]);
-        let summary = CentralityAnalyzer::new()
-            .with_harmonic(false)
-            .analyze_columnar(&view, &mut results)
-            .unwrap();
-
-        assert_eq!(
-            summary.approx_stats.harmonic_mode,
-            Some(crate::centrality_approx::HarmonicMode::Skipped)
-        );
-        let table = results.centrality.as_ref().unwrap();
-        assert!(table.harmonic.iter().all(|&h| h == 0.0));
-        assert!(table.pagerank.iter().any(|&p| p > 0.0));
-    }
-
-    #[test]
-    fn test_with_harmonic_true_exact_nonzero() {
-        let mut backend = MemoryBackend::new();
-        let hub = Node::new(NodeType::Function, "hub".to_string());
-        let leaf = Node::new(NodeType::Function, "leaf".to_string());
-        let id_hub = hub.id;
-        backend.insert_node(hub).unwrap();
-        backend.insert_node(leaf.clone()).unwrap();
-        backend
-            .insert_edge(Edge::new(id_hub, leaf.id, EdgeType::Calls))
-            .unwrap();
-
-        let view = PetGraphView::from_backend(&backend).unwrap();
-        let report = CentralityAnalyzer::new()
-            .with_harmonic(true)
-            .analyze_with_view(&view)
-            .unwrap();
-
-        assert_eq!(
-            report.approx_stats.harmonic_mode,
-            Some(crate::centrality_approx::HarmonicMode::Exact)
-        );
-        assert!(
-            report.scores[&id_hub].harmonic > 0.0,
-            "hub must have positive out-harmonic when enabled"
-        );
-    }
-
-    #[test]
-    fn test_with_harmonic_false_skips_even_when_hyperball_would_run() {
-        // Force HyperBall path (n > exact_limit) then disable harmonic.
-        let mut backend = MemoryBackend::new();
-        let nodes: Vec<_> = (0..8)
-            .map(|i| {
-                let n = Node::new(NodeType::Function, format!("n{i}"));
-                backend.insert_node(n.clone()).unwrap();
-                n
-            })
-            .collect();
-        for w in nodes.windows(2) {
-            backend
-                .insert_edge(Edge::new(w[0].id, w[1].id, EdgeType::Calls))
-                .unwrap();
-        }
-
-        let view = PetGraphView::from_backend(&backend).unwrap();
-        let on = CentralityAnalyzer::new()
-            .with_exact_limit(2)
-            .with_harmonic(true)
-            .analyze_with_view(&view)
-            .unwrap();
-        assert!(
-            matches!(
-                on.approx_stats.harmonic_mode,
-                Some(crate::centrality_approx::HarmonicMode::HyperBall { .. })
-            ),
-            "sanity: HyperBall path active when harmonic on"
-        );
-
-        let off = CentralityAnalyzer::new()
-            .with_exact_limit(2)
-            .with_harmonic(false)
-            .analyze_with_view(&view)
-            .unwrap();
-        assert_eq!(
-            off.approx_stats.harmonic_mode,
-            Some(crate::centrality_approx::HarmonicMode::Skipped)
-        );
-        assert_eq!(off.approx_stats.harmonic_ms, 0);
-        assert!(off.scores.values().all(|s| s.harmonic == 0.0));
-    }
-
-    #[test]
-    fn test_module_isolated_from_contains_edges() {
-        let mut backend = MemoryBackend::new();
-        let module = Node::new(NodeType::Module, "mod");
-        let func = Node::new(NodeType::Function, "f");
-        let id_mod = module.id;
-        let id_func = func.id;
-        backend.insert_node(module).unwrap();
-        backend.insert_node(func).unwrap();
-        backend
-            .insert_edge(Edge::new(id_mod, id_func, EdgeType::Contains))
-            .unwrap();
-
-        let view = PetGraphView::from_backend(&backend).unwrap();
-        let (scores, _) = FastPageRank::new(20, 0.85).compute(&view, &[EdgeType::Calls]);
-        assert_eq!(scores.get(&id_mod).copied().unwrap_or(0.0), 0.0);
-    }
-
-    #[test]
-    fn test_adaptive_pagerank_gating() {
-        let (iters, tol) = adaptive_pagerank_config(100, 20, PAGERANK_TOLERANCE);
-        assert_eq!(iters, 20);
-        assert_eq!(tol, PAGERANK_TOLERANCE);
-
-        let (iters, tol) = adaptive_pagerank_config(600_000, 20, PAGERANK_TOLERANCE);
-        assert_eq!(iters, LARGE_GRAPH_PAGERANK_ITERATIONS);
-        assert_eq!(tol, LARGE_GRAPH_PAGERANK_TOLERANCE);
-    }
-
-    #[test]
-    fn test_analyze_columnar_matches_report() {
-        let mut backend = MemoryBackend::new();
-        let main = Node::new(NodeType::Function, "main".to_string());
-        let helper = Node::new(NodeType::Function, "helper".to_string());
-        let id_main = main.id;
-        let id_helper = helper.id;
-        backend.insert_node(main).unwrap();
-        backend.insert_node(helper).unwrap();
-        backend
-            .insert_edge(Edge::new(id_main, id_helper, EdgeType::Calls))
-            .unwrap();
-
-        let view = PetGraphView::from_backend(&backend).unwrap();
-        let mut results = crate::results::AnalysisResults::new(vec![id_main, id_helper]);
-
-        let summary = CentralityAnalyzer::new()
-            .analyze_columnar(&view, &mut results)
-            .unwrap();
-        let report = CentralityAnalyzer::new().analyze_with_view(&view).unwrap();
-
-        assert!(summary.top_pagerank[0].1 > 0.0);
-        assert_eq!(summary.top_pagerank[0].0, report.top_pagerank[0].0);
-
-        let table = results.centrality.as_ref().unwrap();
-        let main_id = results.get_compact_id(id_main).unwrap() as usize;
-        let helper_id = results.get_compact_id(id_helper).unwrap() as usize;
-        assert!(
-            (f64::from(table.pagerank[main_id]) - report.scores[&id_main].pagerank).abs() < 1e-5
-        );
-        assert!(
-            (f64::from(table.pagerank[helper_id]) - report.scores[&id_helper].pagerank).abs()
-                < 1e-5
-        );
-    }
-
-    #[test]
-    fn test_pagerank_convergence_on_cycle() {
-        let mut backend = MemoryBackend::new();
-        let nodes: Vec<_> = (0..4)
-            .map(|i| {
-                let n = Node::new(NodeType::Function, format!("n{i}"));
-                backend.insert_node(n.clone()).unwrap();
-                n
-            })
-            .collect();
-        for w in nodes.windows(2) {
-            backend
-                .insert_edge(Edge::new(w[0].id, w[1].id, EdgeType::Calls))
-                .unwrap();
-        }
-        backend
-            .insert_edge(Edge::new(nodes[3].id, nodes[0].id, EdgeType::Calls))
-            .unwrap();
-        backend
-            .insert_edge(Edge::new(nodes[2].id, nodes[3].id, EdgeType::Calls))
-            .unwrap();
-
-        let view = PetGraphView::from_backend(&backend).unwrap();
-        let index = FlatGraphIndex::from_view(&view, &[EdgeType::Calls]);
-        let (_, stats) = FastPageRank::new(100, 0.85).compute_flat(&index);
-        assert!(stats.converged);
-        assert!(stats.max_delta < PAGERANK_TOLERANCE);
-    }
-
-    #[test]
-    fn node_role_classifies_tests_and_intrinsics() {
-        assert_eq!(
-            classify_node_role("login", Some("src/auth.rs"), false),
-            NodeRole::Production
-        );
-        assert_eq!(
-            classify_node_role("helper", Some("tests/auth_test.rs"), false),
-            NodeRole::Test
-        );
-        assert_eq!(
-            classify_node_role("foo", Some("pkg/foo.test.ts"), false),
-            NodeRole::Test
-        );
-        assert_eq!(
-            classify_node_role("assert", Some("src/lib.rs"), true),
-            NodeRole::ExternalIntrinsic
-        );
-        assert_eq!(
-            classify_node_role("println!", None, false),
-            NodeRole::ExternalIntrinsic
-        );
-        assert_eq!(
-            classify_node_role("foo::tests::case_a", Some("src/lib.rs"), false),
-            NodeRole::Test
-        );
-    }
-
-    #[test]
-    fn filter_scores_excludes_tests_by_default() {
-        let prod = Uuid::from_u128(1);
-        let test = Uuid::from_u128(2);
-        let intrinsic = Uuid::from_u128(3);
-        let mut scores = HashMap::new();
-        scores.insert(prod, 0.5);
-        scores.insert(test, 0.9);
-        scores.insert(intrinsic, 0.8);
-        let role = |id: Uuid| match id.as_u128() {
-            1 => NodeRole::Production,
-            2 => NodeRole::Test,
-            _ => NodeRole::ExternalIntrinsic,
-        };
-        let filtered = filter_scores_by_role(&scores, false, role);
-        assert_eq!(filtered, vec![(prod, 0.5)]);
-        let with_tests = filter_scores_by_role(&scores, true, role);
-        assert_eq!(with_tests, vec![(test, 0.9), (prod, 0.5)]);
-        assert!(
-            !with_tests.iter().any(|(id, _)| *id == intrinsic),
-            "ExternalIntrinsic must stay excluded when include_tests=true"
-        );
-    }
-}
+#[path = "tests/centrality_tests.rs"]
+mod tests;

@@ -287,6 +287,7 @@ pub fn extract_namespace_alias(
     let mut symbol = Symbol {
         name,
         symbol_type: SymbolType::Module,
+        import_binding: crate::semantics::import_binding(node, source),
         qualified_name: Some(qn),
         location: source_location(node, file_path),
         signature: node.utf8_text(source).ok().map(|s| s.trim().to_string()),
@@ -310,18 +311,17 @@ pub fn extract_lambda_expression(
     node: Node,
     source: &[u8],
     file_path: &str,
-    scopes: &ScopeStack,
+    identity: (String, String),
 ) -> Option<Symbol> {
     if node.kind() != "lambda_expression" {
         return None;
     }
-    let line = node.start_position().row + 1;
-    let name = format!("$lambda${line}");
-    let qn = scopes.qualified_name_sep(&name, "::");
+    let (name, qn) = identity;
     let mut symbol = Symbol {
         name,
         symbol_type: SymbolType::Function,
         qualified_name: Some(qn),
+        qualified_name_origin: rgctl_plugin_api::QualifiedNameOrigin::Lexical,
         location: source_location(node, file_path),
         signature: node.utf8_text(source).ok().map(|s| {
             let t = s.trim();

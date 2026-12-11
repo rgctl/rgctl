@@ -5,10 +5,13 @@
 //! topology `Vec`, keeping only endpoints present in the alive set.
 //! Output is written to a temp path then atomically renamed.
 
-use crate::columnar_snapshot::{ColumnarGraphMmap, EdgeRow, StringPool, write_columnar_assembled};
-use crate::csr::{edge_type_from_u8, edge_type_to_u8};
+use crate::columnar_snapshot::{
+    ColumnarGraphMmap, StringPool, encode_edge_pad, find_node_row_index, merge_duplicate_edge_pad,
+    write_columnar_assembled_csr,
+};
+use crate::csr::{CodeGraphCsr, edge_type_from_u8, edge_type_to_u8};
 use crate::normalize_path_str;
-use crate::schema::{Edge, Node};
+use crate::schema::{Edge, EdgeType, Node};
 use crate::snapshot::MmappedGraphSnapshot;
 use memmap2::Mmap;
 use rgctl_error::{Error, Result};
@@ -53,7 +56,7 @@ pub struct GraphCompactor<'a> {
 pub struct CompactStats {
     /// Nodes kept from the base snapshot.
     pub nodes_kept: usize,
-    /// Nodes dropped due to invalidated files.
+    /// Nodes dropped by file invalidation or pooled-reference liveness cleanup.
     pub nodes_dropped: usize,
     /// Nodes appended from the delta.
     pub nodes_from_delta: usize,
@@ -109,15 +112,97 @@ fn dedupe_entries_prefer_delta(entries: &mut Vec<CompactNodeEntry>) {
     *entries = out;
 }
 
-fn dedupe_sorted_edges(edge_meta: &mut Vec<(Uuid, Uuid, u8)>) {
-    edge_meta.sort();
-    edge_meta.dedup();
+fn dedupe_sorted_edges(edge_meta: &mut Vec<(Uuid, Uuid, u8, [u8; 7])>) {
+    edge_meta.sort_by_key(|e| (e.0, e.1, e.2, e.3));
+    edge_meta.dedup_by(|dup, kept| {
+        let same = dup.0 == kept.0 && dup.1 == kept.1 && dup.2 == kept.2;
+        if same {
+            merge_duplicate_edge_pad(&mut kept.3, dup.3);
+        }
+        same
+    });
 }
 
 impl<'a> GraphCompactor<'a> {
     /// Create a compactor over a live mmap and owned delta.
     pub fn new(base: &'a ColumnarGraphMmap, delta: DeltaSegment) -> Self {
         Self { base, delta }
+    }
+
+    /// Compute liveness using the same merged-edge eligibility as final output.
+    /// CSR limits base work to incoming Uses of candidate references; legacy
+    /// snapshots stream their edge table once. No node extensions are decoded.
+    fn unused_include_references(
+        &self,
+        entries: &[CompactNodeEntry],
+    ) -> Result<rustc_hash::FxHashSet<Uuid>> {
+        let mut unused = rustc_hash::FxHashSet::default();
+        for entry in entries {
+            let candidate = match entry.source {
+                CompactNodeSource::Base(idx) => {
+                    let kind = self.base.node_type_at(idx)?;
+                    if kind != crate::schema::NodeType::Import {
+                        continue;
+                    }
+                    crate::pooled_references::is_c_include_reference(
+                        entry.id,
+                        self.base.node_name_str(idx)?,
+                        kind,
+                        self.base.node_file_path_str(idx)?,
+                    )
+                }
+                CompactNodeSource::Delta(idx) => {
+                    let node = &self.delta.new_nodes[idx];
+                    crate::pooled_references::is_c_include_reference(
+                        node.id,
+                        node.name.as_str(),
+                        node.node_type,
+                        node.file_path.as_deref(),
+                    )
+                }
+            };
+            if candidate {
+                unused.insert(entry.id);
+            }
+        }
+        if unused.is_empty() {
+            return Ok(unused);
+        }
+        if let Some(csr) = self.base.csr() {
+            // A replacement delta File has the same UUID, but its old Uses must
+            // not keep a reference alive. Only retained Base sources qualify.
+            let mut live = Vec::new();
+            for id in &unused {
+                let Some(idx) = self.base.find_node_index(*id) else {
+                    continue;
+                };
+                for source in csr.in_neighbors_of_type(idx as u32, EdgeType::Uses) {
+                    if source_is_base(entries, self.base.node_id_at(*source as usize)?) {
+                        live.push(*id);
+                        break;
+                    }
+                }
+            }
+            for id in live {
+                unused.remove(&id);
+            }
+        } else {
+            self.base.for_each_edge(|from, to, kind| {
+                if kind == EdgeType::Uses && unused.contains(&to) && source_is_base(entries, from) {
+                    unused.remove(&to);
+                }
+                Ok(())
+            })?;
+        }
+        for edge in &self.delta.new_edges {
+            if edge.edge_type == EdgeType::Uses
+                && unused.contains(&edge.to)
+                && node_alive(entries, edge.from)
+            {
+                unused.remove(&edge.to);
+            }
+        }
+        Ok(unused)
     }
 
     /// Compact to `output_path` via a sibling `.tmp` file and atomic rename.
@@ -156,6 +241,19 @@ impl<'a> GraphCompactor<'a> {
             stats.nodes_from_delta += 1;
         }
         dedupe_entries_prefer_delta(&mut entries);
+
+        let unused = self.unused_include_references(&entries)?;
+        entries.retain(|entry| {
+            if !unused.contains(&entry.id) {
+                return true;
+            }
+            match entry.source {
+                CompactNodeSource::Base(_) => stats.nodes_kept -= 1,
+                CompactNodeSource::Delta(_) => stats.nodes_from_delta -= 1,
+            }
+            stats.nodes_dropped += 1;
+            false
+        });
 
         let mut hasher = blake3::Hasher::new();
         let mut strings = StringPool::new();
@@ -198,49 +296,69 @@ impl<'a> GraphCompactor<'a> {
         // Keep base edges only when both endpoints are alive and the source (`from`)
         // is still a kept base node (its file was not invalidated). Invalidated-source
         // edges are replaced by `delta.new_edges` so omitted CALLs stay omitted (#124).
-        let mut edge_meta: Vec<(Uuid, Uuid, u8)> = Vec::new();
-        self.base.for_each_edge(|from, to, edge_type| {
-            if node_alive(&entries, from)
-                && node_alive(&entries, to)
-                && source_is_base(&entries, from)
-            {
-                edge_meta.push((from, to, edge_type_to_u8(edge_type)));
-                stats.edges_kept += 1;
-            } else {
-                stats.edges_dropped += 1;
-            }
-            Ok(())
-        })?;
+        let mut edge_meta: Vec<(Uuid, Uuid, u8, [u8; 7])> = Vec::new();
+        self.base
+            .for_each_edge_with_pad(|from, to, edge_type, pad| {
+                if node_alive(&entries, from)
+                    && node_alive(&entries, to)
+                    && source_is_base(&entries, from)
+                {
+                    edge_meta.push((from, to, edge_type_to_u8(edge_type), pad));
+                    stats.edges_kept += 1;
+                } else {
+                    stats.edges_dropped += 1;
+                }
+                Ok(())
+            })?;
 
         for edge in &self.delta.new_edges {
             if node_alive(&entries, edge.from) && node_alive(&entries, edge.to) {
-                edge_meta.push((edge.from, edge.to, edge_type_to_u8(edge.edge_type)));
+                edge_meta.push((
+                    edge.from,
+                    edge.to,
+                    edge_type_to_u8(edge.edge_type),
+                    encode_edge_pad(edge),
+                ));
                 stats.edges_from_delta += 1;
             }
         }
 
         dedupe_sorted_edges(&mut edge_meta);
 
-        let mut edge_rows = Vec::with_capacity(edge_meta.len());
-        for (from, to, edge_type) in edge_meta {
+        let mut indexed_edges = Vec::with_capacity(edge_meta.len());
+        let mut cached_from: Option<([u8; 16], u32)> = None;
+        for (from, to, edge_type, pad) in edge_meta {
+            let from_bytes = *from.as_bytes();
+            let src = match cached_from {
+                Some((prev, idx)) if prev == from_bytes => idx,
+                _ => {
+                    let Some(idx) = find_node_row_index(&node_rows, &from_bytes) else {
+                        continue;
+                    };
+                    cached_from = Some((from_bytes, idx));
+                    idx
+                }
+            };
+            let Some(dst) = find_node_row_index(&node_rows, to.as_bytes()) else {
+                continue;
+            };
             let canonical = Edge::new(from, to, edge_type_from_u8(edge_type)?);
             hasher.update(&crate::columnar_snapshot::edge_digest_bytes(&canonical)?);
-            edge_rows.push(EdgeRow {
-                from: *from.as_bytes(),
-                to: *to.as_bytes(),
-                edge_type,
-                _pad: [0; 7],
-            });
+            indexed_edges.push((src, dst, edge_type, pad));
         }
 
         let content_digest = hasher.finalize().to_hex().to_string();
         stats.content_digest = content_digest.clone();
+        let (csr, sparse_pads) =
+            CodeGraphCsr::from_indexed_edges_with_pads(node_rows.len(), &indexed_edges);
+        drop(indexed_edges);
 
         let tmp_path = output_path.with_extension("bin.tmp");
-        write_columnar_assembled(
+        write_columnar_assembled_csr(
             &tmp_path,
             &node_rows,
-            &edge_rows,
+            &csr,
+            &sparse_pads,
             &strings,
             &extensions_blob,
             &name_index,
@@ -286,7 +404,6 @@ pub fn compact_repo_snapshot(repo_root: &Path, delta: DeltaSegment) -> Result<Co
     let scratch = repo_root.join(".rgctl").join("compact-scratch");
     compact_snapshot_file(&snapshot_path, delta, &snapshot_path, &scratch)
 }
-
 #[cfg(test)]
 use crate::schema::NodeType;
 
@@ -606,5 +723,31 @@ mod tests {
             base_digest, compacted_digest,
             "Compacted node must preserve exact extension_digest"
         );
+    }
+
+    /// Compaction merges base + delta edges; a pad-less duplicate (e.g. a base edge
+    /// written before `call_site_line` was spilled) must not shadow a delta edge's line,
+    /// and the survivor must not depend on input order.
+    #[test]
+    fn dedupe_sorted_edges_keeps_earliest_line_in_any_order() {
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let pad = |line: u16| {
+            let mut p = [0u8; 7];
+            p[5..7].copy_from_slice(&line.to_le_bytes());
+            p
+        };
+        let input = vec![
+            (a, b, 1u8, [0u8; 7]),
+            (a, b, 1u8, pad(256)),
+            (a, b, 1u8, pad(42)),
+            (a, b, 2u8, [0u8; 7]),
+        ];
+        let mut fwd = input.clone();
+        let mut rev: Vec<_> = input.into_iter().rev().collect();
+        dedupe_sorted_edges(&mut fwd);
+        dedupe_sorted_edges(&mut rev);
+        assert_eq!(fwd, rev);
+        // 42 < 256 numerically even though 256's LE pad sorts first byte-wise.
+        assert_eq!(fwd, vec![(a, b, 1u8, pad(42)), (a, b, 2u8, [0u8; 7])]);
     }
 }

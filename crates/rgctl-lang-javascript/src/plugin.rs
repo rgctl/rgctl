@@ -43,6 +43,13 @@ impl JavaScriptPlugin {
     fn find_containing_class_name(&self, node: Node, source: &[u8]) -> Option<String> {
         let mut current = node;
         while let Some(parent) = current.parent() {
+            if parent.kind() == "class"
+                && parent.child_by_field_name("name").is_none()
+                && let Some(name) =
+                    rgctl_plugin_helpers::ecmascript::default_export_class_name(parent, source)
+            {
+                return Some(name);
+            }
             if parent.kind() == "class_declaration" {
                 let mut cursor = parent.walk();
                 for child in parent.children(&mut cursor) {
@@ -74,7 +81,7 @@ impl JavaScriptPlugin {
 
         for child in node.children(&mut cursor) {
             match child.kind() {
-                "identifier" | "property_identifier" => {
+                "identifier" | "property_identifier" | "private_property_identifier" => {
                     if name.is_none() && !is_expr {
                         name = Some(child.utf8_text(source)?.to_string());
                     }
@@ -241,7 +248,9 @@ impl JavaScriptPlugin {
             }
         }
 
-        let name = name.unwrap_or_else(|| "AnonymousClass".to_string());
+        let name = name
+            .or_else(|| rgctl_plugin_helpers::ecmascript::default_export_class_name(node, source))
+            .unwrap_or_else(|| "AnonymousClass".to_string());
 
         let mut symbol = Symbol {
             name: name.clone(),
@@ -483,7 +492,14 @@ impl JavaScriptPlugin {
             symbols.push(self.extract_function(node, source, file_path)?);
         }
         match node.kind() {
-            "class_declaration" => {
+            "class_declaration" | "class"
+                if node.kind() != "class"
+                    || (node.child_by_field_name("name").is_none()
+                        && rgctl_plugin_helpers::ecmascript::default_export_class_name(
+                            node, source,
+                        )
+                        .is_some()) =>
+            {
                 symbols.push(self.extract_class(node, source, file_path)?);
             }
             "import_statement" => {
@@ -495,6 +511,12 @@ impl JavaScriptPlugin {
                 ));
             }
             "export_statement" => {
+                symbols.extend(rgctl_plugin_helpers::ecmascript::extract_reexport_symbols(
+                    node,
+                    source,
+                    file_path,
+                    "javascript",
+                ));
                 if let Some(sym) = self.extract_export_symbol(node, source, file_path) {
                     symbols.push(sym);
                 }
@@ -543,9 +565,11 @@ impl JavaScriptPlugin {
             .iter()
             .filter(|s| s.symbol_type == SymbolType::Function)
             .collect();
-        let file_path_str = file_path.to_string_lossy();
-        let mut lexical_targets = rgctl_plugin_api::LexicalCallTargets::new("javascript");
+        let call_targets = crate::semantics::CallTargets::new(file_path, symbols);
+        let mut lexical_targets =
+            rgctl_plugin_api::LexicalCallTargets::with_semantics(&crate::semantics::SEMANTICS);
         let mut stack = vec![(root, 0usize)];
+        let mut import_call_sites = Vec::new();
 
         while let Some((node, depth)) = stack.pop() {
             lexical_targets.observe(node, source);
@@ -555,60 +579,28 @@ impl JavaScriptPlugin {
 
             if JS_CALL_KINDS.contains(&node.kind()) {
                 if let Some(from_fn) = containing_function(node, &function_symbols) {
-                    let func = node.child_by_field_name("function");
-                    let unresolved = func
-                        .map(|f| self.is_unresolved_callee(f, source))
-                        .unwrap_or(false)
-                        || func.is_some_and(|f| f.kind() == "subscript_expression");
-                    let callee = func
-                        .and_then(|n| callee_name(n, source))
-                        .or_else(|| callee_name(node, source));
-                    let callee = if unresolved && callee.as_deref().unwrap_or("").is_empty() {
-                        Some("dynamic".to_string())
-                    } else {
-                        callee
-                    };
-                    if let Some(callee) = callee.filter(|c| !c.is_empty()) {
-                        let from = from_fn
-                            .qualified_name
-                            .clone()
-                            .unwrap_or_else(|| from_fn.name.clone());
-                        let mut meta = serde_json::json!({ "language": "javascript" });
-                        if unresolved {
-                            meta["unresolved"] = serde_json::Value::Bool(true);
-                        }
-                        let same_file_matches: Vec<_> = symbols
-                            .iter()
-                            .filter(|s| {
-                                s.name == callee
-                                    && s.symbol_type == SymbolType::Function
-                                    && s.location.file == file_path_str
-                            })
-                            .collect();
-                        let local_target = match same_file_matches.as_slice() {
-                            [only] => only
-                                .qualified_name
-                                .clone()
-                                .unwrap_or_else(|| callee.clone()),
-                            _ => callee.clone(),
-                        };
-                        relations.push(Relation {
-                            from,
-                            to: local_target,
-                            relation_type: RelationType::Calls,
-                            location: source_location(node, &file_path_str),
-                            metadata: meta,
-                            to_qualified_hint: None,
-                            to_type_hint: None,
-                            ..Default::default()
-                        });
-                    }
+                    let before = relations.len();
+                    self.emit_js_call(node, source, file_path, &call_targets, from_fn, relations);
+                    import_call_sites.push((node, before..relations.len()));
                 }
             }
 
             push_tree_children(&mut stack, node, depth);
         }
-        lexical_targets.apply(file_path, symbols, relations);
+        let values = lexical_targets.value_visibility();
+        lexical_targets.apply_with_visibility(file_path, symbols, relations, &values);
+        let receivers = crate::semantics::ReceiverTargets::new(root, source, symbols, &values);
+        let import_index = rgctl_plugin_api::ImportCallIndex::new(symbols);
+        for (node, range) in import_call_sites {
+            receivers.annotate(node, source, &values, &mut relations[range.clone()]);
+            crate::semantics::annotate_import_call(
+                node,
+                source,
+                &import_index,
+                &values,
+                &mut relations[range],
+            );
+        }
     }
 
     pub(crate) fn is_unresolved_callee(&self, func: Node, source: &[u8]) -> bool {
@@ -635,7 +627,7 @@ impl JavaScriptPlugin {
         node: Node,
         source: &[u8],
         file_path: &Path,
-        symbols: &[Symbol],
+        targets: &crate::semantics::CallTargets<'_>,
         from_fn: &Symbol,
         relations: &mut Vec<Relation>,
     ) {
@@ -664,29 +656,36 @@ impl JavaScriptPlugin {
         if unresolved {
             meta["unresolved"] = serde_json::Value::Bool(true);
         }
-        let same_file_matches: Vec<_> = symbols
-            .iter()
-            .filter(|s| {
-                s.name == callee
-                    && s.symbol_type == SymbolType::Function
-                    && s.location.file == file_path_str
-            })
-            .collect();
-        let local_target = match same_file_matches.as_slice() {
-            [only] => only
-                .qualified_name
-                .clone()
-                .unwrap_or_else(|| callee.clone()),
-            _ => callee.clone(),
+        let private_target = targets.private_this_target(node, source, from_fn);
+        let binding = if private_target.is_some() {
+            rgctl_plugin_api::CallBinding::Qualified
+        } else if unresolved {
+            rgctl_plugin_api::CallBinding::Unresolved
+        } else if func.is_some_and(|function| function.kind() == "member_expression") {
+            rgctl_plugin_api::CallBinding::Receiver
+        } else {
+            rgctl_plugin_api::CallBinding::Named
         };
+        let local_target = private_target.clone().unwrap_or_else(|| {
+            (binding == rgctl_plugin_api::CallBinding::Named)
+                .then(|| {
+                    targets
+                        .file_index
+                        .unique_same_file_fn(&callee)
+                        .and_then(|only| only.qualified_name.clone())
+                })
+                .flatten()
+                .unwrap_or(callee)
+        });
         relations.push(Relation {
             from,
             to: local_target,
             relation_type: RelationType::Calls,
             location: source_location(node, &file_path_str),
             metadata: meta,
-            to_qualified_hint: None,
+            to_qualified_hint: private_target,
             to_type_hint: None,
+            call_binding: binding,
             ..Default::default()
         });
     }
@@ -1095,6 +1094,9 @@ impl Default for JavaScriptPlugin {
 }
 
 impl LanguagePlugin for JavaScriptPlugin {
+    fn semantics(&self) -> Option<&'static rgctl_plugin_api::LanguageSemantics> {
+        Some(&crate::semantics::SEMANTICS)
+    }
     fn language_id(&self) -> &str {
         "javascript"
     }

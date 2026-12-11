@@ -5,6 +5,68 @@ use rgctl_plugin_api::{LanguagePlugin, RelationType, SymbolType};
 use std::path::Path;
 
 #[test]
+fn mixin_heritage_roles_preserve_source_order_in_both_extraction_paths() {
+    use rgctl_plugin_api::HeritageKind;
+
+    let source = br#"
+module First
+end
+module Second
+end
+module Prepended
+end
+module ClassMethods
+end
+class Parent
+end
+class Child < Parent
+  include First
+  include Second
+  prepend Prepended
+  extend ClassMethods
+end
+"#;
+    let plugin = RubyPlugin::new().expect("plugin");
+    let path = Path::new("mixins.rb");
+    let symbols = plugin.extract_symbols(path, source).expect("symbols");
+    let legacy = plugin
+        .extract_relations(path, source, &symbols)
+        .expect("relations");
+    let single_pass = plugin.extract_all(path, source).expect("extract_all");
+    for relations in [&legacy, &single_pass.relations] {
+        let mixins: Vec<_> = relations
+            .iter()
+            .filter(|r| r.relation_type == RelationType::Extends && r.to != "Parent")
+            .collect();
+        assert_eq!(
+            mixins.iter().map(|r| r.to.as_str()).collect::<Vec<_>>(),
+            ["First", "Second", "Prepended"]
+        );
+        for relation in mixins {
+            assert_eq!(relation.heritage_kind, Some(HeritageKind::Mixin));
+            assert_eq!(relation.language_str(), Some("ruby"));
+        }
+        for parent in relations
+            .iter()
+            .filter(|r| r.relation_type == RelationType::Extends && r.to == "Parent")
+        {
+            assert_ne!(parent.heritage_kind, Some(HeritageKind::Mixin));
+        }
+        assert!(relations.iter().any(|r| {
+            r.to == "ClassMethods"
+                && r.relation_type == RelationType::Uses
+                && r.heritage_kind.is_none()
+        }));
+    }
+    assert!(
+        single_pass
+            .relations
+            .iter()
+            .any(|r| { r.relation_type == RelationType::Extends && r.to == "Parent" })
+    );
+}
+
+#[test]
 fn attrs_ivars_lambda_and_superclass() {
     let source = br#"
 class Animal

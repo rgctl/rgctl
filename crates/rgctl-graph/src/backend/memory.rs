@@ -418,14 +418,26 @@ impl MemoryBackend {
 
         let intern_start = std::time::Instant::now();
         let mut prepared = Vec::with_capacity(nodes.len());
-        for mut node in nodes {
-            self.intern_node(&mut node);
-            prepared.push(node);
+        let mut new_indices = Vec::with_capacity(nodes.len());
+        {
+            let store = read_lock(&self.nodes)?;
+            let mut seen = rustc_hash::FxHashSet::default();
+            for mut node in nodes {
+                self.intern_node(&mut node);
+                if !store.contains_key(&node.id) && seen.insert(node.id) {
+                    new_indices.push(prepared.len());
+                }
+                prepared.push(node);
+            }
         }
         trace!(elapsed = ?intern_start.elapsed(), "insert_nodes_batch: string interning complete");
 
         let index_start = std::time::Instant::now();
-        self.index_nodes(&prepared)?;
+        if new_indices.len() == prepared.len() {
+            self.index_nodes(&prepared)?;
+        } else if !new_indices.is_empty() {
+            self.index_nodes(new_indices.iter().map(|&i| &prepared[i]))?;
+        }
         trace!(elapsed = ?index_start.elapsed(), "insert_nodes_batch: indexing complete");
 
         let store_start = std::time::Instant::now();
@@ -687,6 +699,97 @@ impl MemoryBackend {
         Ok(ids_to_delete.len())
     }
 
+    /// Remove unused canonical include references after a complete update batch.
+    /// Physical-file removal alone cannot own the lifetime of shared references.
+    pub fn prune_unused_include_references(&mut self) -> Result<usize> {
+        let unused: HashSet<Uuid> = {
+            let nodes = read_lock(&self.nodes)?;
+            let types = read_lock(&self.node_type_index)?;
+            let edges = read_lock(&self.edges)?;
+            let incoming = read_lock(&self.incoming_adj)?;
+            types
+                .get(&NodeType::Import)
+                .into_iter()
+                .flatten()
+                .filter_map(|id| {
+                    let node = nodes.get(id)?;
+                    if !crate::pooled_references::is_c_include_reference(
+                        *id,
+                        node.name.as_str(),
+                        node.node_type,
+                        node.file_path.as_deref(),
+                    ) {
+                        return None;
+                    }
+                    let live = incoming.get(id).into_iter().flatten().any(|idx| {
+                        edges.get(*idx).is_some_and(|edge| {
+                            edge.edge_type == EdgeType::Uses && nodes.contains_key(&edge.from)
+                        })
+                    });
+                    (!live).then_some(*id)
+                })
+                .collect()
+        };
+        if unused.is_empty() {
+            return Ok(0);
+        }
+        let removed: Vec<Node> = {
+            let mut nodes = write_lock(&self.nodes)?;
+            unused.iter().filter_map(|id| nodes.remove(id)).collect()
+        };
+        // Batch each affected index bucket once, avoiding one full Import-list
+        // retain per removed reference when many final users disappear together.
+        let mut names = HashSet::new();
+        let mut labels = HashSet::new();
+        let mut properties = HashSet::new();
+        for node in &removed {
+            names.insert(node.name.as_str());
+            if let Some(name) = node.qualified_name.as_deref() {
+                names.insert(name);
+            }
+            for label in &node.labels {
+                labels.insert(label.as_str());
+            }
+            for (key, value) in &node.properties {
+                properties.insert((key.as_str(), value.as_str()));
+            }
+        }
+        {
+            let mut index = write_lock(&self.node_name_index)?;
+            for name in names {
+                if let Some(ids) = index.get_mut(name) {
+                    ids.retain(|id| !unused.contains(id));
+                }
+            }
+        }
+        if let Some(ids) = write_lock(&self.node_type_index)?.get_mut(&NodeType::Import) {
+            ids.retain(|id| !unused.contains(id));
+        }
+        {
+            let mut index = write_lock(&self.node_label_index)?;
+            for label in labels {
+                if let Some(ids) = index.get_mut(label) {
+                    ids.retain(|id| !unused.contains(id));
+                }
+            }
+        }
+        {
+            let mut index = write_lock(&self.node_property_index)?;
+            for (key, value) in properties {
+                if let Some(values) = index.get_mut(key)
+                    && let Some(ids) = values.get_mut(value)
+                {
+                    ids.retain(|id| !unused.contains(id));
+                }
+            }
+        }
+        write_lock(&self.edges)?
+            .retain(|edge| !unused.contains(&edge.from) && !unused.contains(&edge.to));
+        self.rebuild_edge_index();
+        self.invalidate_cache()?;
+        Ok(removed.len())
+    }
+
     /// Build a symbol lookup index (`file::name` -> node ID).
     pub fn build_symbol_index(&self) -> HashMap<String, Uuid> {
         let mut index = HashMap::new();
@@ -840,7 +943,7 @@ impl MemoryBackend {
         self.index_nodes(std::slice::from_ref(node))
     }
 
-    fn index_nodes(&self, nodes: &[Node]) -> Result<()> {
+    fn index_nodes<'a>(&self, nodes: impl IntoIterator<Item = &'a Node>) -> Result<()> {
         let start = std::time::Instant::now();
 
         let lock_start = std::time::Instant::now();
@@ -859,6 +962,15 @@ impl MemoryBackend {
                 .or_default()
                 .push(node.id);
 
+            if matches!(node.node_type, NodeType::Import | NodeType::Module)
+                && let Some(qualified) = node
+                    .qualified_name
+                    .as_deref()
+                    .filter(|q| *q != node.name.as_str())
+            {
+                let qualified = self.string_interner.intern(qualified)?;
+                name_index.entry(qualified).or_default().push(node.id);
+            }
             type_index.entry(node.node_type).or_default().push(node.id);
 
             for label in &node.labels {
@@ -885,6 +997,15 @@ impl MemoryBackend {
     fn unindex_node(&self, node: &Node) -> Result<()> {
         let name_arc = self.string_interner.intern(&node.name)?;
         if let Some(ids) = write_lock(&self.node_name_index)?.get_mut(name_arc.as_ref()) {
+            ids.retain(|&x| x != node.id);
+        }
+        if matches!(node.node_type, NodeType::Import | NodeType::Module)
+            && let Some(qualified) = node
+                .qualified_name
+                .as_deref()
+                .filter(|q| *q != node.name.as_str())
+            && let Some(ids) = write_lock(&self.node_name_index)?.get_mut(qualified)
+        {
             ids.retain(|&x| x != node.id);
         }
         if let Some(ids) = write_lock(&self.node_type_index)?.get_mut(&node.node_type) {
@@ -1180,7 +1301,6 @@ fn node_matches_file(node: &Node, file_path: &str) -> bool {
     }
     false
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1499,5 +1619,18 @@ mod tests {
         assert_eq!(removed, 2);
         assert_eq!(backend.node_count(), 1);
         assert_eq!(backend.edge_count(), 0);
+    }
+
+    #[test]
+    fn insert_nodes_batch_does_not_duplicate_existing_uuid_in_indexes() {
+        let mut backend = MemoryBackend::new();
+        let shared = Node::new(NodeType::Import, "stdio.h").with_file_path("<include>");
+        let id = shared.id;
+        backend.insert_nodes_batch(vec![shared.clone()]).unwrap();
+        backend.insert_nodes_batch(vec![shared]).unwrap();
+        let by_type = backend.find_node_ids_by_type(NodeType::Import).unwrap();
+        assert_eq!(by_type, vec![id]);
+        let by_name = backend.find_nodes_by_name("stdio.h").unwrap();
+        assert_eq!(by_name.len(), 1);
     }
 }

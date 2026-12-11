@@ -1,0 +1,39 @@
+{
+  "package": "tree-sitter-groovy@0.1.2+rgctl.1",
+  "upstream": {
+    "repository": "https://github.com/amaanq/tree-sitter-groovy",
+    "commit": "70efb0b9b50f95bcbd89dcfd42b275e0304e10cf",
+    "version": "0.1.2",
+    "license": "MIT (grammar.js header/package manifest; no separate upstream license file)"
+  },
+  "composition": {
+    "tree-sitter-java": "0.23.4",
+    "source": "https://registry.npmjs.org/tree-sitter-java/-/tree-sitter-java-0.23.4.tgz",
+    "license": "upstream/tree-sitter-java/LICENSE"
+  },
+  "generator": {
+    "version": "0.24.4",
+    "commit": "fc8c1863e2e5724a0c40bb6e6cfc8631bfe5908b",
+    "abi": 14,
+    "command": "tree-sitter generate --abi 14",
+    "node": "v22.9.0",
+    "release": "https://github.com/tree-sitter/tree-sitter/releases/tag/v0.24.4"
+  },
+  "changes": [
+    "Contextual trait declaration using existing class body/name/type parameter shapes.",
+    "Method pointer expression with object/method fields.",
+    "Stateless implicit final terminator token only before closing brace or EOF.",
+    "Inherited throw/assert statements use the same boundary-only optional final separator as return/expression/local statements."
+  ],
+  "compatibility": {
+    "original_named_kinds": 159,
+    "patched_named_kinds": 161,
+    "removed_named_kinds": [],
+    "added_named_kinds": [
+      "method_pointer_expression",
+      "trait_declaration"
+    ],
+    "existing_field_keys_changed": []
+  },
+  "tests": "No upstream tests, corpus fixtures, unit modules or doctests are included; frozen repository tests validate integration."
+}

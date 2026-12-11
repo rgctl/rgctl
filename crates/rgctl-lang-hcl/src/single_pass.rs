@@ -1,6 +1,7 @@
 //! Single-pass AST extraction for HCL/Terraform (`ScopeStack` + `KindDispatchTable`).
 
 use crate::plugin::Plugin;
+use crate::semantics::{SourceBlock, SourceOwners};
 use rgctl_plugin_api::*;
 use rgctl_plugin_api::{Error, Result};
 use rgctl_plugin_helpers::{
@@ -19,6 +20,7 @@ const HANDLED_KINDS: &[(&str, HandlerMask)] = &[
     ("block", HandlerMask::SYMBOL),
     ("conditional", HandlerMask::CFG_STMT),
     ("for_expr", HandlerMask::CFG_STMT),
+    ("for_intro", HandlerMask::AST_SKELETON),
     ("function_call", HandlerMask::RELATION),
     ("get_attr", HandlerMask::AST_SKELETON),
     ("template_directive", HandlerMask::AST_SKELETON),
@@ -55,53 +57,6 @@ enum Visit<'a> {
     LeaveGuard,
 }
 
-fn string_lit_inner(node: Node, source: &[u8]) -> Option<String> {
-    let mut c = node.walk();
-    for ch in node.children(&mut c) {
-        if ch.kind() == "template_literal" {
-            return ch.utf8_text(source).ok().map(|s| s.to_string());
-        }
-    }
-    node.utf8_text(source)
-        .ok()
-        .map(|s| s.trim_matches('"').to_string())
-}
-
-/// `resource "aws_instance" "web"` → (`resource`, `aws_instance.web`).
-fn block_type_and_name(node: Node, source: &[u8]) -> Option<(String, String, SymbolType)> {
-    let mut block_type: Option<String> = None;
-    let mut labels: Vec<String> = Vec::new();
-    let mut c = node.walk();
-    for ch in node.children(&mut c) {
-        match ch.kind() {
-            "identifier" if block_type.is_none() => {
-                block_type = ch.utf8_text(source).ok().map(|s| s.to_string());
-            }
-            "string_lit" => {
-                if let Some(label) = string_lit_inner(ch, source) {
-                    labels.push(label);
-                }
-            }
-            "block_start" => break,
-            _ => {}
-        }
-    }
-    let block_type = block_type?;
-    let name = if labels.is_empty() {
-        block_type.clone()
-    } else {
-        format!("{block_type}.{}", labels.join("."))
-    };
-    let symbol_type = match block_type.as_str() {
-        "variable" | "output" => SymbolType::Variable,
-        "module" | "locals" => SymbolType::Module,
-        "provider" => SymbolType::Module,
-        "resource" | "data" => SymbolType::Struct,
-        _ => SymbolType::Module,
-    };
-    Some((block_type, name, symbol_type))
-}
-
 fn hcl_call_callee(node: Node, source: &[u8]) -> Option<String> {
     let mut c = node.walk();
     for ch in node.children(&mut c) {
@@ -125,9 +80,16 @@ pub fn extract_all_single_pass(
     })?;
     let root = tree.root_node();
     let file_path_str = file_path.to_string_lossy();
+    let directory = file_path
+        .parent()
+        .unwrap_or(Path::new(""))
+        .to_string_lossy();
     let dispatch = dispatch();
 
     let mut ctx = SinglePassCtx::new(dispatch);
+    let mut source_owners = SourceOwners::default();
+    let mut traversal_bindings = LexicalCallTargets::new("hcl");
+    let mut pending_traversals: Vec<PendingCall<'_>> = Vec::new();
     let mut relations = Vec::new();
     let mut pending_calls: Vec<PendingCall<'_>> = Vec::new();
     let mut depth_warned = false;
@@ -158,6 +120,7 @@ pub fn extract_all_single_pass(
                     continue;
                 }
 
+                crate::semantics::observe_traversal_bindings(node, source, &mut traversal_bindings);
                 let mask = rgctl_plugin_api::dispatch_lookup_tracked(dispatch, node.kind_id());
                 if mask.is_passive() {
                     for i in (0..node.child_count()).rev() {
@@ -171,15 +134,44 @@ pub fn extract_all_single_pass(
                 let mut pushed_scope = false;
 
                 if kind == "block" {
-                    if let Some((block_type, name, symbol_type)) = block_type_and_name(node, source)
+                    let owner_idx = ctx
+                        .scopes
+                        .current_function()
+                        .and_then(|frame| frame.symbol_idx);
+                    let owner = owner_idx.and_then(|index| {
+                        ctx.symbols[index]
+                            .qualified_name
+                            .as_deref()
+                            .map(|qn| (index, qn))
+                    });
+                    if let Some(SourceBlock {
+                        block_type,
+                        name,
+                        qualified_name: qn,
+                        origin,
+                        symbol_type,
+                    }) = source_owners.declaration(node, source, owner)?
                     {
                         let loc = ((node.end_position().row - node.start_position().row) + 1).max(1)
                             as u32;
-                        let qn = name.clone();
+                        if let Some((_, parent_qn)) = owner {
+                            relations.push(Relation {
+                                from: parent_qn.to_owned(),
+                                to: qn.clone(),
+                                relation_type: RelationType::Defines,
+                                location: node_to_location(node, &file_path_str),
+                                language: Some(std::borrow::Cow::Borrowed("hcl")),
+                                to_qualified_hint: Some(qn.clone()),
+                                to_qualified_hint_origin: origin,
+                                ..Default::default()
+                            });
+                        }
                         let mut sym = Symbol {
                             name: name.clone(),
                             symbol_type,
                             qualified_name: Some(qn.clone()),
+                            qualified_name_origin: origin,
+                            resolution_namespace: Some(directory.as_ref().into()),
                             location: node_to_location(node, &file_path_str),
                             signature: None,
                             return_type: None,
@@ -209,6 +201,19 @@ pub fn extract_all_single_pass(
                             f.complexity.loc = loc;
                         }
                         pushed_scope = true;
+                    }
+                }
+
+                if kind == "variable_expr" {
+                    if let Some(index) = ctx
+                        .scopes
+                        .current_function()
+                        .and_then(|frame| frame.symbol_idx)
+                    {
+                        pending_traversals.push(PendingCall {
+                            node,
+                            from_symbol_idx: index,
+                        });
                     }
                 }
 
@@ -257,17 +262,33 @@ pub fn extract_all_single_pass(
         }
     }
 
+    let visibility = traversal_bindings.value_visibility();
+    for pending in pending_traversals {
+        let owner = &ctx.symbols[pending.from_symbol_idx];
+        if let Some(reference) = crate::semantics::traversal_reference(
+            pending.node,
+            source,
+            owner.qualified_name.as_deref().unwrap_or(&owner.name),
+            &directory,
+            &file_path_str,
+            &visibility,
+        ) {
+            relations.push(reference);
+        }
+    }
+    let call_file_index = CallFileIndex::new(file_path, &ctx.symbols);
     for pending in pending_calls {
         let Some(from_fn) = ctx.symbols.get(pending.from_symbol_idx) else {
             continue;
         };
         // Prefer shared helper; fall back for HCL's identifier-first function_call shape.
         let before = relations.len();
-        push_call_relation_from(
+        push_call_relation_from_indexed(
             pending.node,
             source,
             file_path,
             &ctx.symbols,
+            &call_file_index,
             from_fn,
             "hcl",
             &mut relations,

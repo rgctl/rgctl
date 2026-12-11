@@ -454,48 +454,8 @@ async fn spa_index(dir: &Path) -> Response {
 }
 
 #[cfg(test)]
-mod cache_policy_tests {
-    use super::*;
-
-    #[test]
-    fn data_files_must_be_revalidated() {
-        // The defect: these have fixed URLs for every repository, so a cached copy is another repo's numbers.
-        for path in [
-            "/",
-            "/metagraph.json",
-            "/communities.json",
-            "/manifest.json",
-            "/graph_payload.bin",
-            "/metanode_members.bin",
-            "/taint/shard.json",
-            "/architecture",
-        ] {
-            assert_eq!(cache_control_for(path), "no-cache", "{path}");
-        }
-    }
-
-    #[test]
-    fn content_hashed_assets_stay_cacheable() {
-        // `assets/index.v2-8LyXOaho.js` means one thing forever, so a year is correct and makes reloads cheap.
-        for path in ["/assets/index.v2-8LyXOaho.js", "/assets/index-C5raQVw-.css"] {
-            assert!(
-                cache_control_for(path).contains("immutable"),
-                "{path} should be immutable-cacheable"
-            );
-        }
-    }
-
-    #[test]
-    fn the_header_lands_on_the_response() {
-        let response = Response::new(Body::empty());
-        let stamped = with_cache_policy(response, "/metagraph.json");
-        let value = stamped
-            .headers()
-            .get(header::CACHE_CONTROL)
-            .and_then(|v| v.to_str().ok());
-        assert_eq!(value, Some("no-cache"));
-    }
-}
+#[path = "../tests/http_serve_tests.rs"]
+mod cache_policy_tests;
 
 #[cfg(test)]
 mod client_route_tests {
@@ -556,31 +516,47 @@ mod client_route_tests {
     }
 }
 
+const CACHE_CONTROL_NO_STORE: &str = "no-store";
+const CACHE_CONTROL_IMMUTABLE: &str = "public, max-age=31536000, immutable";
+
+#[inline]
+fn is_immutable_asset_path(path: &str) -> bool {
+    // `/assets/` holds only Vite's content-hashed output; `assets/metanode_members.bin` would not be hashed, but
+    // it is not written there — the bundle's data lives at the root of the dashboard directory.
+    path.starts_with("/assets/")
+}
+
 /// What a browser may cache for a file the dashboard serves.
 ///
 /// The bundle's data files have **fixed URLs** — `/metagraph.json`, `/graph_payload.bin` — and every repository
 /// serves the same names on the same origin. `serve` sent `Last-Modified` and nothing else, so browsers applied
 /// heuristic freshness (about 10% of the file's age, i.e. minutes) and replayed one repository's index against
 /// another repository's server: open `example/linux` on port 8080 after looking at the dashboard for a different
-/// repo and the room confidently reported the *previous* repo's counts. Naming a caching policy is the fix;
-/// "no header" is a policy too, and it was the wrong one.
+/// repo and the room confidently reported the *previous* repo's counts. Even `no-cache` alone lets `ServeDir`
+/// answer `304 Not Modified` to an `If-Modified-Since` probe when switching to an older-indexed repository;
+/// `no-store` (paired with stripping conditional headers on non-hashed requests) guarantees zero cross-repo replay.
 ///
-/// Content-hashed assets keep the opposite treatment, because their URL *is* their identity: `index.v2-8LyXOaho.js`
-/// can never mean anything else, so caching it for a year is correct and makes a reload cheap.
-fn cache_control_for(path: &str) -> &'static str {
-    // `/assets/` holds only Vite's content-hashed output; `assets/metanode_members.bin` would not be hashed, but
-    // it is not written there — the bundle's data lives at the root of the dashboard directory.
-    if path.starts_with("/assets/") {
-        "public, max-age=31536000, immutable"
+/// Content-hashed assets keep the opposite treatment on successful/304 responses, because their URL *is* their
+/// identity: `index.v2-8LyXOaho.js` can never mean anything else, so caching it for a year is correct and makes
+/// a reload cheap. Error responses (`404`, `405`, `500`) under `/assets/` never receive `immutable`.
+fn cache_control_for(path: &str, status: StatusCode) -> &'static str {
+    if is_immutable_asset_path(path) && (status.is_success() || status == StatusCode::NOT_MODIFIED)
+    {
+        CACHE_CONTROL_IMMUTABLE
     } else {
-        "no-cache"
+        CACHE_CONTROL_NO_STORE
     }
 }
 
 /// Stamp the policy onto a response. Split out so the header is asserted directly, without a listener.
 fn with_cache_policy(mut response: Response, path: &str) -> Response {
-    if let Ok(value) = axum::http::HeaderValue::from_str(cache_control_for(path)) {
-        response.headers_mut().insert(header::CACHE_CONTROL, value);
+    let policy = cache_control_for(path, response.status());
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static(policy),
+    );
+    if policy == CACHE_CONTROL_NO_STORE {
+        response.headers_mut().remove(header::LAST_MODIFIED);
     }
     response
 }
@@ -588,7 +564,7 @@ fn with_cache_policy(mut response: Response, path: &str) -> Response {
 async fn dashboard_fallback(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
-    req: Request<Body>,
+    mut req: Request<Body>,
 ) -> Response {
     let index = state.dashboard_dir.join("index.html");
     if index.is_file() {
@@ -609,13 +585,21 @@ async fn dashboard_fallback(
         if is_client_route(&method, &path)
             && client_route_shadowed_by_data_dir(&state.dashboard_dir, &path)
         {
-            return with_cache_policy(spa_index(&state.dashboard_dir).await, &path);
+            return with_cache_policy(spa_index(&state.dashboard_dir).await, "/index.html");
+        }
+
+        // Never let `ServeDir` reply `304 Not Modified` to an `If-Modified-Since` timestamp from a newer repo
+        // when serving non-hashed dashboard files from an older-indexed repo on the same origin.
+        if !is_immutable_asset_path(&path) {
+            req.headers_mut().remove(header::IF_MODIFIED_SINCE);
+            req.headers_mut().remove(header::IF_UNMODIFIED_SINCE);
         }
 
         let svc = ServeDir::new(&state.dashboard_dir).append_index_html_on_directories(true);
         let response = svc.oneshot(req).await.into_response();
         if response.status() == StatusCode::NOT_FOUND && is_client_route(&method, &path) {
-            return with_cache_policy(spa_index(&state.dashboard_dir).await, &path);
+            // Always stamp SPA fallback with the non-hashed policy (even for `/assets/<no-dot>`).
+            return with_cache_policy(spa_index(&state.dashboard_dir).await, "/index.html");
         }
         return with_cache_policy(response, &path);
     }

@@ -7,7 +7,7 @@
 //! `find_nodes_by_name` uses the embedded name index (lazy-parsed) without hydrating a [`MemoryBackend`].
 
 use crate::backend::MemoryBackend;
-use crate::csr::{edge_type_from_u8, edge_type_to_u8};
+use crate::csr::{CodeGraphCsr, edge_type_from_u8, edge_type_to_u8};
 use crate::lazy_collections::LazyStringMap;
 use crate::normalize_path_str;
 use crate::schema::{Edge, EdgeType, GraphParameter, Node, NodeType, SharedStr};
@@ -39,10 +39,11 @@ pub fn reset_cold_ext_deserialization_count() {
 }
 /// Snapshot file format version for columnar layout.
 ///
-/// v4 packs 2 visibility bits into the `NodeRow.node_type` `u16` high bits
-/// (bits 14–15; `NodeType` ids stay below `0x3FFF`), enabling hot-column
-/// public/export classification without cold `NodeExtension` decodes.
-pub const COLUMNAR_SNAPSHOT_VERSION: u32 = 4;
+/// - v4 packs 2 visibility bits + declaration bit into `NodeRow.node_type` high bits.
+/// - v5 replaces 40-byte UUID `EdgeRow` records with aligned zero-copy bidirectional
+///   CSR arrays (`row_ptr`, `in_row_ptr`, `targets`, `in_targets`, `edge_types`,
+///   `in_edge_types`) plus a sparse edge-pad table. Older v2–v4 files remain readable.
+pub const COLUMNAR_SNAPSHOT_VERSION: u32 = 5;
 
 /// Mask isolating the `NodeType` id from the packed `NodeRow.node_type`.
 pub(crate) const NODE_TYPE_MASK: u16 = 0x0FFF;
@@ -56,8 +57,19 @@ const NODE_VISIBILITY_SHIFT: u16 = 14;
 const HEADER_SIZE: usize = 136;
 const NODE_ROW_SIZE: usize = 64;
 const EDGE_ROW_SIZE: usize = 40;
+const SPARSE_EDGE_PAD_SIZE: usize = 12;
 const _: () = assert!(std::mem::size_of::<NodeRow>() == NODE_ROW_SIZE);
 const _: () = assert!(std::mem::size_of::<EdgeRow>() == EDGE_ROW_SIZE);
+
+#[inline]
+const fn align4(n: usize) -> usize {
+    (n + 3) & !3
+}
+
+#[inline]
+const fn align8_u64(n: u64) -> u64 {
+    (n + 7) & !7
+}
 
 const DECL_LEN_NONE: u32 = u32::MAX;
 const OVERFLOW_NONE: (u32, u32) = (u32::MAX, u32::MAX);
@@ -545,12 +557,17 @@ pub struct ColumnarGraphMmap {
     offset_strings_len: u64,
     index_tail_off: usize,
     offset_extensions: u64,
+    /// Zero-copy bidirectional CSR for v5+ snapshots (`None` on legacy v2–v4 files).
+    csr: Option<CodeGraphCsr>,
+    /// Byte offset of sparse `(out_edge_idx: u32, pad: [u8; 7], _reserved: u8)` entries (v5+).
+    offset_edge_pads: usize,
+    edge_pad_count: usize,
     #[allow(clippy::type_complexity)]
     parsed_indexes: Mutex<Option<Arc<(HashMap<String, Vec<Uuid>>, HashMap<NodeType, Vec<Uuid>>)>>>,
 }
 
 impl ColumnarGraphMmap {
-    /// Open a v2 columnar snapshot from an already-mmapped file.
+    /// Open a columnar snapshot (v2–v5) from an already-mmapped file.
     pub fn open(mmap: Arc<Mmap>) -> Result<Self> {
         if mmap.len() < HEADER_SIZE {
             return Err(Error::SerdeError("columnar snapshot truncated".into()));
@@ -558,39 +575,130 @@ impl ColumnarGraphMmap {
         if mmap[0..4] != SNAPSHOT_MAGIC {
             return Err(Error::SerdeError("invalid graph snapshot magic".into()));
         }
-        let version = u32::from_le_bytes(mmap[4..8].try_into().unwrap());
-        if !matches!(version, 2 | 3 | COLUMNAR_SNAPSHOT_VERSION) {
+        let version = u32::from_le_bytes([mmap[4], mmap[5], mmap[6], mmap[7]]);
+        if !(2..=COLUMNAR_SNAPSHOT_VERSION).contains(&version) {
             return Err(Error::SerdeError(format!(
-                "expected columnar snapshot version {}, got {version}",
+                "expected columnar snapshot version 2..={}, got {version}",
                 COLUMNAR_SNAPSHOT_VERSION
             )));
         }
 
-        let schema_version = u32::from_le_bytes(mmap[8..12].try_into().unwrap());
-        let node_count = u64::from_le_bytes(mmap[12..20].try_into().unwrap()) as usize;
-        let edge_count = u64::from_le_bytes(mmap[20..28].try_into().unwrap()) as usize;
+        let schema_version = u32::from_le_bytes([mmap[8], mmap[9], mmap[10], mmap[11]]);
+        let read_u64 = |off: usize| -> u64 {
+            let b = &mmap[off..off + 8];
+            u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+        };
+        let node_count = read_u64(12) as usize;
+        let edge_count = read_u64(20) as usize;
         let digest = std::str::from_utf8(&mmap[28..92])
             .map_err(|_| Error::SerdeError("columnar digest utf8".into()))?
             .trim_end_matches('\0')
             .to_string();
 
-        let offset_nodes = u64::from_le_bytes(mmap[92..100].try_into().unwrap());
-        let offset_edges = u64::from_le_bytes(mmap[100..108].try_into().unwrap());
-        let offset_strings = u64::from_le_bytes(mmap[108..116].try_into().unwrap());
-        let offset_strings_len = u64::from_le_bytes(mmap[116..124].try_into().unwrap());
-        let offset_extensions = u64::from_le_bytes(mmap[128..136].try_into().unwrap());
+        let offset_nodes = read_u64(92);
+        let offset_edges = read_u64(100);
+        let offset_strings = read_u64(108);
+        let offset_strings_len = read_u64(116);
+        let offset_extensions = read_u64(128);
 
         let tail = &mmap[HEADER_SIZE..];
         let name_section = index_section_byte_len(tail, 0)?;
         index_section_byte_len(tail, name_section)?;
 
-        let expected_nodes_end = offset_nodes as usize + node_count * NODE_ROW_SIZE;
-        let expected_edges_end = offset_edges as usize + edge_count * EDGE_ROW_SIZE;
-        if expected_nodes_end > mmap.len() || expected_edges_end > mmap.len() {
+        let expected_nodes_end = (offset_nodes as usize)
+            .checked_add(
+                node_count
+                    .checked_mul(NODE_ROW_SIZE)
+                    .ok_or_else(|| Error::SerdeError("node column overflow".into()))?,
+            )
+            .ok_or_else(|| Error::SerdeError("node offset overflow".into()))?;
+        if expected_nodes_end > mmap.len() {
             return Err(Error::SerdeError(
                 "columnar snapshot column out of range".into(),
             ));
         }
+
+        let (csr, offset_edge_pads, edge_pad_count) = if version >= 5 {
+            let base = offset_edges as usize;
+            let ptr_bytes = node_count
+                .checked_add(1)
+                .and_then(|n| n.checked_mul(4))
+                .ok_or_else(|| Error::SerdeError("CSR row_ptr size overflow".into()))?;
+            let edge_u32_bytes = edge_count
+                .checked_mul(4)
+                .ok_or_else(|| Error::SerdeError("CSR targets size overflow".into()))?;
+            let off_row_ptr = base;
+            let off_in_row_ptr = off_row_ptr
+                .checked_add(ptr_bytes)
+                .ok_or_else(|| Error::SerdeError("CSR offset overflow".into()))?;
+            let off_targets = off_in_row_ptr
+                .checked_add(ptr_bytes)
+                .ok_or_else(|| Error::SerdeError("CSR offset overflow".into()))?;
+            let off_in_targets = off_targets
+                .checked_add(edge_u32_bytes)
+                .ok_or_else(|| Error::SerdeError("CSR offset overflow".into()))?;
+            let off_edge_types = off_in_targets
+                .checked_add(edge_u32_bytes)
+                .ok_or_else(|| Error::SerdeError("CSR offset overflow".into()))?;
+            let off_in_edge_types = off_edge_types
+                .checked_add(edge_count)
+                .ok_or_else(|| Error::SerdeError("CSR offset overflow".into()))?;
+            let off_pad_hdr = align4(
+                off_in_edge_types
+                    .checked_add(edge_count)
+                    .ok_or_else(|| Error::SerdeError("CSR offset overflow".into()))?,
+            );
+            if off_pad_hdr.saturating_add(4) > mmap.len() {
+                return Err(Error::SerdeError(
+                    "columnar snapshot CSR pad header out of range".into(),
+                ));
+            }
+            let pad_count = u32::from_le_bytes([
+                mmap[off_pad_hdr],
+                mmap[off_pad_hdr + 1],
+                mmap[off_pad_hdr + 2],
+                mmap[off_pad_hdr + 3],
+            ]) as usize;
+            let off_pads = off_pad_hdr + 4;
+            let end_pads = off_pads
+                .checked_add(
+                    pad_count
+                        .checked_mul(SPARSE_EDGE_PAD_SIZE)
+                        .ok_or_else(|| Error::SerdeError("CSR pad table overflow".into()))?,
+                )
+                .ok_or_else(|| Error::SerdeError("CSR pad offset overflow".into()))?;
+            if end_pads > mmap.len() {
+                return Err(Error::SerdeError(
+                    "columnar snapshot CSR pad table out of range".into(),
+                ));
+            }
+            let csr = CodeGraphCsr::from_mmap(
+                Arc::clone(&mmap),
+                node_count,
+                edge_count,
+                off_row_ptr,
+                off_in_row_ptr,
+                off_targets,
+                off_in_targets,
+                off_edge_types,
+                off_in_edge_types,
+            )?;
+            (Some(csr), off_pads, pad_count)
+        } else {
+            let expected_edges_end = (offset_edges as usize)
+                .checked_add(
+                    edge_count
+                        .checked_mul(EDGE_ROW_SIZE)
+                        .ok_or_else(|| Error::SerdeError("edge column overflow".into()))?,
+                )
+                .ok_or_else(|| Error::SerdeError("edge offset overflow".into()))?;
+            if expected_edges_end > mmap.len() {
+                return Err(Error::SerdeError(
+                    "columnar snapshot column out of range".into(),
+                ));
+            }
+            (None, 0, 0)
+        };
 
         Ok(Self {
             mmap,
@@ -605,6 +713,9 @@ impl ColumnarGraphMmap {
             offset_strings_len,
             index_tail_off: HEADER_SIZE,
             offset_extensions,
+            csr,
+            offset_edge_pads,
+            edge_pad_count,
             parsed_indexes: Mutex::new(None),
         })
     }
@@ -708,6 +819,27 @@ impl ColumnarGraphMmap {
         (0..self.node_count).filter_map(|idx| self.node_id_at(idx).ok().map(|id| (idx, id)))
     }
 
+    /// Borrow the zero-copy bidirectional CSR when backed by a v5+ snapshot.
+    #[inline]
+    pub fn csr(&self) -> Option<&CodeGraphCsr> {
+        self.csr.as_ref()
+    }
+
+    /// Cheaply clone the zero-copy CSR (`O(1)` `Arc::clone` on v5+ snapshots).
+    #[inline]
+    pub fn csr_cloned(&self) -> Option<CodeGraphCsr> {
+        self.csr.clone()
+    }
+
+    fn read_sparse_edge_pad(&self, entry_idx: usize) -> (u32, [u8; 7]) {
+        let off = self.offset_edge_pads + entry_idx * SPARSE_EDGE_PAD_SIZE;
+        let b = &self.mmap[off..off + SPARSE_EDGE_PAD_SIZE];
+        let out_edge_idx = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        let mut pad = [0u8; 7];
+        pad.copy_from_slice(&b[4..11]);
+        (out_edge_idx, pad)
+    }
+
     /// Read typed edge topology directly from mmap columns.
     pub fn edge_topology_typed(&self) -> Result<Vec<(Uuid, Uuid, EdgeType)>> {
         let mut out = Vec::with_capacity(self.edge_count);
@@ -718,14 +850,100 @@ impl ColumnarGraphMmap {
         Ok(out)
     }
 
+    /// Stream directed edges as dense `(src_idx, dst_idx, EdgeType)` without UUID lookups.
+    pub fn for_each_edge_indexed(
+        &self,
+        mut f: impl FnMut(u32, u32, EdgeType) -> Result<()>,
+    ) -> Result<()> {
+        if let Some(csr) = &self.csr {
+            for src in 0..self.node_count as u32 {
+                let (targets, types) = csr.out_neighbors(src);
+                for (i, &dst) in targets.iter().enumerate() {
+                    f(src, dst, edge_type_from_u8(types[i])?)?;
+                }
+            }
+            return Ok(());
+        }
+        for idx in 0..self.edge_count {
+            let (from, to, edge_type) = self.edge_at(idx)?;
+            if let (Some(src), Some(dst)) = (self.find_node_index(from), self.find_node_index(to)) {
+                f(src as u32, dst as u32, edge_type)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Stream edge rows without allocating a full topology `Vec`.
     pub fn for_each_edge(
         &self,
         mut f: impl FnMut(Uuid, Uuid, EdgeType) -> Result<()>,
     ) -> Result<()> {
+        if let Some(csr) = &self.csr {
+            for src in 0..self.node_count {
+                let (targets, types) = csr.out_neighbors(src as u32);
+                if targets.is_empty() {
+                    continue;
+                }
+                let from = self.node_id_at(src)?;
+                for (i, &dst) in targets.iter().enumerate() {
+                    let to = self.node_id_at(dst as usize)?;
+                    f(from, to, edge_type_from_u8(types[i])?)?;
+                }
+            }
+            return Ok(());
+        }
         for idx in 0..self.edge_count {
             let (from, to, edge_type) = self.edge_at(idx)?;
             f(from, to, edge_type)?;
+        }
+        Ok(())
+    }
+
+    /// Stream edges along with their optional 7-byte compact metadata pad.
+    pub(crate) fn for_each_edge_with_pad(
+        &self,
+        mut f: impl FnMut(Uuid, Uuid, EdgeType, [u8; 7]) -> Result<()>,
+    ) -> Result<()> {
+        if let Some(csr) = &self.csr {
+            let rp = csr.row_ptr();
+            let targets = csr.targets();
+            let types = csr.edge_types();
+            let mut pad_cursor = 0usize;
+            let mut next_pad = (self.edge_pad_count > 0).then(|| self.read_sparse_edge_pad(0));
+
+            for src in 0..self.node_count {
+                let start = (rp[src] as usize).min(targets.len());
+                let end = (rp[src + 1] as usize).clamp(start, targets.len());
+                if start == end {
+                    continue;
+                }
+                let from = self.node_id_at(src)?;
+                for out_idx in start..end {
+                    let to = self.node_id_at(targets[out_idx] as usize)?;
+                    let et = edge_type_from_u8(types[out_idx])?;
+                    let pad = if let Some((p_idx, p_bytes)) = next_pad
+                        && p_idx as usize == out_idx
+                    {
+                        pad_cursor += 1;
+                        next_pad = (pad_cursor < self.edge_pad_count)
+                            .then(|| self.read_sparse_edge_pad(pad_cursor));
+                        p_bytes
+                    } else {
+                        [0u8; 7]
+                    };
+                    f(from, to, et, pad)?;
+                }
+            }
+            return Ok(());
+        }
+        for idx in 0..self.edge_count {
+            let row = read_edge_row(self.mmap.as_ref(), self.offset_edges as usize, idx)?;
+            f(
+                Uuid::from_bytes(row.from),
+                Uuid::from_bytes(row.to),
+                edge_type_from_u8(row.edge_type)?,
+                row._pad,
+            )?;
         }
         Ok(())
     }
@@ -737,6 +955,15 @@ impl ColumnarGraphMmap {
                 "edge index {idx} out of range (count={})",
                 self.edge_count
             )));
+        }
+        if let Some(csr) = &self.csr {
+            let rp = csr.row_ptr();
+            let src = rp
+                .partition_point(|&p| (p as usize) <= idx)
+                .saturating_sub(1);
+            let dst = csr.targets()[idx] as usize;
+            let ty = edge_type_from_u8(csr.edge_types()[idx])?;
+            return Ok((self.node_id_at(src)?, self.node_id_at(dst)?, ty));
         }
         let row = read_edge_row(self.mmap.as_ref(), self.offset_edges as usize, idx)?;
         Ok((
@@ -1036,7 +1263,7 @@ impl ColumnarGraphMmap {
         node_rows: &mut Vec<NodeRow>,
         scratch: &mut Vec<u8>,
     ) -> Result<()> {
-        if self.format_version == COLUMNAR_SNAPSHOT_VERSION {
+        if self.format_version >= 4 {
             let row = read_node_row(self.mmap.as_ref(), self.offset_nodes as usize, idx)?;
             let id = Uuid::from_bytes(row.id);
             // Masked: v4 rows pack visibility/declaration bits into the
@@ -1151,6 +1378,12 @@ impl ColumnarGraphMmap {
                     ids.push(id);
                 } else {
                     name_index.insert(name.to_owned(), vec![id]);
+                }
+                if matches!(node_type, NodeType::Import | NodeType::Module)
+                    && let Some(qualified) =
+                        self.node_qualified_name_str(idx)?.filter(|q| *q != name)
+                {
+                    name_index.entry(qualified.to_owned()).or_default().push(id);
                 }
                 type_index.entry(node_type).or_default().push(id);
                 return Ok(());
@@ -1307,10 +1540,10 @@ impl ColumnarGraphMmap {
             nodes.push(self.materialize_node(idx)?);
         }
         let mut edges = Vec::with_capacity(self.edge_count);
-        for idx in 0..self.edge_count {
-            let row = read_edge_row(self.mmap.as_ref(), self.offset_edges as usize, idx)?;
-            edges.push(edge_from_row(&row)?);
-        }
+        self.for_each_edge_with_pad(|from, to, edge_type, pad| {
+            edges.push(edge_from_parts(from, to, edge_type, pad));
+            Ok(())
+        })?;
         Ok(PreparedGraphSnapshot {
             schema_version: self.schema_version,
             nodes,
@@ -1322,18 +1555,22 @@ impl ColumnarGraphMmap {
 }
 
 impl PreparedGraphSnapshot {
-    /// Write columnar v2 snapshot (default write path).
+    /// Write columnar snapshot (default write path).
     pub fn write_columnar_to_path(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
 
+        let mut sorted_nodes: Vec<&Node> = self.nodes.iter().collect();
+        sorted_nodes.sort_by_key(|n| n.id);
+        sorted_nodes.dedup_by_key(|n| n.id);
+
         let mut strings = StringPool::new();
-        let mut node_rows = Vec::with_capacity(self.nodes.len());
+        let mut node_rows = Vec::with_capacity(sorted_nodes.len());
         let mut extensions_blob = Vec::new();
         let mut ext_scratch = Vec::with_capacity(256);
 
-        for node in &self.nodes {
+        for node in sorted_nodes {
             let name_off = strings.intern(&node.name);
             let file_path_off = strings.intern_opt(node.file_path.as_deref());
             let signature_off = strings.intern_opt(node.signature.as_deref());
@@ -1354,62 +1591,45 @@ impl PreparedGraphSnapshot {
             ));
         }
 
-        let mut edge_rows = Vec::with_capacity(self.edges.len());
+        let mut edge_meta: Vec<(Uuid, Uuid, u8, [u8; 7])> = Vec::with_capacity(self.edges.len());
         for edge in &self.edges {
-            edge_rows.push(EdgeRow {
-                from: *edge.from.as_bytes(),
-                to: *edge.to.as_bytes(),
-                edge_type: edge_type_to_u8(edge.edge_type),
-                _pad: encode_edge_pad(edge),
-            });
+            edge_meta.push((
+                edge.from,
+                edge.to,
+                edge_type_to_u8(edge.edge_type),
+                encode_edge_pad(edge),
+            ));
         }
+        edge_meta.sort_by_key(|e| (e.0, e.1, e.2, e.3));
+        edge_meta.dedup_by(|dup, kept| {
+            let same = dup.0 == kept.0 && dup.1 == kept.1 && dup.2 == kept.2;
+            if same {
+                merge_duplicate_edge_pad(&mut kept.3, dup.3);
+            }
+            same
+        });
 
-        let name_index_bytes = bincode::serialize(&self.indexes.name_index).map_err(bincode_err)?;
-        let type_index_bytes = bincode::serialize(&self.indexes.type_index).map_err(bincode_err)?;
-
-        let offset_nodes = HEADER_SIZE as u64
-            + 8
-            + name_index_bytes.len() as u64
-            + 8
-            + type_index_bytes.len() as u64;
-        let offset_edges = offset_nodes + (node_rows.len() * NODE_ROW_SIZE) as u64;
-        let offset_strings = offset_edges + (edge_rows.len() * EDGE_ROW_SIZE) as u64;
-        let offset_strings_len = strings.bytes.len() as u64;
-        let offset_extensions = offset_strings + offset_strings_len;
-
-        let mut digest_bytes = [0u8; 64];
-        let digest_src = self.content_digest.as_bytes();
-        let copy_len = digest_src.len().min(64);
-        digest_bytes[..copy_len].copy_from_slice(&digest_src[..copy_len]);
-
-        let mut file = Vec::new();
-        file.extend_from_slice(&SNAPSHOT_MAGIC);
-        file.extend_from_slice(&COLUMNAR_SNAPSHOT_VERSION.to_le_bytes());
-        file.extend_from_slice(&self.schema_version.to_le_bytes());
-        file.extend_from_slice(&(self.nodes.len() as u64).to_le_bytes());
-        file.extend_from_slice(&(self.edges.len() as u64).to_le_bytes());
-        file.extend_from_slice(&digest_bytes);
-        file.extend_from_slice(&offset_nodes.to_le_bytes());
-        file.extend_from_slice(&offset_edges.to_le_bytes());
-        file.extend_from_slice(&offset_strings.to_le_bytes());
-        file.extend_from_slice(&offset_strings_len.to_le_bytes());
-        file.extend_from_slice(&[0u8; 4]); // reserved
-        file.extend_from_slice(&offset_extensions.to_le_bytes());
-        debug_assert_eq!(file.len(), HEADER_SIZE);
-
-        file.extend_from_slice(&(name_index_bytes.len() as u64).to_le_bytes());
-        file.extend_from_slice(&name_index_bytes);
-        file.extend_from_slice(&(type_index_bytes.len() as u64).to_le_bytes());
-        file.extend_from_slice(&type_index_bytes);
-
-        for row in &node_rows {
-            file.extend_from_slice(&encode_node_row(row));
+        let mut indexed_edges = Vec::with_capacity(edge_meta.len());
+        let mut cached_from: Option<([u8; 16], u32)> = None;
+        for (from, to, code, pad) in edge_meta {
+            let from_bytes = *from.as_bytes();
+            let src = match cached_from {
+                Some((prev, idx)) if prev == from_bytes => idx,
+                _ => {
+                    let Some(idx) = find_node_row_index(&node_rows, &from_bytes) else {
+                        continue;
+                    };
+                    cached_from = Some((from_bytes, idx));
+                    idx
+                }
+            };
+            let Some(dst) = find_node_row_index(&node_rows, to.as_bytes()) else {
+                continue;
+            };
+            indexed_edges.push((src, dst, code, pad));
         }
-        for row in &edge_rows {
-            file.extend_from_slice(&encode_edge_row(row));
-        }
-        file.extend_from_slice(&strings.bytes);
-        file.extend_from_slice(&extensions_blob);
+        let (csr, sparse_pads) =
+            CodeGraphCsr::from_indexed_edges_with_pads(node_rows.len(), &indexed_edges);
 
         let tmp = path.with_file_name(format!(
             "{}.tmp",
@@ -1417,7 +1637,18 @@ impl PreparedGraphSnapshot {
                 .map(|n| n.to_string_lossy())
                 .unwrap_or_else(|| "graph.snapshot.bin".into())
         ));
-        std::fs::write(&tmp, &file)?;
+        write_columnar_assembled_csr_with_schema(
+            &tmp,
+            self.schema_version,
+            &node_rows,
+            &csr,
+            &sparse_pads,
+            &strings,
+            &extensions_blob,
+            &self.indexes.name_index,
+            &self.indexes.type_index,
+            &self.content_digest,
+        )?;
         std::fs::rename(&tmp, path).inspect_err(|_e| {
             let _ = std::fs::remove_file(&tmp);
         })?;
@@ -1656,7 +1887,7 @@ fn encode_node_row(row: &NodeRow) -> [u8; NODE_ROW_SIZE] {
     buf
 }
 
-fn encode_edge_pad(edge: &Edge) -> [u8; 7] {
+pub(crate) fn encode_edge_pad(edge: &Edge) -> [u8; 7] {
     if edge.properties.is_empty() {
         return [0u8; 7];
     }
@@ -1691,17 +1922,39 @@ fn encode_edge_pad(edge: &Edge) -> [u8; 7] {
     pad
 }
 
-fn edge_from_row(row: &EdgeRow) -> Result<Edge> {
-    let edge_type = edge_type_from_u8(row.edge_type)?;
-    let mut edge = Edge::new(
-        Uuid::from_bytes(row.from),
-        Uuid::from_bytes(row.to),
-        edge_type,
-    );
-    if row._pad != [0u8; 7] {
+/// Fold a duplicate `(from, to, edge_type)` edge's pad into the one being kept.
+///
+/// The columnar snapshot stores one row per `(from, to, edge_type)`, so duplicate
+/// edges (e.g. two calls from the same caller to the same callee) must be merged.
+/// The merge is field by field and commutative/associative, so the result does not
+/// depend on input order, thread scheduling or sort-run splits (P11), and an empty
+/// field never shadows a real one:
+///
+/// - `call_site_line` (`pad[5..7]`): smallest non-zero line, i.e. the first call site.
+/// - `cross_repo` (`pad[4]`): set if set on any duplicate.
+/// - co-change (`pad[0..4]`): the larger `(cochange_count, jaccard)` pair.
+///
+/// Shared by every columnar writer (backend, prepared, nodes/edges, compactor,
+/// spill) so they all agree on the surviving metadata.
+#[inline]
+pub(crate) fn merge_duplicate_edge_pad(kept: &mut [u8; 7], duplicate: [u8; 7]) {
+    let u16_at = |p: &[u8; 7], i: usize| u16::from_le_bytes([p[i], p[i + 1]]);
+    if (u16_at(&duplicate, 0), u16_at(&duplicate, 2)) > (u16_at(kept, 0), u16_at(kept, 2)) {
+        kept[0..4].copy_from_slice(&duplicate[0..4]);
+    }
+    kept[4] |= duplicate[4];
+    let (kept_line, dup_line) = (u16_at(kept, 5), u16_at(&duplicate, 5));
+    if dup_line != 0 && (kept_line == 0 || dup_line < kept_line) {
+        kept[5..7].copy_from_slice(&duplicate[5..7]);
+    }
+}
+
+pub(crate) fn edge_from_parts(from: Uuid, to: Uuid, edge_type: EdgeType, pad: [u8; 7]) -> Edge {
+    let mut edge = Edge::new(from, to, edge_type);
+    if pad != [0u8; 7] {
         if edge_type == EdgeType::CoChangesWith {
-            let count = u16::from_le_bytes([row._pad[0], row._pad[1]]);
-            let jaccard_bp = u16::from_le_bytes([row._pad[2], row._pad[3]]);
+            let count = u16::from_le_bytes([pad[0], pad[1]]);
+            let jaccard_bp = u16::from_le_bytes([pad[2], pad[3]]);
             if count > 0 || jaccard_bp > 0 {
                 edge.properties
                     .insert("cochange_count".to_string(), count.to_string());
@@ -1711,26 +1964,26 @@ fn edge_from_row(row: &EdgeRow) -> Result<Edge> {
                 );
             }
         }
-        if row._pad[4] == 1 {
+        if pad[4] == 1 {
             edge.properties
                 .insert("cross_repo".to_string(), "true".to_string());
         }
-        let line = u16::from_le_bytes([row._pad[5], row._pad[6]]);
+        let line = u16::from_le_bytes([pad[5], pad[6]]);
         if line > 0 {
             edge.properties
                 .insert("call_site_line".to_string(), line.to_string());
         }
     }
-    Ok(edge)
+    edge
 }
 
-fn encode_edge_row(row: &EdgeRow) -> [u8; EDGE_ROW_SIZE] {
-    let mut buf = [0u8; EDGE_ROW_SIZE];
-    buf[0..16].copy_from_slice(&row.from);
-    buf[16..32].copy_from_slice(&row.to);
-    buf[32] = row.edge_type;
-    buf[33..40].copy_from_slice(&row._pad);
-    buf
+/// Binary-search sorted `node_rows` for `target_id` bytes (`O(log N)`).
+#[inline]
+pub(crate) fn find_node_row_index(node_rows: &[NodeRow], target_id: &[u8; 16]) -> Option<u32> {
+    node_rows
+        .binary_search_by(|row| row.id.cmp(target_id))
+        .ok()
+        .map(|i| i as u32)
 }
 
 pub(crate) fn node_type_to_u16(t: NodeType) -> u16 {
@@ -1859,18 +2112,25 @@ pub(crate) fn append_node_columnar(
     )
 }
 
+pub(crate) fn encode_node_extension(node: &Node) -> Result<Vec<u8>> {
+    let mut buf = Vec::with_capacity(128);
+    let extension = NodeExtensionRef::from_node(node);
+    bincode::serialize_into(&mut buf, &extension).map_err(bincode_err)?;
+    Ok(buf)
+}
+
 /// Hash pre-serialized node bytes (must match `bincode::serialize(node)`) then encode columns.
 ///
 /// When `extension_bytes` is `Some`, the cold extension blob is copied verbatim instead of
 /// re-serializing from `node` fields (compaction pass-through).
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn append_node_columnar_prehashed(
+pub(crate) fn append_node_columnar_prehashed<S: std::hash::BuildHasher>(
     node: &Node,
     node_bytes: &[u8],
     hasher: &mut blake3::Hasher,
     strings: &mut StringPool,
     extensions_blob: &mut Vec<u8>,
-    name_index: &mut HashMap<String, Vec<Uuid>>,
+    name_index: &mut HashMap<String, Vec<Uuid>, S>,
     type_index: &mut HashMap<NodeType, Vec<Uuid>>,
     node_rows: &mut Vec<NodeRow>,
     extension_bytes: Option<&[u8]>,
@@ -1903,10 +2163,23 @@ pub(crate) fn append_node_columnar_prehashed(
         extension_len,
     ));
 
-    name_index
-        .entry(node.name.to_string())
-        .or_default()
-        .push(node.id);
+    if let Some(bucket) = name_index.get_mut(node.name.as_str()) {
+        bucket.push(node.id);
+    } else {
+        name_index.insert(node.name.to_string(), vec![node.id]);
+    }
+    if matches!(node.node_type, NodeType::Import | NodeType::Module)
+        && let Some(qualified) = node
+            .qualified_name
+            .as_deref()
+            .filter(|q| *q != node.name.as_str())
+    {
+        if let Some(bucket) = name_index.get_mut(qualified) {
+            bucket.push(node.id);
+        } else {
+            name_index.insert(qualified.to_owned(), vec![node.id]);
+        }
+    }
     type_index.entry(node.node_type).or_default().push(node.id);
     Ok(())
 }
@@ -1942,14 +2215,59 @@ fn node_to_row(
     }
 }
 
+fn extend_u32_le_slice(buf: &mut Vec<u8>, slice: &[u32]) {
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: `u32` has no uninitialized padding bytes and native LE matches wire LE.
+        let bytes =
+            unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u8, slice.len() * 4) };
+        buf.extend_from_slice(bytes);
+    }
+    #[cfg(not(target_endian = "little"))]
+    {
+        buf.reserve(slice.len() * 4);
+        for &v in slice {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn write_columnar_assembled(
+pub(crate) fn write_columnar_assembled_csr<S: std::hash::BuildHasher>(
     path: &Path,
     node_rows: &[NodeRow],
-    edge_rows: &[EdgeRow],
+    csr: &CodeGraphCsr,
+    sparse_pads: &[(u32, [u8; 7])],
     strings: &StringPool,
     extensions_blob: &[u8],
-    name_index: &HashMap<String, Vec<Uuid>>,
+    name_index: &HashMap<String, Vec<Uuid>, S>,
+    type_index: &HashMap<NodeType, Vec<Uuid>>,
+    content_digest: &str,
+) -> Result<()> {
+    write_columnar_assembled_csr_with_schema(
+        path,
+        crate::schema::GRAPH_SCHEMA_VERSION,
+        node_rows,
+        csr,
+        sparse_pads,
+        strings,
+        extensions_blob,
+        name_index,
+        type_index,
+        content_digest,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_columnar_assembled_csr_with_schema<S: std::hash::BuildHasher>(
+    path: &Path,
+    schema_version: u32,
+    node_rows: &[NodeRow],
+    csr: &CodeGraphCsr,
+    sparse_pads: &[(u32, [u8; 7])],
+    strings: &StringPool,
+    extensions_blob: &[u8],
+    name_index: &HashMap<String, Vec<Uuid>, S>,
     type_index: &HashMap<NodeType, Vec<Uuid>>,
     content_digest: &str,
 ) -> Result<()> {
@@ -1960,22 +2278,28 @@ pub(crate) fn write_columnar_assembled(
     let name_index_bytes = bincode::serialize(name_index).map_err(bincode_err)?;
     let type_index_bytes = bincode::serialize(type_index).map_err(bincode_err)?;
 
-    let offset_nodes =
+    let node_count = node_rows.len();
+    let edge_count = csr.edge_count();
+    debug_assert_eq!(csr.node_count(), node_count);
+
+    let raw_after_indexes =
         HEADER_SIZE as u64 + 8 + name_index_bytes.len() as u64 + 8 + type_index_bytes.len() as u64;
-    let offset_edges = offset_nodes + (node_rows.len() * NODE_ROW_SIZE) as u64;
-    let offset_strings = offset_edges + (edge_rows.len() * EDGE_ROW_SIZE) as u64;
+    // Align `offset_nodes` to 8 bytes so `offset_edges` (`offset_nodes + 64 * N`) is also
+    // 8-byte aligned for zero-copy `&[u32]` CSR slice borrows from `Mmap`.
+    let offset_nodes = align8_u64(raw_after_indexes);
+    let pre_nodes_pad = (offset_nodes - raw_after_indexes) as usize;
+    let offset_edges = offset_nodes + (node_count * NODE_ROW_SIZE) as u64;
+
+    let csr_unaligned_bytes = (node_count + 1) * 4 * 2 + edge_count * 4 * 2 + edge_count * 2;
+    let csr_aligned_bytes = align4(csr_unaligned_bytes);
+    let csr_pad = csr_aligned_bytes - csr_unaligned_bytes;
+    let csr_total_bytes = csr_aligned_bytes + 4 + sparse_pads.len() * SPARSE_EDGE_PAD_SIZE;
+
+    let offset_strings = offset_edges + csr_total_bytes as u64;
     let offset_strings_len = strings.bytes.len() as u64;
     let offset_extensions = offset_strings + offset_strings_len;
 
-    let total_bytes = HEADER_SIZE
-        + 8
-        + name_index_bytes.len()
-        + 8
-        + type_index_bytes.len()
-        + node_rows.len() * NODE_ROW_SIZE
-        + edge_rows.len() * EDGE_ROW_SIZE
-        + strings.bytes.len()
-        + extensions_blob.len();
+    let total_bytes = offset_extensions as usize + extensions_blob.len();
 
     let mut digest_bytes = [0u8; 64];
     let digest_src = content_digest.as_bytes();
@@ -1985,9 +2309,9 @@ pub(crate) fn write_columnar_assembled(
     let mut file = Vec::with_capacity(total_bytes);
     file.extend_from_slice(&SNAPSHOT_MAGIC);
     file.extend_from_slice(&COLUMNAR_SNAPSHOT_VERSION.to_le_bytes());
-    file.extend_from_slice(&crate::schema::GRAPH_SCHEMA_VERSION.to_le_bytes());
-    file.extend_from_slice(&(node_rows.len() as u64).to_le_bytes());
-    file.extend_from_slice(&(edge_rows.len() as u64).to_le_bytes());
+    file.extend_from_slice(&schema_version.to_le_bytes());
+    file.extend_from_slice(&(node_count as u64).to_le_bytes());
+    file.extend_from_slice(&(edge_count as u64).to_le_bytes());
     file.extend_from_slice(&digest_bytes);
     file.extend_from_slice(&offset_nodes.to_le_bytes());
     file.extend_from_slice(&offset_edges.to_le_bytes());
@@ -2001,21 +2325,42 @@ pub(crate) fn write_columnar_assembled(
     file.extend_from_slice(&name_index_bytes);
     file.extend_from_slice(&(type_index_bytes.len() as u64).to_le_bytes());
     file.extend_from_slice(&type_index_bytes);
+    if pre_nodes_pad > 0 {
+        file.extend_from_slice(&[0u8; 8][..pre_nodes_pad]);
+    }
+    debug_assert_eq!(file.len() as u64, offset_nodes);
 
     for row in node_rows {
         file.extend_from_slice(&encode_node_row(row));
     }
-    for row in edge_rows {
-        file.extend_from_slice(&encode_edge_row(row));
+    debug_assert_eq!(file.len() as u64, offset_edges);
+
+    extend_u32_le_slice(&mut file, csr.row_ptr());
+    extend_u32_le_slice(&mut file, csr.in_row_ptr());
+    extend_u32_le_slice(&mut file, csr.targets());
+    extend_u32_le_slice(&mut file, csr.in_targets());
+    file.extend_from_slice(csr.edge_types());
+    file.extend_from_slice(csr.in_edge_types());
+    if csr_pad > 0 {
+        file.extend_from_slice(&[0u8; 4][..csr_pad]);
     }
+    file.extend_from_slice(&(sparse_pads.len() as u32).to_le_bytes());
+    for &(out_edge_idx, pad) in sparse_pads {
+        file.extend_from_slice(&out_edge_idx.to_le_bytes());
+        file.extend_from_slice(&pad);
+        file.push(0u8);
+    }
+    debug_assert_eq!(file.len() as u64, offset_strings);
+
     file.extend_from_slice(&strings.bytes);
     file.extend_from_slice(extensions_blob);
+    debug_assert_eq!(file.len(), total_bytes);
 
     std::fs::write(path, file)?;
     Ok(())
 }
 
-/// Write a columnar v2 snapshot from owned node/edge vectors (no [`MemoryBackend`]).
+/// Write a columnar snapshot from owned node/edge vectors (no [`MemoryBackend`]).
 ///
 /// Digests match [`write_columnar_from_backend`]: nodes sorted by id; edges sorted by
 /// `(from, to, type)`; BLAKE3 over bincode of each node then each edge.
@@ -2028,14 +2373,9 @@ pub fn write_columnar_from_nodes_edges(
 ) -> Result<String> {
     nodes.sort_by_key(|n| n.id);
     nodes.dedup_by_key(|n| n.id);
-    edges.sort_by(|a, b| {
-        (a.from, a.to, edge_type_to_u8(a.edge_type)).cmp(&(
-            b.from,
-            b.to,
-            edge_type_to_u8(b.edge_type),
-        ))
-    });
-    edges.dedup_by(|a, b| a.from == b.from && a.to == b.to && a.edge_type == b.edge_type);
+    // Duplicates are merged below (pads folded with `merge_duplicate_edge_pad`), so
+    // the result is independent of the order duplicates arrive in.
+    edges.sort_unstable_by_key(|e| (e.from, e.to, edge_type_to_u8(e.edge_type)));
 
     let mut hasher = blake3::Hasher::new();
     let mut strings = StringPool::new();
@@ -2059,24 +2399,57 @@ pub fn write_columnar_from_nodes_edges(
     }
     drop(nodes);
 
-    let mut edge_rows = Vec::with_capacity(edges.len());
+    let mut indexed_edges: Vec<(u32, u32, u8, [u8; 7])> = Vec::with_capacity(edges.len());
+    let mut cached_from: Option<([u8; 16], u32)> = None;
+    // Current `(from, to, edge_type)` group and whether its row was emitted (it is
+    // not when an endpoint is missing; duplicates must then not touch `last`).
+    let mut group: Option<(Uuid, Uuid, EdgeType)> = None;
+    let mut group_emitted = false;
     for edge in &edges {
+        let identity = (edge.from, edge.to, edge.edge_type);
+        if group == Some(identity) {
+            if group_emitted && let Some(last) = indexed_edges.last_mut() {
+                merge_duplicate_edge_pad(&mut last.3, encode_edge_pad(edge));
+            }
+            continue;
+        }
+        group = Some(identity);
+        group_emitted = false;
+        let from_bytes = *edge.from.as_bytes();
+        let src = match cached_from {
+            Some((prev, idx)) if prev == from_bytes => idx,
+            _ => {
+                let Some(idx) = find_node_row_index(&node_rows, &from_bytes) else {
+                    continue;
+                };
+                cached_from = Some((from_bytes, idx));
+                idx
+            }
+        };
+        let Some(dst) = find_node_row_index(&node_rows, edge.to.as_bytes()) else {
+            continue;
+        };
         let bytes = edge_digest_bytes(edge)?;
         hasher.update(&bytes);
-        edge_rows.push(EdgeRow {
-            from: *edge.from.as_bytes(),
-            to: *edge.to.as_bytes(),
-            edge_type: edge_type_to_u8(edge.edge_type),
-            _pad: encode_edge_pad(edge),
-        });
+        indexed_edges.push((
+            src,
+            dst,
+            edge_type_to_u8(edge.edge_type),
+            encode_edge_pad(edge),
+        ));
+        group_emitted = true;
     }
     drop(edges);
 
     let content_digest = hasher.finalize().to_hex().to_string();
-    write_columnar_assembled(
+    let (csr, sparse_pads) =
+        CodeGraphCsr::from_indexed_edges_with_pads(node_rows.len(), &indexed_edges);
+    drop(indexed_edges);
+    write_columnar_assembled_csr(
         path,
         &node_rows,
-        &edge_rows,
+        &csr,
+        &sparse_pads,
         &strings,
         &extensions_blob,
         &name_index,
@@ -2086,7 +2459,7 @@ pub fn write_columnar_from_nodes_edges(
     Ok(content_digest)
 }
 
-/// Write a columnar v2 snapshot directly from a live [`MemoryBackend`].
+/// Write a columnar snapshot directly from a live [`MemoryBackend`].
 ///
 /// Unlike [`PreparedGraphSnapshot::from_backend`], this does **not** allocate a second
 /// full `Vec<Node>` / `Vec<Edge>` clone. Nodes/edges are encoded while holding backend
@@ -2124,26 +2497,46 @@ pub fn write_columnar_from_backend(backend: &MemoryBackend, path: &Path) -> Resu
         edge_meta.push((edge.from, edge.to, edge.edge_type, encode_edge_pad(edge)));
     })?;
     edge_meta.sort_by_key(|a| (a.0, a.1, edge_type_to_u8(a.2), a.3));
-    edge_meta.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1 && a.2 == b.2);
+    edge_meta.dedup_by(|dup, kept| {
+        let same = dup.0 == kept.0 && dup.1 == kept.1 && dup.2 == kept.2;
+        if same {
+            merge_duplicate_edge_pad(&mut kept.3, dup.3);
+        }
+        same
+    });
 
-    let mut edge_rows = Vec::with_capacity(edge_meta.len());
+    let mut indexed_edges: Vec<(u32, u32, u8, [u8; 7])> = Vec::with_capacity(edge_meta.len());
+    let mut cached_from: Option<([u8; 16], u32)> = None;
     for (from, to, edge_type, pad) in &edge_meta {
+        let from_bytes = *from.as_bytes();
+        let src = match cached_from {
+            Some((prev, idx)) if prev == from_bytes => idx,
+            _ => {
+                let Some(idx) = find_node_row_index(&node_rows, &from_bytes) else {
+                    continue;
+                };
+                cached_from = Some((from_bytes, idx));
+                idx
+            }
+        };
+        let Some(dst) = find_node_row_index(&node_rows, to.as_bytes()) else {
+            continue;
+        };
         let canonical = Edge::new(*from, *to, *edge_type);
         hasher.update(&edge_digest_bytes(&canonical)?);
-        edge_rows.push(EdgeRow {
-            from: *from.as_bytes(),
-            to: *to.as_bytes(),
-            edge_type: edge_type_to_u8(*edge_type),
-            _pad: *pad,
-        });
+        indexed_edges.push((src, dst, edge_type_to_u8(*edge_type), *pad));
     }
     drop(edge_meta);
 
     let content_digest = hasher.finalize().to_hex().to_string();
-    write_columnar_assembled(
+    let (csr, sparse_pads) =
+        CodeGraphCsr::from_indexed_edges_with_pads(node_rows.len(), &indexed_edges);
+    drop(indexed_edges);
+    write_columnar_assembled_csr(
         path,
         &node_rows,
-        &edge_rows,
+        &csr,
+        &sparse_pads,
         &strings,
         &extensions_blob,
         &name_index,
@@ -2152,713 +2545,6 @@ pub fn write_columnar_from_backend(backend: &MemoryBackend, path: &Path) -> Resu
     )?;
     Ok(content_digest)
 }
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::backend::GraphBackend;
-    use crate::schema::{EdgeType, NodeType};
-    use crate::snapshot::PreparedGraphSnapshot;
-    use tempfile::TempDir;
-
-    #[test]
-    fn columnar_round_trip_and_open_without_full_materialize() {
-        let mut backend = crate::backend::MemoryBackend::new();
-        let n = Node::new(NodeType::Function, "main").with_file_path("main.rs");
-        let id = n.id;
-        backend.insert_node(n).unwrap();
-        backend
-            .insert_edge(Edge::new(id, id, EdgeType::Calls))
-            .unwrap();
-
-        let prepared = PreparedGraphSnapshot::from_backend(&backend).unwrap();
-        let tmp = TempDir::new().unwrap();
-        let path = tmp.path().join("graph.snapshot.bin");
-        prepared.write_columnar_to_path(&path).unwrap();
-
-        let file = std::fs::File::open(&path).unwrap();
-        // SAFETY: test file is read-only; mapping covers the written snapshot bytes only.
-        let mmap = Arc::new(unsafe { Mmap::map(&file).unwrap() });
-        let col = ColumnarGraphMmap::open(mmap).unwrap();
-        assert_eq!(col.node_count(), 1);
-        assert_eq!(col.edge_count(), 1);
-        assert_eq!(col.content_digest(), prepared.content_digest);
-        assert!(col.name_index().unwrap().contains_key("main"));
-        assert_eq!(col.find_nodes_by_name("main").unwrap().len(), 1);
-
-        let loaded = col.to_prepared().unwrap();
-        assert_eq!(loaded.nodes[0].name, "main");
-    }
-
-    #[test]
-    fn columnar_name_index_lookup_without_prepared() {
-        let mut backend = crate::backend::MemoryBackend::new();
-        let n = Node::new(NodeType::Function, "lookup_me");
-        backend.insert_node(n).unwrap();
-        let prepared = PreparedGraphSnapshot::from_backend(&backend).unwrap();
-        let tmp = TempDir::new().unwrap();
-        let path = tmp.path().join("graph.snapshot.bin");
-        prepared.write_columnar_to_path(&path).unwrap();
-
-        let file = std::fs::File::open(&path).unwrap();
-        // SAFETY: test file is read-only; mapping covers the written snapshot bytes only.
-        let mmap = Arc::new(unsafe { Mmap::map(&file).unwrap() });
-        let col = ColumnarGraphMmap::open(mmap).unwrap();
-        assert_eq!(col.find_nodes_by_name("lookup_me").unwrap().len(), 1);
-        assert!(!col.name_index().unwrap().is_empty());
-    }
-
-    #[test]
-    fn write_columnar_from_backend_stable_digest_no_prepared_clone() {
-        let mut backend = crate::backend::MemoryBackend::new();
-        let a = Node::new(NodeType::Function, "a");
-        let b = Node::new(NodeType::Function, "b");
-        let a_id = a.id;
-        let b_id = b.id;
-        backend.insert_node(a).unwrap();
-        backend.insert_node(b).unwrap();
-        backend
-            .insert_edge(Edge::new(a_id, b_id, EdgeType::Calls))
-            .unwrap();
-
-        let tmp = TempDir::new().unwrap();
-        let path1 = tmp.path().join("g1.bin");
-        let path2 = tmp.path().join("g2.bin");
-        let d1 = write_columnar_from_backend(&backend, &path1).unwrap();
-        let d2 = write_columnar_from_backend(&backend, &path2).unwrap();
-        assert_eq!(d1, d2);
-        assert_eq!(d1.len(), 64); // blake3 hex
-
-        let file = std::fs::File::open(&path1).unwrap();
-        // SAFETY: test file is read-only; mapping covers the written snapshot bytes only.
-        let mmap = Arc::new(unsafe { Mmap::map(&file).unwrap() });
-        let col = ColumnarGraphMmap::open(mmap).unwrap();
-        assert_eq!(col.content_digest(), d1);
-        assert_eq!(col.node_count(), 2);
-        assert_eq!(col.edge_count(), 1);
-    }
-
-    #[test]
-    fn write_columnar_from_nodes_edges_matches_backend_digest() {
-        let a = Node::new(NodeType::Function, "a");
-        let b = Node::new(NodeType::Function, "b");
-        let a_id = a.id;
-        let b_id = b.id;
-        let edge = Edge::new(a_id, b_id, EdgeType::Calls);
-
-        let mut backend = crate::backend::MemoryBackend::new();
-        backend.insert_node(a.clone()).unwrap();
-        backend.insert_node(b.clone()).unwrap();
-        backend.insert_edge(edge.clone()).unwrap();
-
-        let tmp = TempDir::new().unwrap();
-        let path_backend = tmp.path().join("backend.bin");
-        let path_vecs = tmp.path().join("vecs.bin");
-        let d_backend = write_columnar_from_backend(&backend, &path_backend).unwrap();
-        let d_vecs = write_columnar_from_nodes_edges(vec![b, a], vec![edge], &path_vecs).unwrap();
-        assert_eq!(d_backend, d_vecs);
-
-        let open = |path: &std::path::Path| {
-            let file = std::fs::File::open(path).unwrap();
-            // SAFETY: test file is read-only; mapping covers the written snapshot bytes only.
-            let mmap = Arc::new(unsafe { Mmap::map(&file).unwrap() });
-            ColumnarGraphMmap::open(mmap).unwrap()
-        };
-        let col_b = open(&path_backend);
-        let col_v = open(&path_vecs);
-        assert_eq!(col_b.node_count(), col_v.node_count());
-        assert_eq!(col_b.edge_count(), col_v.edge_count());
-        assert_eq!(col_b.content_digest(), col_v.content_digest());
-    }
-
-    #[test]
-    fn edge_properties_do_not_affect_columnar_digest() {
-        let a = Node::new(NodeType::Function, "a");
-        let b = Node::new(NodeType::Function, "b");
-        let a_id = a.id;
-        let b_id = b.id;
-        let plain = Edge::new(a_id, b_id, EdgeType::Calls);
-        let rich = Edge::new(a_id, b_id, EdgeType::Calls)
-            .with_property("call_site_line".into(), "42".into());
-
-        let tmp = TempDir::new().unwrap();
-        let d_plain = write_columnar_from_nodes_edges(
-            vec![a.clone(), b.clone()],
-            vec![plain],
-            &tmp.path().join("p.bin"),
-        )
-        .unwrap();
-        let d_rich =
-            write_columnar_from_nodes_edges(vec![a, b], vec![rich], &tmp.path().join("r.bin"))
-                .unwrap();
-        assert_eq!(d_plain, d_rich);
-    }
-
-    #[test]
-    fn rematerialize_round_trip_matches_header_digest() {
-        let a = Node::new(NodeType::Function, "a")
-            .with_file_path("a.rs")
-            .with_qualified_name("mod::a");
-        let b = Node::new(NodeType::Function, "b").with_file_path("b.rs");
-        let a_id = a.id;
-        let b_id = b.id;
-        let e1 = Edge::new(a_id, b_id, EdgeType::Calls)
-            .with_property("call_site_line".into(), "10".into());
-        let e2 = Edge::new(b_id, a_id, EdgeType::Calls);
-
-        let tmp = TempDir::new().unwrap();
-        let path = tmp.path().join("g.bin");
-        let written = write_columnar_from_nodes_edges(vec![a, b], vec![e1, e2], &path).unwrap();
-
-        let file = std::fs::File::open(&path).unwrap();
-        // SAFETY: test file is read-only; mapping covers the written snapshot bytes only.
-        let mmap = Arc::new(unsafe { Mmap::map(&file).unwrap() });
-        let col = ColumnarGraphMmap::open(mmap).unwrap();
-
-        let mut nodes: Vec<Node> = (0..col.node_count())
-            .map(|i| col.materialize_node_at(i).unwrap())
-            .collect();
-        nodes.sort_by_key(|n| n.id);
-
-        let mut hasher = blake3::Hasher::new();
-        for node in &nodes {
-            hasher.update(&bincode::serialize(node).unwrap());
-        }
-
-        let mut edges: Vec<Edge> = Vec::new();
-        col.for_each_edge(|from, to, edge_type| {
-            edges.push(Edge::new(from, to, edge_type));
-            Ok(())
-        })
-        .unwrap();
-        edges.sort_by(|a, b| {
-            (a.from, a.to, edge_type_to_u8(a.edge_type)).cmp(&(
-                b.from,
-                b.to,
-                edge_type_to_u8(b.edge_type),
-            ))
-        });
-        for edge in &edges {
-            hasher.update(&bincode::serialize(&edge.for_columnar_digest()).unwrap());
-        }
-
-        let recomputed = hasher.finalize().to_hex().to_string();
-        assert_eq!(recomputed, written);
-        assert_eq!(recomputed, col.content_digest());
-    }
-
-    #[test]
-    fn annotation_and_permits_columnar_round_trip() {
-        use crate::csr::edge_type_to_u8;
-        use memmap2::Mmap;
-        use std::sync::Arc;
-        use tempfile::TempDir;
-
-        let ann =
-            Node::new(NodeType::Annotation, "AddOnStartup").with_file_path("AddOnStartup.java");
-        let method = Node::new(NodeType::Function, "bar").with_file_path("Foo.java");
-        let sealed = Node::new(NodeType::Class, "Shape").with_file_path("Shape.java");
-        let circle = Node::new(NodeType::Class, "Circle").with_file_path("Circle.java");
-        let ann_id = ann.id;
-        let method_id = method.id;
-        let sealed_id = sealed.id;
-        let circle_id = circle.id;
-        let annotated = Edge::new(method_id, ann_id, EdgeType::AnnotatedWith);
-        let permits = Edge::new(sealed_id, circle_id, EdgeType::Permits);
-
-        let tmp = TempDir::new().unwrap();
-        let path = tmp.path().join("ann.bin");
-        write_columnar_from_nodes_edges(
-            vec![ann, method, sealed, circle],
-            vec![annotated, permits],
-            &path,
-        )
-        .unwrap();
-
-        let file = std::fs::File::open(&path).unwrap();
-        // SAFETY: test file is read-only; mapping covers the written snapshot bytes only.
-        let mmap = Arc::new(unsafe { Mmap::map(&file).unwrap() });
-        let col = ColumnarGraphMmap::open(mmap).unwrap();
-        let types: Vec<_> = (0..col.node_count())
-            .map(|i| col.materialize_node_at(i).unwrap().node_type)
-            .collect();
-        assert!(types.contains(&NodeType::Annotation));
-
-        let mut edges = Vec::new();
-        col.for_each_edge(|_f, _t, et| {
-            edges.push(et);
-            Ok(())
-        })
-        .unwrap();
-        assert!(edges.contains(&EdgeType::AnnotatedWith));
-        assert!(edges.contains(&EdgeType::Permits));
-        assert_eq!(edge_type_to_u8(EdgeType::AnnotatedWith), 28);
-        assert_eq!(edge_type_to_u8(EdgeType::Permits), 29);
-        assert_eq!(edge_type_to_u8(EdgeType::ExposesRoute), 32);
-        assert_eq!(edge_type_to_u8(EdgeType::Injects), 33);
-        assert_eq!(edge_type_to_u8(EdgeType::CoChangesWith), 47);
-        assert_eq!(node_type_to_u16(NodeType::Annotation), 35);
-        assert_eq!(node_type_to_u16(NodeType::PuppetNode), 38);
-        assert!(node_type_from_u16(36).is_err());
-        assert!(node_type_from_u16(37).is_err());
-        assert!(edge_type_from_u8(30).is_err());
-        assert_eq!(edge_type_to_u8(EdgeType::Overrides), 31);
-    }
-
-    #[test]
-    #[ignore = "manual: timing comparison for columnar open vs hydrate"]
-    fn columnar_open_vs_hydrate_timing() {
-        let mut backend = crate::backend::MemoryBackend::new();
-        for i in 0..1000 {
-            backend
-                .insert_node(Node::new(NodeType::Function, format!("fn{i}")))
-                .unwrap();
-        }
-        let prepared = PreparedGraphSnapshot::from_backend(&backend).unwrap();
-        let tmp = TempDir::new().unwrap();
-        let path = tmp.path().join("graph.snapshot.bin");
-        prepared.write_columnar_to_path(&path).unwrap();
-
-        let open_start = std::time::Instant::now();
-        let file = std::fs::File::open(&path).unwrap();
-        // SAFETY: test file is read-only; mapping covers the written snapshot bytes only.
-        let mmap = Arc::new(unsafe { Mmap::map(&file).unwrap() });
-        let col = ColumnarGraphMmap::open(mmap).unwrap();
-        let open_elapsed = open_start.elapsed();
-
-        let hydrate_start = std::time::Instant::now();
-        let _backend = col.to_prepared().unwrap().hydrate_backend().unwrap();
-        let hydrate_elapsed = hydrate_start.elapsed();
-
-        eprintln!(
-            "columnar open: {:?}, full hydrate: {:?} (nodes={})",
-            open_elapsed,
-            hydrate_elapsed,
-            col.node_count()
-        );
-        assert!(open_elapsed <= hydrate_elapsed);
-    }
-
-    #[test]
-    fn string_pool_deduplicates_identical_strings() {
-        let mut pool = StringPool::new();
-        let a = pool.intern("src/main.rs");
-        let b = pool.intern("src/main.rs");
-        assert_eq!(a.off, b.off);
-        assert_eq!(a.len, b.len);
-        assert!(pool.bytes.len() < "src/main.rs".len() * 2);
-    }
-
-    #[test]
-    fn read_node_row_rejects_out_of_range() {
-        let mmap = vec![0u8; 32];
-        assert!(read_node_row(&mmap, 0, 0).is_err());
-    }
-
-    /// Pre-#93 writers emitted `HashMap` property pairs in arbitrary order.
-    /// Build a current-schema extension blob with reverse-lex key order (not
-    /// `BTreeMap` order) to stand in for those on-disk bytes.
-    fn legacy_unsorted_metric_extension_bytes() -> Vec<u8> {
-        use serde::ser::SerializeMap;
-        use serde::{Serialize, Serializer};
-
-        struct UnsortedProps(&'static [(&'static str, &'static str)]);
-
-        impl Serialize for UnsortedProps {
-            fn serialize<S: Serializer>(
-                &self,
-                serializer: S,
-            ) -> std::result::Result<S::Ok, S::Error> {
-                let mut map = serializer.serialize_map(Some(self.0.len()))?;
-                for &(k, v) in self.0 {
-                    map.serialize_entry(k, v)?;
-                }
-                map.end()
-            }
-        }
-
-        #[derive(Serialize)]
-        struct LegacyUnsortedExtension {
-            qualified_name: Option<String>,
-            return_type: Option<String>,
-            code_hash: Option<String>,
-            token_bloom: Option<[u64; 4]>,
-            parameters: Vec<crate::schema::GraphParameter>,
-            properties: UnsortedProps,
-            labels: Vec<String>,
-        }
-
-        // Sorted order would be: cognitive, cyclomatic, loc, nesting_depth.
-        // Emit the reverse so the blob cannot match a post-fix BTreeMap encode.
-        let ext = LegacyUnsortedExtension {
-            qualified_name: None,
-            return_type: None,
-            code_hash: None,
-            token_bloom: None,
-            parameters: Vec::new(),
-            properties: UnsortedProps(&[
-                ("nesting_depth", "4"),
-                ("loc", "3"),
-                ("cyclomatic", "1"),
-                ("cognitive", "2"),
-            ]),
-            labels: Vec::new(),
-        };
-        bincode::serialize(&ext).expect("serialize legacy unsorted extension")
-    }
-
-    #[test]
-    fn legacy_unsorted_extension_properties_decode_and_materialize() {
-        let legacy_bytes = legacy_unsorted_metric_extension_bytes();
-
-        // Golden pin: reverse-lex metric properties on an otherwise-empty
-        // NodeExtension (current schema with `token_bloom`). Stand-in for a
-        // pre-#93 HashMap iteration order. Layout (bincode):
-        //   4× Option::None (1 byte each) + empty parameters (u64 len 0)
-        //   + map{nesting_depth,loc,cyclomatic,cognitive} + empty labels.
-        const GOLDEN_HEX: &str = "00000000000000000000000004000000000000000d000000000000006e657374696e675f646570746801000000000000003403000000000000006c6f630100000000000000330a000000000000006379636c6f6d617469630100000000000000310900000000000000636f676e69746976650100000000000000320000000000000000";
-        let golden: Vec<u8> = (0..GOLDEN_HEX.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&GOLDEN_HEX[i..i + 2], 16).expect("hex"))
-            .collect();
-        assert_eq!(
-            legacy_bytes, golden,
-            "legacy unsorted extension bytes drifted; update GOLDEN_HEX if intentional"
-        );
-
-        let decoded = decode_node_extension(&legacy_bytes, 2).expect("decode legacy extension");
-        assert_eq!(
-            decoded.properties.get("cyclomatic").map(String::as_str),
-            Some("1")
-        );
-        assert_eq!(
-            decoded.properties.get("cognitive").map(String::as_str),
-            Some("2")
-        );
-        assert_eq!(decoded.properties.get("loc").map(String::as_str), Some("3"));
-        assert_eq!(
-            decoded.properties.get("nesting_depth").map(String::as_str),
-            Some("4")
-        );
-
-        // Rewriting with BTreeMap yields sorted keys — different bytes, same props.
-        let rewritten = bincode::serialize(&decoded).expect("re-serialize");
-        assert_ne!(rewritten, legacy_bytes);
-        let redecoded = decode_node_extension(&rewritten, 3).expect("decode rewritten");
-        assert_eq!(
-            redecoded.properties.to_hashmap(),
-            decoded.properties.to_hashmap()
-        );
-
-        // Full path: inject legacy extension bytes into a columnar snapshot and materialize.
-        let node = Node::new(NodeType::Function, "legacy_fn").with_file_path("legacy.rs");
-        let node_bytes = bincode::serialize(&node).expect("node bytes");
-        let mut hasher = blake3::Hasher::new();
-        let mut strings = StringPool::new();
-        let mut extensions_blob = Vec::new();
-        let mut name_index = HashMap::new();
-        let mut type_index = HashMap::new();
-        let mut node_rows = Vec::new();
-        append_node_columnar_prehashed(
-            &node,
-            &node_bytes,
-            &mut hasher,
-            &mut strings,
-            &mut extensions_blob,
-            &mut name_index,
-            &mut type_index,
-            &mut node_rows,
-            Some(&legacy_bytes),
-        )
-        .expect("append with legacy extension");
-        let digest = hasher.finalize().to_hex().to_string();
-
-        let tmp = TempDir::new().unwrap();
-        let path = tmp.path().join("legacy.bin");
-        write_columnar_assembled(
-            &path,
-            &node_rows,
-            &[],
-            &strings,
-            &extensions_blob,
-            &name_index,
-            &type_index,
-            &digest,
-        )
-        .expect("write snapshot");
-        let mut legacy_snapshot = std::fs::read(&path).unwrap();
-        legacy_snapshot[4..8].copy_from_slice(&2_u32.to_le_bytes());
-        std::fs::write(&path, legacy_snapshot).unwrap();
-
-        let file = std::fs::File::open(&path).unwrap();
-        // SAFETY: test file is read-only; mapping covers the written snapshot bytes only.
-        let mmap = Arc::new(unsafe { Mmap::map(&file).unwrap() });
-        let col = ColumnarGraphMmap::open(mmap).unwrap();
-        let materialized = col.materialize_node_at(0).expect("materialize");
-        assert_eq!(materialized.get_property("cyclomatic"), Some("1"));
-        assert_eq!(materialized.get_property("cognitive"), Some("2"));
-        assert_eq!(materialized.get_property("loc"), Some("3"));
-        assert_eq!(materialized.get_property("nesting_depth"), Some("4"));
-    }
-
-    #[test]
-    fn write_columnar_stable_digest_with_multi_property_nodes() {
-        let mk_nodes = || {
-            (0..20)
-                .map(|i| {
-                    Node::new(NodeType::Function, format!("fn_{i}"))
-                        .with_file_path("src/lib.rs")
-                        .with_property("cyclomatic".into(), (i % 5).to_string())
-                        .with_property("cognitive".into(), (i % 3).to_string())
-                        .with_property("loc".into(), (i * 10).to_string())
-                        .with_property("nesting_depth".into(), "1".into())
-                })
-                .collect::<Vec<_>>()
-        };
-
-        let tmp = TempDir::new().unwrap();
-        let p1 = tmp.path().join("s1.bin");
-        let p2 = tmp.path().join("s2.bin");
-
-        let d1 = write_columnar_from_nodes_edges(mk_nodes(), vec![], &p1).unwrap();
-        let d2 = write_columnar_from_nodes_edges(mk_nodes(), vec![], &p2).unwrap();
-        assert_eq!(
-            d1, d2,
-            "content_digest must match across runs for nodes with properties"
-        );
-
-        // Name/type indexes are still HashMaps on the wire, so full-file bytes
-        // are not guaranteed identical — only the content digest is.
-        let open = |path: &std::path::Path| {
-            let file = std::fs::File::open(path).unwrap();
-            // SAFETY: test file is read-only; mapping covers the written snapshot bytes only.
-            let mmap = Arc::new(unsafe { Mmap::map(&file).unwrap() });
-            ColumnarGraphMmap::open(mmap).unwrap()
-        };
-        let c1 = open(&p1);
-        let c2 = open(&p2);
-        assert_eq!(c1.node_count(), c2.node_count());
-        for i in 0..c1.node_count() {
-            let d_a = crate::stable_key::node_row_ref(&c1, i)
-                .unwrap()
-                .extension_digest;
-            let d_b = crate::stable_key::node_row_ref(&c2, i)
-                .unwrap()
-                .extension_digest;
-            assert_eq!(d_a, d_b, "extension_digest mismatch at node {i}");
-        }
-    }
-
-    #[test]
-    fn write_columnar_backend_and_nodes_edges_match_with_properties() {
-        let n = Node::new(NodeType::Function, "compute")
-            .with_file_path("main.rs")
-            .with_property("loc".into(), "50".into())
-            .with_property("cyclomatic".into(), "4".into())
-            .with_property("cognitive".into(), "2".into())
-            .with_property("nesting_depth".into(), "1".into());
-
-        let mut backend = crate::backend::MemoryBackend::new();
-        backend.insert_node(n.clone()).unwrap();
-
-        let tmp = TempDir::new().unwrap();
-        let d_backend =
-            write_columnar_from_backend(&backend, &tmp.path().join("backend.bin")).unwrap();
-        let d_vecs =
-            write_columnar_from_nodes_edges(vec![n], vec![], &tmp.path().join("vecs.bin")).unwrap();
-        assert_eq!(
-            d_backend, d_vecs,
-            "Backend and Vecs ingest must produce matching digests with properties"
-        );
-    }
-
-    #[test]
-    fn rematerialize_round_trip_stable_with_multi_property_nodes() {
-        let a = Node::new(NodeType::Function, "a")
-            .with_file_path("a.rs")
-            .with_property("cyclomatic".into(), "3".into())
-            .with_property("cognitive".into(), "2".into())
-            .with_property("loc".into(), "40".into())
-            .with_property("nesting_depth".into(), "1".into());
-        let b = Node::new(NodeType::Function, "b")
-            .with_file_path("b.rs")
-            .with_property("cyclomatic".into(), "1".into())
-            .with_property("cognitive".into(), "1".into())
-            .with_property("loc".into(), "10".into())
-            .with_property("nesting_depth".into(), "0".into());
-
-        let tmp = TempDir::new().unwrap();
-        let path = tmp.path().join("g.bin");
-        let written = write_columnar_from_nodes_edges(vec![a, b], vec![], &path).unwrap();
-
-        let file = std::fs::File::open(&path).unwrap();
-        // SAFETY: test file is read-only; mapping covers the written snapshot bytes only.
-        let mmap = Arc::new(unsafe { Mmap::map(&file).unwrap() });
-        let col = ColumnarGraphMmap::open(mmap).unwrap();
-
-        let mut nodes: Vec<Node> = (0..col.node_count())
-            .map(|i| col.materialize_node_at(i).unwrap())
-            .collect();
-        nodes.sort_by_key(|n| n.id);
-
-        let rewritten_path = tmp.path().join("g2.bin");
-        let rewritten = write_columnar_from_nodes_edges(nodes, vec![], &rewritten_path).unwrap();
-        assert_eq!(
-            written, rewritten,
-            "rematerialize + rewrite must preserve content_digest when properties are present"
-        );
-    }
-
-    #[test]
-    fn deserialize_legacy_hashmap_extension_properties() {
-        #[derive(Serialize)]
-        struct LegacyNodeExtension {
-            qualified_name: Option<String>,
-            return_type: Option<String>,
-            code_hash: Option<String>,
-            token_bloom: Option<[u64; 4]>,
-            parameters: Vec<crate::schema::GraphParameter>,
-            properties: HashMap<String, String>,
-            labels: Vec<String>,
-        }
-
-        let mut map = HashMap::new();
-        map.insert("loc".into(), "42".into());
-        map.insert("cyclomatic".into(), "3".into());
-
-        let legacy = LegacyNodeExtension {
-            qualified_name: None,
-            return_type: None,
-            code_hash: None,
-            token_bloom: None,
-            parameters: Vec::new(),
-            properties: map,
-            labels: Vec::new(),
-        };
-        let legacy_bytes = bincode::serialize(&legacy).unwrap();
-        let ext = decode_node_extension(&legacy_bytes, 2).expect("must decode legacy map bytes");
-        assert_eq!(ext.properties.get("loc").map(String::as_str), Some("42"));
-        assert_eq!(
-            ext.properties.get("cyclomatic").map(String::as_str),
-            Some("3")
-        );
-    }
-
-    #[test]
-    fn legacy_span_extension_preserves_spans_when_upgraded_with_identity_prefix() {
-        let legacy = NodeExtensionV2WithSpans {
-            qualified_name: Some("demo.Library.quote".into()),
-            decl_byte_len: 80,
-            name_span_overflow: (70_000, 5),
-            name_token_len: 5,
-            ..Default::default()
-        };
-        let bytes = bincode::serialize(&legacy).unwrap();
-        let decoded = decode_node_extension(&bytes, 2).unwrap();
-        assert_eq!(decoded.identity_discriminator, None);
-        assert_eq!(decoded.qualified_name, legacy.qualified_name);
-        assert_eq!(decoded.end_byte_for(Some(100)), Some(180));
-        assert_eq!(decoded.overflow_opt(), Some((70_000, 5)));
-        assert_eq!(decoded.token_len_opt(), Some(5));
-
-        let mut upgraded = decoded;
-        upgraded.identity_discriminator = Some("(int)".into());
-        let bytes = bincode::serialize(&upgraded).unwrap();
-        let mut offset = 0;
-        assert_eq!(
-            borrowed_optional_string(&bytes, &mut offset).unwrap(),
-            Some("demo.Library.quote")
-        );
-        assert_eq!(
-            borrowed_optional_string(&bytes, &mut offset).unwrap(),
-            Some("(int)")
-        );
-        let decoded = decode_node_extension(&bytes, COLUMNAR_SNAPSHOT_VERSION).unwrap();
-        assert_eq!(decoded.identity_discriminator.as_deref(), Some("(int)"));
-        assert_eq!(
-            decode_extension_span_tail(Some(&bytes), Some(100)),
-            (Some(180), Some((70_000, 5)), Some(5))
-        );
-    }
-
-    #[test]
-    fn decode_node_extension_handles_truncated_bytes_gracefully() {
-        let corrupt_bytes = [0xFF, 0xFE, 0x00, 0x12];
-        let result = decode_node_extension(&corrupt_bytes, 3);
-        assert!(result.is_err(), "Must return Err on corrupt payload");
-        let err = result.unwrap_err().to_string();
-        assert!(
-            err.contains("node extension") || err.to_lowercase().contains("serde"),
-            "expected serde-style error, got: {err}"
-        );
-    }
-
-    #[test]
-    fn decode_node_extension_handles_empty_slice_gracefully() {
-        let result = decode_node_extension(&[], 3);
-        assert!(result.is_err(), "empty slice must not panic");
-    }
-
-    #[test]
-    fn v3_compactor_append_preserves_digest_with_zero_cold_ext_decodes() {
-        use crate::graph_compactor::{DeltaSegment, GraphCompactor};
-
-        let mut rich = Node::new(NodeType::Function, "overload")
-            .with_file_path("/repo/src/sub/service.java")
-            .with_qualified_name("pkg.Service.overload")
-            .with_identity_discriminator("(int,java.lang.String)")
-            .with_location(10, 42)
-            .with_byte_spans(Some(100), Some(450), None, Some(8), Some((70_000, 8)))
-            .with_property("cyclomatic".into(), "5".into())
-            .with_property("parameter_identity".into(), "(int,String)".into())
-            .with_label("method".into());
-        rich.signature = Some(SharedStr::from("void overload(int x, String s)"));
-        rich.return_type = Some(SharedStr::from("void"));
-        rich.code_hash = Some(SharedStr::from("deadbeefcafe"));
-        rich.token_bloom = Some([1, 2, 3, 4]);
-        rich.parameters = vec![
-            GraphParameter {
-                name: "x".into(),
-                param_type: Some("int".into()),
-                default_value: None,
-            },
-            GraphParameter {
-                name: "s".into(),
-                param_type: Some("String".into()),
-                default_value: Some("\"hi\"".into()),
-            },
-        ];
-        let plain = Node::new(NodeType::File, "/repo/src/sub/service.java");
-
-        let tmp = TempDir::new().unwrap();
-        let base_path = tmp.path().join("base.bin");
-        let expected_digest =
-            write_columnar_from_nodes_edges(vec![rich, plain], vec![], &base_path).unwrap();
-
-        let file = std::fs::File::open(&base_path).unwrap();
-        // SAFETY: test file is read-only; mapping covers the written snapshot bytes only.
-        let mmap = Arc::new(unsafe { Mmap::map(&file).unwrap() });
-        let base = ColumnarGraphMmap::open(mmap).unwrap();
-
-        assert!(
-            split_v3_extension_slices(base.extension_bytes_at(0).unwrap().unwrap()).is_some(),
-            "v3 extension must take zero-decode fast slice path"
-        );
-        let out_path = tmp.path().join("compacted.bin");
-        let scratch_dir = tmp.path().join("scratch");
-        let stats = GraphCompactor::new(&base, DeltaSegment::default())
-            .compact_to_path(&out_path, &scratch_dir)
-            .unwrap();
-        assert_eq!(stats.content_digest, expected_digest);
-
-        // Also verify repo-relative multi-segment invalidation drops `/repo/src/sub/service.java`.
-        let mut delta = DeltaSegment::new();
-        delta.invalidate_file("src/sub/service.java");
-        let out2 = tmp.path().join("compacted2.bin");
-        let stats2 = GraphCompactor::new(&base, delta)
-            .compact_to_path(&out2, &scratch_dir)
-            .unwrap();
-        assert_eq!(stats2.nodes_dropped, 2);
-        assert_eq!(stats2.nodes_kept, 0);
-    }
-}
+#[path = "tests/columnar_snapshot_tests.rs"]
+mod tests;

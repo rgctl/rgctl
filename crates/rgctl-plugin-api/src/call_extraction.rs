@@ -1,8 +1,8 @@
 //! Shared helpers for extracting `Calls` relations from tree-sitter ASTs.
 
 use crate::{
-    QualifiedNameOrigin, Relation, RelationType, ScopeStack, SourceLocation, Symbol, SymbolType,
-    intern_language_cow,
+    CallBinding, QualifiedNameOrigin, Relation, RelationType, ScopeStack, SourceLocation, Symbol,
+    SymbolType, intern_language_cow,
 };
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -57,7 +57,29 @@ impl<'a> CallFileIndex<'a> {
         self
     }
 
-    /// Attach binding evidence collected during the existing Go traversal.
+    /// Winning lexical binding source, queried in the finalized per-file index.
+    pub fn go_binding_origin(&self, name: &str, at: usize) -> Option<usize> {
+        self.go_bindings.as_ref()?.binding_origin(name, at)
+    }
+
+    /// Preserve value/type lexical evidence at an indexed call expression.
+    pub fn go_binding_role(
+        &self,
+        name: &str,
+        at: usize,
+    ) -> Option<crate::go_call_bindings::GoBindingRole> {
+        self.go_bindings
+            .as_ref()
+            .and_then(|bindings| bindings.role(name, at))
+    }
+
+    /// Query the existing finalized Go visibility index without rebuilding it.
+    pub fn go_binding_contains(&self, name: &str, at: usize) -> bool {
+        self.go_bindings
+            .as_ref()
+            .is_some_and(|bindings| bindings.contains(name, at))
+    }
+
     pub fn with_go_bindings(mut self, bindings: crate::GoCallBindings<'a>) -> Self {
         self.go_bindings = Some(bindings.finish());
         self
@@ -237,6 +259,7 @@ pub fn callee_name(root: Node, source: &[u8]) -> Option<String> {
             | "type_identifier"
             | "field_identifier"
             | "property_identifier"
+            | "private_property_identifier"
             | "name"
             | "variable_name" => {
                 return node
@@ -259,6 +282,15 @@ pub fn callee_name(root: Node, source: &[u8]) -> Option<String> {
                     .or_else(|| node.child_by_field_name("name"))
                 {
                     stack.push((n, depth + 1));
+                }
+            }
+            // C# generic names keep the base identifier separate from type arguments.
+            "generic_name" => {
+                if let Some(name) = node.child_by_field_name("name").or_else(|| {
+                    node.named_children(&mut node.walk())
+                        .find(|child| child.kind() == "identifier")
+                }) {
+                    stack.push((name, depth + 1));
                 }
             }
             // C++ `obj.template meth<T>()` wraps the method in `dependent_name`.
@@ -393,7 +425,16 @@ pub fn push_call_relation_from(
     relations: &mut Vec<Relation>,
 ) {
     push_call_relation_from_opt_index(
-        node, source, file_path, symbols, None, from_fn, language, relations,
+        node,
+        source,
+        file_path,
+        symbols,
+        None,
+        from_fn,
+        language,
+        None,
+        CallBinding::Named,
+        relations,
     );
 }
 
@@ -417,6 +458,91 @@ pub fn push_call_relation_from_indexed(
         Some(file_index),
         from_fn,
         language,
+        None,
+        CallBinding::Named,
+        relations,
+    );
+}
+
+/// Emit from an adapter-proven function/value head while retaining the original
+/// invocation's coordinates. Conversion-shaped syntax requires language proof.
+#[allow(clippy::too_many_arguments)]
+pub fn push_call_relation_from_indexed_head(
+    node: Node,
+    source: &[u8],
+    file_path: &Path,
+    symbols: &[Symbol],
+    file_index: &CallFileIndex<'_>,
+    from_fn: &Symbol,
+    language: &str,
+    head: (Node<'_>, bool),
+    relations: &mut Vec<Relation>,
+) {
+    push_call_relation_from_opt_index(
+        node,
+        source,
+        file_path,
+        symbols,
+        Some(file_index),
+        from_fn,
+        language,
+        Some(head),
+        CallBinding::Named,
+        relations,
+    );
+}
+
+/// Emit a call after the language adapter classified its binding intent.
+#[allow(clippy::too_many_arguments)]
+pub fn push_call_relation_from_indexed_with_binding(
+    node: Node,
+    source: &[u8],
+    file_path: &Path,
+    symbols: &[Symbol],
+    file_index: &CallFileIndex<'_>,
+    from_fn: &Symbol,
+    language: &str,
+    binding: CallBinding,
+    relations: &mut Vec<Relation>,
+) {
+    push_call_relation_from_opt_index(
+        node,
+        source,
+        file_path,
+        symbols,
+        Some(file_index),
+        from_fn,
+        language,
+        None,
+        binding,
+        relations,
+    );
+}
+
+/// Retain an adapter-selected callable head without guessing a member target.
+#[allow(clippy::too_many_arguments)]
+pub fn push_call_relation_from_indexed_head_with_binding(
+    node: Node,
+    source: &[u8],
+    file_path: &Path,
+    symbols: &[Symbol],
+    file_index: &CallFileIndex<'_>,
+    from_fn: &Symbol,
+    language: &str,
+    head: (Node<'_>, bool),
+    binding: CallBinding,
+    relations: &mut Vec<Relation>,
+) {
+    push_call_relation_from_opt_index(
+        node,
+        source,
+        file_path,
+        symbols,
+        Some(file_index),
+        from_fn,
+        language,
+        Some(head),
+        binding,
         relations,
     );
 }
@@ -430,22 +556,28 @@ fn push_call_relation_from_opt_index(
     file_index: Option<&CallFileIndex<'_>>,
     from_fn: &Symbol,
     language: &str,
+    head: Option<(Node<'_>, bool)>,
+    binding: CallBinding,
     relations: &mut Vec<Relation>,
 ) {
-    let callee = if language == "ruby" && node.kind() == "call" {
-        ruby_call_callee(node, source)
-    } else if language == "kotlin" && node.kind() == "call_expression" {
-        kotlin_call_callee(node, source)
-    } else {
-        None
-    }
-    .or_else(|| {
-        node.child_by_field_name("function")
-            .or_else(|| node.child_by_field_name("macro"))
-            .or_else(|| node.child_by_field_name("name"))
-            .and_then(|n| callee_name(n, source))
-            .or_else(|| callee_name(node, source))
-    });
+    let callee = head
+        .and_then(|(reference, _)| callee_name(reference, source))
+        .or_else(|| {
+            if language == "ruby" && node.kind() == "call" {
+                ruby_call_callee(node, source)
+            } else if language == "kotlin" && node.kind() == "call_expression" {
+                kotlin_call_callee(node, source)
+            } else {
+                None
+            }
+            .or_else(|| {
+                node.child_by_field_name("function")
+                    .or_else(|| node.child_by_field_name("macro"))
+                    .or_else(|| node.child_by_field_name("name"))
+                    .and_then(|n| callee_name(n, source))
+                    .or_else(|| callee_name(node, source))
+            })
+        });
 
     let Some(callee) = callee else {
         return;
@@ -460,10 +592,11 @@ fn push_call_relation_from_opt_index(
         .unwrap_or_else(|| from_fn.name.clone());
 
     let mut inferred_owner = false;
-    let indirect_call = language == "go"
-        && file_index
-            .and_then(|index| index.go_bindings.as_ref())
-            .is_some_and(|bindings| bindings.shadows_call(node, source));
+    let indirect_call = head.is_some_and(|(_, indirect)| indirect)
+        || (language == "go"
+            && file_index
+                .and_then(|index| index.go_bindings.as_ref())
+                .is_some_and(|bindings| bindings.shadows_call(node, source)));
     let mut hint_origin = crate::QualifiedNameOrigin::Native;
     let (to_type_hint, to_qualified_hint) = match language {
         "go" if !indirect_call => {
@@ -505,7 +638,6 @@ fn push_call_relation_from_opt_index(
             (ty, qh)
         }
         "java" => java_call_type_hint(node, source, symbols, from_fn, &callee),
-        "ruby" => ruby_call_type_hint(node, source, from_fn, &callee),
         "kotlin" | "groovy" | "scala" | "csharp" | "dart" => {
             let (ty, qh, inferred) =
                 oop_call_type_hint(node, source, symbols, from_fn, &callee, true, ".");
@@ -572,7 +704,7 @@ fn push_call_relation_from_opt_index(
     // Prefer a unique same-file match unless an MRO type hint points to a different owner
     // (otherwise an unrelated `Other.save` in the same file would hijack `this.save()`
     // on `Impl extends Base` when `Base` lives in another file).
-    let unique_only: Option<&Symbol> = if indirect_call {
+    let unique_only: Option<&Symbol> = if indirect_call || binding != CallBinding::Named {
         None
     } else if let Some(idx) = file_index {
         idx.unique_same_file_fn(&callee)
@@ -606,7 +738,15 @@ fn push_call_relation_from_opt_index(
         _ => callee,
     };
 
-    let (call_site_start_byte, call_site_byte_len) = call_site_span(node);
+    let (call_site_start_byte, call_site_byte_len) = head.map_or_else(
+        || call_site_span(node),
+        |(reference, _)| {
+            (
+                u32::try_from(reference.start_byte()).ok(),
+                u16::try_from(reference.end_byte().saturating_sub(reference.start_byte())).ok(),
+            )
+        },
+    );
     relations.push(Relation {
         from,
         to: local_target,
@@ -627,6 +767,7 @@ fn push_call_relation_from_opt_index(
         call_site_byte_len,
         language: Some(intern_language_cow(language)),
         inferred_callable_owner: inferred_owner,
+        call_binding: binding,
         ..Default::default()
     });
 }
@@ -1492,62 +1633,6 @@ fn java_simple_type_name_str(ty: &str) -> String {
         .unwrap_or(ty)
         .trim()
         .to_string()
-}
-
-fn ruby_call_type_hint(
-    call: Node,
-    source: &[u8],
-    from_fn: &Symbol,
-    callee: &str,
-) -> (Option<String>, Option<String>) {
-    if call.kind() != "call" {
-        return (None, None);
-    }
-    if matches!(
-        callee,
-        "require"
-            | "require_relative"
-            | "include"
-            | "prepend"
-            | "extend"
-            | "attr_reader"
-            | "attr_writer"
-            | "attr_accessor"
-            | "private"
-            | "protected"
-            | "public"
-            | "raise"
-            | "puts"
-            | "print"
-    ) {
-        return (None, None);
-    }
-    let owner = from_fn.qualified_name.as_deref().and_then(|qn| {
-        qn.rsplit_once('#')
-            .or_else(|| qn.rsplit_once('.'))
-            .map(|(o, _)| o.to_string())
-    });
-    match call.child_by_field_name("receiver") {
-        None => {
-            let qh = owner.as_ref().map(|o| format!("{o}#{callee}"));
-            (owner, qh)
-        }
-        Some(recv) if recv.kind() == "self" || recv.utf8_text(source).ok() == Some("self") => {
-            let qh = owner.as_ref().map(|o| format!("{o}#{callee}"));
-            (owner, qh)
-        }
-        Some(recv) if matches!(recv.kind(), "constant" | "scope_resolution") => {
-            let Ok(txt) = recv.utf8_text(source).map(str::trim) else {
-                return (None, None);
-            };
-            if txt.is_empty() {
-                (None, None)
-            } else {
-                (Some(txt.to_string()), Some(format!("{txt}.{callee}")))
-            }
-        }
-        _ => (None, None),
-    }
 }
 
 fn containing_python_class_name(from_fn: &Symbol) -> Option<String> {

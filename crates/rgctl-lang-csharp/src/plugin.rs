@@ -132,7 +132,7 @@ impl CSharpPlugin {
         let type_qn = self
             .find_containing_type_name(node, source)
             .map(|ty| ctx.qualify(&ty));
-        let qualified_name = type_qn.map(|ty| format!("{ty}.{name}"));
+        let qualified_name = type_qn.as_ref().map(|ty| format!("{ty}.{name}"));
 
         let return_type = method_return_type(node, source);
         let modifiers = modifier_texts(node, source);
@@ -159,6 +159,38 @@ impl CSharpPlugin {
             source,
             rgctl_plugin_helpers::callable_identity::Policy::Csharp,
         );
+        let explicit_interface = find_child_kind(node, "explicit_interface_specifier");
+        if let Some(specifier) = explicit_interface {
+            let interface: String = specifier
+                .utf8_text(source)?
+                .trim_end_matches('.')
+                .chars()
+                .filter(|character| !character.is_whitespace())
+                .collect();
+            if let Some(identity) = symbol.identity_discriminator.take() {
+                symbol.override_identity = Some(identity.clone());
+                symbol.identity_discriminator =
+                    Some(format!("interface:{interface}:{identity}").into_boxed_str());
+            }
+            let interface = if interface.contains('.') || interface.contains("::") {
+                interface
+            } else {
+                ctx.qualify(&interface)
+            };
+            symbol.override_owner = Some(interface.into_boxed_str());
+            symbol.dispatch_owner = type_qn.map(Into::into);
+        }
+        symbol.callable_signature = Some(crate::signature::declaration(node, source, &symbol));
+        let containing_interface = self
+            .find_containing_type_node(node)
+            .is_some_and(|owner| owner.kind() == "interface_declaration");
+        crate::semantics::override_capability(
+            node,
+            &mut symbol,
+            containing_interface,
+            explicit_interface.is_some(),
+        );
+
         Ok(symbol)
     }
 
@@ -608,7 +640,7 @@ impl CSharpPlugin {
         ctx: &ExtractCtx,
         relations: &mut Vec<Relation>,
     ) -> Result<()> {
-        self.extract_inheritance(root, source, file_path, relations)?;
+        self.extract_inheritance(root, source, file_path, symbols, relations)?;
         self.extract_annotated_with(root, source, file_path, ctx, relations)?;
         self.extract_instantiations(root, source, file_path, symbols, ctx, relations)?;
         Ok(())
@@ -714,6 +746,7 @@ impl CSharpPlugin {
                 let mut symbol = Symbol {
                     name: text.clone(),
                     symbol_type: SymbolType::Import,
+                    import_binding: crate::semantics::import_binding(node, source),
                     qualified_name: None,
                     location: source_location(node, file_path),
                     signature: None,
@@ -742,6 +775,8 @@ impl CSharpPlugin {
         symbols: &mut Vec<Symbol>,
     ) -> Result<()> {
         let mut stack = vec![TraverseFrame::Node(root, 0)];
+        let mut callable_scopes = ScopeStack::new();
+        let mut local_callables = crate::semantics::LocalCallables::default();
 
         while let Some(frame) = stack.pop() {
             match frame {
@@ -751,6 +786,12 @@ impl CSharpPlugin {
                         continue;
                     }
 
+                    while callable_scopes
+                        .current()
+                        .is_some_and(|frame| frame.end_byte <= node.start_byte())
+                    {
+                        callable_scopes.pop();
+                    }
                     match node.kind() {
                         "namespace_declaration" => {
                             if let Some(ns) = namespace_name(node, source) {
@@ -769,7 +810,39 @@ impl CSharpPlugin {
                         }
                         "file_scoped_namespace_declaration" => continue,
                         _ => {
+                            let index = symbols.len();
                             self.emit_symbol_for_node(node, source, file_path, ctx, symbols)?;
+                            if symbols.len() > index
+                                && matches!(
+                                    node.kind(),
+                                    "method_declaration"
+                                        | "local_function_statement"
+                                        | "constructor_declaration"
+                                )
+                            {
+                                if node.kind() == "local_function_statement"
+                                    && let Some(owner) = callable_scopes
+                                        .current_function()
+                                        .and_then(|frame| frame.symbol_idx)
+                                {
+                                    local_callables
+                                        .qualify_local(node, source, symbols, owner, index);
+                                }
+                                let symbol = &symbols[index];
+                                let mut scope = ScopeFrame::new(
+                                    ScopeKind::Function,
+                                    Some(symbol.name.clone()),
+                                    symbol
+                                        .qualified_name
+                                        .clone()
+                                        .unwrap_or_else(|| symbol.name.clone()),
+                                    node.start_byte(),
+                                    node.end_byte(),
+                                    callable_scopes.depth(),
+                                );
+                                scope.symbol_idx = Some(index);
+                                callable_scopes.push(scope);
+                            }
                             push_traverse_children(&mut stack, node, depth);
                         }
                     }
@@ -805,11 +878,37 @@ impl CSharpPlugin {
                 entries
             })
             .collect();
-        let mut lexical_targets = rgctl_plugin_api::LexicalCallTargets::new("csharp");
+        let mut lexical_targets =
+            rgctl_plugin_api::LexicalCallTargets::with_semantics(&crate::semantics::SEMANTICS);
         let mut stack = vec![(root, 0usize)];
+        let mut local_callables = crate::semantics::LocalCallables::default();
+        let symbol_indices: HashMap<_, _> = symbols
+            .iter()
+            .enumerate()
+            .filter_map(|(index, symbol)| symbol.start_byte.map(|start| (start as usize, index)))
+            .collect();
+        let mut receiver_scopes: Vec<(usize, usize)> = Vec::new();
+        let mut pending_calls = Vec::new();
 
         while let Some((node, depth)) = stack.pop() {
             lexical_targets.observe(node, source);
+            while receiver_scopes
+                .last()
+                .is_some_and(|(end, _)| *end <= node.start_byte())
+            {
+                receiver_scopes.pop();
+            }
+            if let Some(&index) = symbol_indices.get(&node.start_byte()) {
+                if matches!(
+                    node.kind(),
+                    "class_declaration"
+                        | "struct_declaration"
+                        | "record_declaration"
+                        | "interface_declaration"
+                ) {
+                    receiver_scopes.push((node.end_byte(), index));
+                }
+            }
             if depth > MAX_TREE_DEPTH {
                 continue;
             }
@@ -835,13 +934,15 @@ impl CSharpPlugin {
                                     && s.location.file == file_path.to_string_lossy()
                             })
                             .collect();
+                        let binding = crate::semantics::call_binding(node);
                         let local_target = match same_file_matches.as_slice() {
-                            [only] => only
+                            [only] if binding == rgctl_plugin_api::CallBinding::Named => only
                                 .qualified_name
                                 .clone()
                                 .unwrap_or_else(|| callee.clone()),
                             _ => to_qualified_hint.clone().unwrap_or_else(|| callee.clone()),
                         };
+                        let relation_start = relations.len();
                         relations.push(Relation {
                             from,
                             to: local_target,
@@ -850,8 +951,16 @@ impl CSharpPlugin {
                             metadata: serde_json::json!({ "language": "csharp" }),
                             to_qualified_hint,
                             to_type_hint,
+                            call_binding: binding,
                             ..Default::default()
                         });
+                        pending_calls.push((
+                            node,
+                            relation_start,
+                            relations.len(),
+                            from_fn,
+                            receiver_scopes.last().map(|(_, index)| *index),
+                        ));
                     }
                 }
             }
@@ -862,7 +971,48 @@ impl CSharpPlugin {
                 stack.push((child, depth + 1));
             }
         }
-        lexical_targets.apply(file_path, symbols, relations);
+        local_callables.index_fields(root, source, symbols);
+        let signatures = crate::signature::Index::new(root, source, symbols);
+        let imports = rgctl_plugin_api::ImportCallIndex::new(symbols);
+        let visibility = lexical_targets.value_visibility();
+        let mut import_calls = Vec::new();
+        for (node, start, end, from, receiver) in pending_calls {
+            local_callables.annotate_call(
+                node,
+                source,
+                crate::semantics::CallOwner {
+                    from,
+                    receiver: receiver.and_then(|index| symbols.get(index)),
+                },
+                &visibility,
+                &signatures,
+                &imports,
+                &mut relations[start..end],
+            );
+            rgctl_plugin_helpers::callable_identity::call(
+                node,
+                source,
+                rgctl_plugin_helpers::callable_identity::Policy::Csharp,
+                Some(from),
+                &mut relations[start..end],
+            );
+            signatures.annotate(node, source, from, &visibility, &mut relations[start..end]);
+            if let Some(call) = crate::semantics::import_call(&imports, &visibility, node, source) {
+                for (offset, relation) in relations[start..end].iter().enumerate() {
+                    if relation.relation_type == RelationType::Calls {
+                        import_calls.push((start + offset, call.clone()));
+                    }
+                }
+            }
+        }
+        lexical_targets.apply_with_visibility(file_path, symbols, relations, &visibility);
+        for (index, call) in import_calls {
+            if let Some(relation) = relations.get_mut(index) {
+                if !relation.indirect_call {
+                    local_callables.attach_import_call(call, relation);
+                }
+            }
+        }
     }
 
     fn infer_csharp_call_hints(
@@ -1230,68 +1380,26 @@ impl CSharpPlugin {
         root: Node,
         source: &[u8],
         file_path: &Path,
+        symbols: &[Symbol],
         relations: &mut Vec<Relation>,
     ) -> Result<()> {
+        let hierarchy = crate::semantics::Hierarchy::new(symbols);
         let mut stack = vec![(root, 0usize)];
-
         while let Some((node, depth)) = stack.pop() {
             if depth > MAX_TREE_DEPTH {
                 continue;
             }
-
-            let skip_children = match node.kind() {
-                "class_declaration" => {
-                    let class_name = type_name(node, source).unwrap_or_default();
-                    if class_name.is_empty() {
-                        true
-                    } else {
-                        if let Some(base_list) = node.child_by_field_name("bases") {
-                            collect_base_list_relations(
-                                &class_name,
-                                base_list,
-                                source,
-                                file_path,
-                                true,
-                                relations,
-                            );
-                        } else if let Some(base_list) = find_child_kind(node, "base_list") {
-                            collect_base_list_relations(
-                                &class_name,
-                                base_list,
-                                source,
-                                file_path,
-                                true,
-                                relations,
-                            );
-                        }
-                        false
-                    }
-                }
-                "interface_declaration" => {
-                    let name = type_name(node, source).unwrap_or_default();
-                    if name.is_empty() {
-                        true
-                    } else {
-                        if let Some(base_list) = node.child_by_field_name("bases") {
-                            collect_base_list_relations(
-                                &name, base_list, source, file_path, false, relations,
-                            );
-                        } else if let Some(base_list) = find_child_kind(node, "base_list") {
-                            collect_base_list_relations(
-                                &name, base_list, source, file_path, false, relations,
-                            );
-                        }
-                        false
-                    }
-                }
-                _ => false,
-            };
-
-            if !skip_children {
-                push_tree_children(&mut stack, node, depth);
+            if matches!(
+                node.kind(),
+                "class_declaration"
+                    | "struct_declaration"
+                    | "record_declaration"
+                    | "interface_declaration"
+            ) {
+                hierarchy.relations(node, source, file_path, relations);
             }
+            push_tree_children(&mut stack, node, depth);
         }
-
         Ok(())
     }
 
@@ -1467,6 +1575,9 @@ impl CSharpPlugin {
 }
 
 impl LanguagePlugin for CSharpPlugin {
+    fn semantics(&self) -> Option<&'static rgctl_plugin_api::LanguageSemantics> {
+        Some(&crate::semantics::SEMANTICS)
+    }
     fn language_id(&self) -> &str {
         "csharp"
     }
@@ -1501,6 +1612,12 @@ impl LanguagePlugin for CSharpPlugin {
             &mut sym_copy,
             &mut relations,
         );
+        rgctl_plugin_helpers::callable_identity::finish(
+            rgctl_plugin_helpers::callable_identity::Policy::Csharp,
+            &mut sym_copy,
+            &mut relations,
+        );
+        crate::semantics::finalize_dispatch(&mut relations);
         Ok(relations)
     }
 
@@ -1603,81 +1720,6 @@ fn simple_type_name(raw: &str) -> String {
         .to_string()
 }
 
-fn collect_base_list_relations(
-    from: &str,
-    base_list: Node,
-    source: &[u8],
-    file_path: &Path,
-    class_style: bool,
-    relations: &mut Vec<Relation>,
-) {
-    let bases: Vec<String> = base_list
-        .children(&mut base_list.walk())
-        .filter(|c| c.is_named() && c.kind() == "identifier")
-        .filter_map(|c| c.utf8_text(source).ok().map(str::to_string))
-        .collect();
-
-    if bases.is_empty() {
-        return;
-    }
-
-    if class_style {
-        if let Some(base) = bases.first() {
-            relations.push(relation(
-                from,
-                base,
-                RelationType::Extends,
-                base_list,
-                file_path,
-            ));
-        }
-        for iface in bases.iter().skip(1) {
-            relations.push(relation(
-                from,
-                iface,
-                RelationType::Implements,
-                base_list,
-                file_path,
-            ));
-        }
-    } else {
-        for iface in &bases {
-            relations.push(relation(
-                from,
-                iface,
-                RelationType::Implements,
-                base_list,
-                file_path,
-            ));
-        }
-    }
-}
-
-fn relation(
-    from: &str,
-    to: &str,
-    relation_type: RelationType,
-    node: Node,
-    file_path: &Path,
-) -> Relation {
-    Relation {
-        from: from.to_string(),
-        to: to.to_string(),
-        relation_type,
-        location: SourceLocation {
-            file: file_path.to_string_lossy().to_string(),
-            start_line: node.start_position().row + 1,
-            end_line: node.end_position().row + 1,
-            start_column: node.start_position().column,
-            end_column: node.end_position().column,
-        },
-        metadata: serde_json::json!({ "language": "csharp" }),
-        to_qualified_hint: None,
-        to_type_hint: None,
-        ..Default::default()
-    }
-}
-
 pub(crate) fn source_location(node: Node, file_path: &str) -> SourceLocation {
     SourceLocation {
         file: file_path.to_string(),
@@ -1700,15 +1742,15 @@ fn first_line(node: Node, source: &[u8]) -> String {
 
 fn modifier_texts(node: Node, source: &[u8]) -> Vec<String> {
     node.children(&mut node.walk())
-        .filter(|c| c.kind() == "modifier")
-        .filter_map(|c| c.utf8_text(source).ok().map(str::to_string))
+        .filter(|child| child.kind() == "modifier")
+        .filter_map(|child| child.utf8_text(source).ok().map(str::to_string))
         .collect()
 }
 
 fn type_name(node: Node, source: &[u8]) -> Option<String> {
     node.child_by_field_name("name")
         .or_else(|| find_child_kind(node, "identifier"))
-        .and_then(|n| n.utf8_text(source).ok().map(str::to_string))
+        .and_then(|name| name.utf8_text(source).ok().map(str::to_string))
 }
 
 fn method_return_type(node: Node, source: &[u8]) -> Option<String> {
@@ -1725,14 +1767,25 @@ fn method_return_type(node: Node, source: &[u8]) -> Option<String> {
 }
 
 fn find_child_kind<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
+    let mut stack = Vec::new();
     let mut cursor = node.walk();
     for child in node.children(&mut cursor) {
+        stack.push((child, 1usize));
+    }
+    stack.reverse();
+    while let Some((child, depth)) = stack.pop() {
+        if depth > MAX_TREE_DEPTH {
+            continue;
+        }
         if child.kind() == kind {
             return Some(child);
         }
-        if let Some(found) = find_child_kind(child, kind) {
-            return Some(found);
+        let mut cursor = child.walk();
+        let start = stack.len();
+        for nested in child.children(&mut cursor) {
+            stack.push((nested, depth + 1));
         }
+        stack[start..].reverse();
     }
     None
 }
@@ -1740,18 +1793,17 @@ fn find_child_kind<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
 fn find_direct_child_kind<'a>(node: Node<'a>, kind: &str) -> Option<Node<'a>> {
     let mut cursor = node.walk();
     node.children(&mut cursor)
-        .find(|&child| child.kind() == kind)
+        .find(|child| child.kind() == kind)
 }
 
 fn field_visibility(node: Node, source: &[u8]) -> Option<String> {
-    let mods = modifier_texts(node, source);
-    if mods.is_empty() {
+    let modifiers = modifier_texts(node, source);
+    if modifiers.is_empty() {
         None
     } else {
-        Some(mods.join(" "))
+        Some(modifiers.join(" "))
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -900,7 +900,7 @@ rgctl -r "$REPO" -f json cpg flows \
 # Optional: discover --with-ast-skeleton then:
 rgctl -r "$REPO" -f json cpg ast priceShoppingCart
 
-rgctl -r "$REPO" cpg export --format graphson --output /tmp/ecommerce-cpg.json \
+rgctl -r "$REPO" cpg export --export-format graphson --export-output /tmp/ecommerce-cpg.json \
   --path-contains coolstore/
 ```
 

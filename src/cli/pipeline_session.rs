@@ -32,6 +32,7 @@ pub struct FullPipelineArgs {
     pub git_since: String,
     pub with_dfg_loops: bool,
     pub with_ast_skeleton: bool,
+    pub with_operands: bool,
     pub lossless: bool,
     pub write_json_graph: bool,
     pub export_migration_hints: bool,
@@ -56,6 +57,7 @@ impl FullPipelineArgs {
             git_since: args.git_since.clone(),
             with_dfg_loops: args.with_dfg_loops,
             with_ast_skeleton: args.with_ast_skeleton,
+            with_operands: args.with_operands,
             lossless: args.lossless,
             write_json_graph: args.write_json_graph,
             export_migration_hints: args.export_migration_hints,
@@ -331,6 +333,7 @@ fn analysis_opts<'a>(
         git_since: extras.git_since.clone(),
         with_dfg_loops: deep && extras.with_dfg_loops,
         with_ast_skeleton: deep && extras.with_ast_skeleton,
+        with_operands: deep && extras.with_operands,
         write_json_graph: extras.write_json_graph,
         with_dashboard,
         export_migration_hints: deep && extras.export_migration_hints,
@@ -372,7 +375,10 @@ fn sources_unchanged(
     let files = match shared_files {
         Some(existing) => Arc::clone(existing),
         None => {
-            let mut discovery = DiscoveryConfig::default();
+            let mut discovery = DiscoveryConfig {
+                defer_binary_check: true,
+                ..DiscoveryConfig::default()
+            };
             if let Some(langs) = languages {
                 discovery.languages = Some(
                     langs
@@ -469,6 +475,7 @@ mod tests {
             git_since: "90.days".into(),
             with_dfg_loops: false,
             with_ast_skeleton: false,
+            with_operands: false,
             lossless: false,
             write_json_graph: false,
             export_migration_hints: false,

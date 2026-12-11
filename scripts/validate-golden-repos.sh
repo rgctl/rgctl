@@ -80,12 +80,12 @@ METASFRESH_DISCOVER_S=""
 
 if require_dir "$GBUILDER"; then
   GBUILDER_DISCOVER_S="$(run_discover_all "$GBUILDER" java)"
-  cargo test --release --test dashboard_gbuilder discover_all_writes_dashboard_bundle_on_gbuilder -- --ignored --nocapture || true
+  cargo test --release --test cli_contracts dashboard_gbuilder::discover_all_writes_dashboard_bundle_on_gbuilder -- --ignored --nocapture || true
 fi
 
 if require_dir "$METASFRESH"; then
   METASFRESH_DISCOVER_S="$(run_discover_all "$METASFRESH" "")"
-  cargo test --release --test dashboard_metasfresh discover_all_writes_dashboard_bundle_on_metasfresh -- --ignored --nocapture || true
+  cargo test --release --test cli_contracts dashboard_metasfresh::discover_all_writes_dashboard_bundle_on_metasfresh -- --ignored --nocapture || true
 fi
 
 serve_repo="${GBUILDER}"
@@ -125,5 +125,5 @@ if [[ -n "$METASFRESH_DISCOVER_S" ]]; then
 fi
 
 log "Optional: cargo bench --bench graph_benchmarks"
-log "Optional: cargo test --release --test discover_perf_baselines -- --ignored --nocapture"
+log "Optional: cargo test --release --test scale_perf discover_perf_baselines:: -- --ignored --nocapture"
 log "Done."

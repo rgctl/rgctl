@@ -38,7 +38,7 @@ How has this been tested?
 ## Checklist
 
 - [ ] `./scripts/preflight-pr.sh` passes (formatting, `RGCTL_AST_COVERAGE_STRICT=1`, clippy `--all-targets -- -D warnings`, unit & core integration tests)
-- [ ] Reviewed diff against the **[PR Review & Coding Practices Checklist](../docs/internal/pr-review-checklist.md)** (no `serde_json::Map` on hot `Symbol`/`Relation` paths, no `O(calls × symbols)` scans, streaming `--with-cfg`, bounded AST/CFG recursion, no silent `limit: Some(N)` correctness caps)
+- [ ] Reviewed against **[PRACTICES.md](../PRACTICES.md)** — every `B` (blocking) rule, or a `PRACTICES Pn: n/a` waiver with a reason. Author self-check: **[REVIEW.md](../REVIEW.md) §8**
 - [ ] I have added tests that prove my fix/feature works (using canonical `-f json` verbs / Rust snapshot APIs — never `rgctl gql`)
 - [ ] Documentation updated and all CLI flags/examples verified (if applicable)
 - [ ] CONTRIBUTING.md guidelines followed (no AI commit trailers)
@@ -47,6 +47,8 @@ How has this been tested?
 ## Performance Impact
 
 If this PR touches extraction, `GraphBuilder`, `discover`, `--with-cfg`, or query engines:
+
+Evidence bar (cold run, median of ≥3, peak RSS, stage accounting): **[REVIEW.md](../REVIEW.md) §6**.
 
 - [ ] Cold `[profile]` run (`cargo build --release --bin rgctl` + fresh `rm -rf .rgctl/`) verified against [docs/internal/profile.md](../docs/internal/profile.md) / `tests/cold_profile_gates.rs`
 - [ ] `[profile]` stage accounting holds (`|wall_secs - accounted_secs| < 0.5 s`, `cargo test --test profile_stage_accounting`)

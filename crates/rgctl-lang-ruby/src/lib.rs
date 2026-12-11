@@ -18,3 +18,5 @@ pub use plugin::RubyPlugin;
 pub fn register(registry: &mut LanguageRegistry) {
     registry.register_language_plugin(Arc::new(RubyPlugin::new().expect("init RubyPlugin")));
 }
+
+mod semantics;

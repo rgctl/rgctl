@@ -223,7 +223,7 @@ Legacy daemon cache under `~/.rgctl/cache/` is obsolete; run `rgctl discover .` 
 | User Intent | CLI Command |
 |-------------|-------------|
 | Export graph | `export --export-format graphviz --export-output OUT` |
-| CPG export | `cpg export --format graphson --output cpg.json` |
+| CPG export | `cpg export --export-format graphson --export-output cpg.json` |
 | HTTP dashboard | `serve --open` |
 
 ## Natural Language → Command Routing

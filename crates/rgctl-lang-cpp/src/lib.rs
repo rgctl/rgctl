@@ -29,3 +29,5 @@ pub use plugin::CppPlugin;
 pub fn register(registry: &mut LanguageRegistry) {
     registry.register_language_plugin(Arc::new(CppPlugin::new().expect("init CppPlugin")));
 }
+
+mod semantics;

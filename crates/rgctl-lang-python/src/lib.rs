@@ -15,3 +15,5 @@ pub use plugin::PythonPlugin;
 pub fn register(registry: &mut LanguageRegistry) {
     registry.register_language_plugin(Arc::new(PythonPlugin::new().expect("init PythonPlugin")));
 }
+
+mod semantics;

@@ -365,15 +365,22 @@ impl IncrementalUpdater {
         };
 
         let base = open_columnar_mmap(base_snapshot)?;
-        let extract_paths = self.expand_extract_paths_with_col(repo_root, &base, &changes)?;
+        let initial_hints = changes.invalidation_paths();
+        let hint_refs: Vec<&str> = initial_hints.iter().map(String::as_str).collect();
+        let base_root = rgctl_graph::infer_snapshot_root_from_hints(&base, &hint_refs)?.or(
+            rgctl_graph::infer_snapshot_root_against_dir(&base, repo_root)?,
+        );
+        let extract_paths =
+            self.expand_extract_paths_with_col(repo_root, &base, &changes, base_root.as_deref())?;
         let paths_to_update: Vec<PathBuf> = extract_paths
             .iter()
             .map(|rel| resolve_path(repo_root, rel))
             .collect();
 
         let facts = Arc::new(FactsCache::load(repo_root));
-        let extractor =
-            Extractor::new(Arc::clone(&self.registry)).with_facts_cache(Arc::clone(&facts));
+        let extractor = Extractor::new(Arc::clone(&self.registry))
+            .with_repo_root(repo_root)
+            .with_facts_cache(Arc::clone(&facts));
         let spill_dir = work_root.join("spill_delta");
         if spill_dir.exists() {
             std::fs::remove_dir_all(&spill_dir)?;
@@ -393,13 +400,39 @@ impl IncrementalUpdater {
         builder.build_resolution_indexes();
         extractor.populate_pass2(&tails, &mut builder)?;
         let finished = builder.finish_spill()?;
-        let (new_nodes, new_edges) =
+        let (mut new_nodes, mut new_edges) =
             rgctl_graph::segmented_spill::materialize_sorted_graph(&finished)?;
         finished.cleanup()?;
+
+        let base_root = if base_root.is_some() {
+            base_root
+        } else {
+            let rel_hints: Vec<&str> = extract_paths
+                .iter()
+                .chain(changes.deleted.iter())
+                .map(String::as_str)
+                .collect();
+            rgctl_graph::infer_snapshot_root_from_hints(&base, &rel_hints)?
+        };
+        let base_is_relative = base_root.is_none() && base_uses_relative_paths(&base);
+        let repo_prefix = normalize_path_str(&repo_root.to_string_lossy())
+            .trim_end_matches('/')
+            .to_owned();
+        let rebase_target = if let Some(ref b_root) = base_root {
+            (b_root != &repo_prefix).then_some(b_root.as_str())
+        } else if base_is_relative && !repo_prefix.is_empty() {
+            Some("")
+        } else {
+            None
+        };
+        if let Some(target_prefix) = rebase_target {
+            rebase_delta_nodes_to_root(&mut new_nodes, &mut new_edges, &repo_prefix, target_prefix);
+        }
 
         let mut delta = build_delta_segment(
             repo_root,
             &base,
+            base_root.as_deref(),
             &extract_paths,
             &changes.deleted,
             new_nodes,
@@ -410,6 +443,7 @@ impl IncrementalUpdater {
             &mut delta,
             &tails,
             repo_root,
+            base_root.as_deref(),
             self.config.thread_count,
         )?;
         result.nodes_added = delta.new_nodes.len();
@@ -571,7 +605,7 @@ impl IncrementalUpdater {
                 }
             };
         }
-        let extract_paths = self.expand_extract_paths_with_col(repo_root, &base, &changes)?;
+        let extract_paths = self.expand_extract_paths_with_col(repo_root, &base, &changes, None)?;
 
         if let Some(files) = all_files
             && should_fallback_to_full_rebuild(extract_paths.len(), files.len())
@@ -606,8 +640,9 @@ impl IncrementalUpdater {
             .collect();
 
         let facts = Arc::new(FactsCache::load(repo_root));
-        let extractor =
-            Extractor::new(Arc::clone(&self.registry)).with_facts_cache(Arc::clone(&facts));
+        let extractor = Extractor::new(Arc::clone(&self.registry))
+            .with_repo_root(repo_root)
+            .with_facts_cache(Arc::clone(&facts));
         let spill_dir = repo_root.join(".rgctl").join("spill_delta");
         if spill_dir.exists() {
             std::fs::remove_dir_all(&spill_dir)?;
@@ -634,6 +669,7 @@ impl IncrementalUpdater {
         let mut delta = build_delta_segment(
             repo_root,
             &base,
+            None,
             &extract_paths,
             &changes.deleted,
             new_nodes,
@@ -648,6 +684,7 @@ impl IncrementalUpdater {
             &mut delta,
             &tails,
             repo_root,
+            None,
             self.config.thread_count,
         )?;
         drop(tails);
@@ -729,6 +766,12 @@ impl IncrementalUpdater {
         };
 
         let edges_before = graph.edge_count();
+        let (context_paths, mut preserved_incoming) =
+            source_import_context_paths_in_memory(repo_root, graph, &changes)?;
+        let mut extract_paths = changes.extract_paths();
+        extract_paths.extend(context_paths);
+        extract_paths.sort();
+        extract_paths.dedup();
 
         for rel in &changes.deleted {
             let removed = graph.backend_mut().remove_nodes_for_file(rel)?;
@@ -738,7 +781,6 @@ impl IncrementalUpdater {
             }
         }
 
-        let extract_paths = changes.extract_paths();
         let paths_to_update: Vec<PathBuf> = extract_paths
             .iter()
             .map(|rel| resolve_path(repo_root, rel))
@@ -759,8 +801,9 @@ impl IncrementalUpdater {
         }
 
         let facts = Arc::new(FactsCache::load(repo_root));
-        let extractor =
-            Extractor::new(Arc::clone(&self.registry)).with_facts_cache(Arc::clone(&facts));
+        let extractor = Extractor::new(Arc::clone(&self.registry))
+            .with_repo_root(repo_root)
+            .with_facts_cache(Arc::clone(&facts));
         let mut builder = GraphBuilder::new();
         builder.set_materialize_fields(Self::fields_enabled(repo_root));
         let (stream_stats, tails, _lossless_sidecars) = stream_into_graph(
@@ -779,17 +822,37 @@ impl IncrementalUpdater {
         let nodes_added = new_nodes.len();
         let edges_added = new_edges.len();
         let delta_ids: FxHashSet<Uuid> = new_nodes.iter().map(|n| n.id).collect();
+        preserved_incoming.retain(|edge| {
+            delta_ids.contains(&edge.to)
+                || (edge.edge_type == EdgeType::Overrides && delta_ids.contains(&edge.from))
+        });
 
         {
             let backend = graph.backend_mut();
             backend.insert_nodes_batch(new_nodes)?;
             backend.insert_edges_batch(new_edges)?;
         }
+        let needed_endpoints: FxHashSet<_> = preserved_incoming
+            .iter()
+            .flat_map(|edge| [edge.from, edge.to])
+            .collect();
+        let mut surviving_endpoints = FxHashSet::default();
+        graph.backend().for_each_node(|node| {
+            if needed_endpoints.contains(&node.id) {
+                surviving_endpoints.insert(node.id);
+            }
+        })?;
+        preserved_incoming.retain(|edge| {
+            surviving_endpoints.contains(&edge.from) && surviving_endpoints.contains(&edge.to)
+        });
+        let restored_edges = preserved_incoming.len();
+        graph.backend_mut().insert_edges_batch(preserved_incoming)?;
 
         result.nodes_added = nodes_added;
         let relation_edges =
             self.rebuild_relations_in_memory(graph, repo_root, &tails, &delta_ids)?;
-        result.edges_added = edges_added + relation_edges;
+        result.edges_added = edges_added + relation_edges + restored_edges;
+        result.nodes_removed += graph.backend_mut().prune_unused_include_references()?;
         result.edges_removed = edges_before.saturating_sub(graph.edge_count());
 
         let mut tracker = FileTracker::new(repo_root);
@@ -811,29 +874,36 @@ impl IncrementalUpdater {
         repo_root: &Path,
         col: &ColumnarGraphMmap,
         changes: &ChangeSet,
+        base_root: Option<&str>,
     ) -> Result<Vec<String>> {
         let mut paths = changes.extract_paths();
-        if self.config.cascade_depth == 0 {
-            return Ok(paths);
-        }
-
-        let seeds = changes.invalidation_paths();
-        let cascaded = incoming_callers_files_depth_in_repo(
-            col,
-            Some(repo_root),
-            &seeds,
-            self.config.cascade_depth,
-        )?;
+        let snapshot_root = base_root.map(Path::new).or(Some(repo_root));
+        let cascaded = if self.config.cascade_depth == 0 {
+            Vec::new()
+        } else {
+            incoming_callers_files_depth_in_repo(
+                col,
+                snapshot_root,
+                &changes.invalidation_paths(),
+                self.config.cascade_depth,
+            )?
+        };
         for c in cascaded {
-            let abs = resolve_path(repo_root, &c);
+            let candidate = base_root
+                .and_then(|br| rgctl_graph::strip_root_prefix(&c, br).map(str::to_owned))
+                .unwrap_or(c);
+            let abs = resolve_path(repo_root, &candidate);
             if abs.is_file() {
                 if let Ok(rel) = relative_path(repo_root, &abs) {
                     paths.push(rel);
                 } else {
-                    paths.push(c);
+                    paths.push(candidate);
                 }
             }
         }
+        paths.extend(source_import_context_paths(
+            repo_root, col, &paths, base_root,
+        )?);
         paths.sort();
         paths.dedup();
         Ok(paths)
@@ -860,7 +930,7 @@ impl IncrementalUpdater {
         if nodes.iter().all(|n| delta_ids.contains(&n.id)) {
             return Ok(0);
         }
-        let mut builder = CompactRelationIndexBuilder::new(repo_root, &requirements);
+        let mut builder = CompactRelationIndexBuilder::new(repo_root, None, &requirements);
         for node in &nodes {
             builder.observe_node(node, delta_ids.contains(&node.id));
         }
@@ -909,6 +979,357 @@ fn open_columnar_mmap(path: &Path) -> Result<ColumnarGraphMmap> {
     ColumnarGraphMmap::open(mmap)
 }
 
+/// File-level import context shared by mmap and legacy in-memory updates.
+/// Ownership is normalized lexically; only reached files touch the filesystem.
+struct ImportContextFiles {
+    root: PathBuf,
+    logical_root: PathBuf,
+    base_root: Option<PathBuf>,
+    files: Vec<String>,
+    by_path: FxHashMap<String, usize>,
+    by_raw: FxHashMap<String, Option<usize>>,
+    dependencies: Vec<FxHashSet<usize>>,
+}
+
+impl ImportContextFiles {
+    fn new(repo_root: &Path) -> Self {
+        Self::with_base_root(repo_root, None)
+    }
+
+    fn with_base_root(repo_root: &Path, base_root: Option<&str>) -> Self {
+        Self {
+            root: repo_root
+                .canonicalize()
+                .unwrap_or_else(|_| repo_root.to_path_buf()),
+            logical_root: repo_root.to_path_buf(),
+            base_root: base_root
+                .filter(|s| !s.is_empty())
+                .map(|s| PathBuf::from(normalize_path_str(s))),
+            files: Vec::new(),
+            by_path: FxHashMap::default(),
+            by_raw: FxHashMap::default(),
+            dependencies: Vec::new(),
+        }
+    }
+
+    fn relative_key(&self, raw: &str) -> Option<String> {
+        if raw.is_empty() || raw == "<external>" {
+            return None;
+        }
+        let normalized = normalize_path_str(raw);
+        let path = Path::new(&normalized);
+        let relative = if path.is_absolute() {
+            path.strip_prefix(&self.root)
+                .or_else(|_| path.strip_prefix(&self.logical_root))
+                .ok()
+                .or_else(|| {
+                    self.base_root
+                        .as_deref()
+                        .and_then(|br| path.strip_prefix(br).ok())
+                })?
+        } else {
+            path
+        };
+        let mut key = PathBuf::new();
+        for component in relative.components() {
+            match component {
+                std::path::Component::Normal(part) => key.push(part),
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir if key.pop() => {}
+                _ => return None,
+            }
+        }
+        (!key.as_os_str().is_empty()).then(|| normalize_path_str(&key.to_string_lossy()))
+    }
+
+    fn intern(&mut self, raw: &str) -> Option<usize> {
+        if let Some(&file) = self.by_raw.get(raw) {
+            return file;
+        }
+        let file = self.relative_key(raw).map(|key| {
+            if let Some(&file) = self.by_path.get(&key) {
+                return file;
+            }
+            let file = self.files.len();
+            self.by_path.insert(key.clone(), file);
+            self.files.push(key);
+            self.dependencies.push(FxHashSet::default());
+            file
+        });
+        self.by_raw.insert(raw.to_owned(), file);
+        file
+    }
+
+    fn link(&mut self, source: Option<usize>, target: Option<usize>) {
+        if let (Some(source), Some(target)) = (source, target)
+            && source != target
+        {
+            self.dependencies[source].insert(target);
+        }
+    }
+
+    fn reachable_paths(&self, seeds: &[String]) -> Vec<String> {
+        let mut pending: Vec<_> = seeds
+            .iter()
+            .filter_map(|seed| {
+                self.relative_key(seed)
+                    .and_then(|key| self.by_path.get(&key).copied())
+            })
+            .collect();
+        let mut visited = vec![false; self.files.len()];
+        let mut paths = Vec::new();
+        while let Some(file) = pending.pop() {
+            if std::mem::replace(&mut visited[file], true) {
+                continue;
+            }
+            let Ok(physical) = self.root.join(&self.files[file]).canonicalize() else {
+                continue;
+            };
+            if !physical.starts_with(&self.root) || !physical.is_file() {
+                continue;
+            }
+            paths.push(self.files[file].clone());
+            pending.extend(self.dependencies[file].iter().copied());
+        }
+        // Newly resolvable imports have no prior proven dependency; never guess
+        // their ownership from unrelated declaration basenames.
+        paths.sort();
+        paths
+    }
+}
+
+/// Traverse CSR `Uses` edges from `Import` rows starting only at `seeds`
+/// without scanning every edge in the base snapshot (`PRACTICES.md` P5, P8).
+fn source_import_context_paths(
+    repo_root: &Path,
+    base: &ColumnarGraphMmap,
+    seeds: &[String],
+    base_root: Option<&str>,
+) -> Result<Vec<String>> {
+    if seeds.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut context = ImportContextFiles::with_base_root(repo_root, base_root);
+    if let Some(csr) = base.csr() {
+        let mut imports_by_file: FxHashMap<usize, Vec<u32>> = FxHashMap::default();
+        for row in 0..base.node_count() {
+            if base.node_type_at(row)? != NodeType::Import {
+                continue;
+            }
+            if let Some(raw) = base.node_file_path_str(row)?
+                && let Some(file_idx) = context.intern(raw)
+            {
+                imports_by_file
+                    .entry(file_idx)
+                    .or_default()
+                    .push(row as u32);
+            }
+        }
+        let mut pending: Vec<usize> = seeds
+            .iter()
+            .filter_map(|seed| {
+                context
+                    .relative_key(seed)
+                    .and_then(|key| context.by_path.get(&key).copied())
+            })
+            .collect();
+        let mut visited: FxHashSet<usize> = FxHashSet::default();
+        let mut paths = Vec::new();
+        const MAX_CONTEXT_FILES: usize = 65_536;
+        while let Some(file_idx) = pending.pop() {
+            if paths.len() >= MAX_CONTEXT_FILES || !visited.insert(file_idx) {
+                continue;
+            }
+            let Ok(physical) = context.root.join(&context.files[file_idx]).canonicalize() else {
+                continue;
+            };
+            if !physical.starts_with(&context.root) || !physical.is_file() {
+                continue;
+            }
+            paths.push(context.files[file_idx].clone());
+            if let Some(import_rows) = imports_by_file.get(&file_idx) {
+                for &row in import_rows {
+                    for &to_row in csr.out_neighbors_of_type(row, EdgeType::Uses) {
+                        if let Some(raw) = base.node_file_path_str(to_row as usize)?
+                            && let Some(target_idx) = context.intern(raw)
+                            && target_idx != file_idx
+                            && !visited.contains(&target_idx)
+                        {
+                            pending.push(target_idx);
+                        }
+                    }
+                }
+            }
+        }
+        paths.sort();
+        return Ok(paths);
+    }
+    let mut owners = vec![None; base.node_count()];
+    let mut imports = vec![false; base.node_count()];
+    for row in 0..base.node_count() {
+        if let Some(raw) = base.node_file_path_str(row)? {
+            owners[row] = context.intern(raw);
+            imports[row] = base.node_type_at(row)? == NodeType::Import;
+        }
+    }
+    base.for_each_edge_indexed(|from, to, kind| {
+        if kind == EdgeType::Uses && imports[from as usize] {
+            context.link(owners[from as usize], owners[to as usize]);
+        }
+        Ok(())
+    })?;
+    Ok(context.reachable_paths(seeds))
+}
+
+/// The legacy backend is already materialized: borrow its rows without cloning.
+fn source_import_context_paths_in_memory(
+    repo_root: &Path,
+    graph: &CodeGraph,
+    changes: &ChangeSet,
+) -> Result<(Vec<String>, Vec<Edge>)> {
+    let mut context = ImportContextFiles::new(repo_root);
+    let mut owners = FxHashMap::default();
+    graph.backend().for_each_node(|node| {
+        if let Some(raw) = node.file_path.as_deref() {
+            owners.insert(
+                node.id,
+                (context.intern(raw), node.node_type == NodeType::Import),
+            );
+        }
+    })?;
+    graph.backend().for_each_edge(|edge| {
+        if edge.edge_type == EdgeType::Uses
+            && let Some(&(source, true)) = owners.get(&edge.from)
+        {
+            context.link(source, owners.get(&edge.to).and_then(|&(file, _)| file));
+        }
+    })?;
+    let paths = context.reachable_paths(&changes.extract_paths());
+    let selected: FxHashSet<_> = paths
+        .iter()
+        .filter_map(|path| context.by_path.get(path).copied())
+        .collect();
+    let original: FxHashSet<_> = changes
+        .invalidation_paths()
+        .iter()
+        .filter_map(|path| {
+            context
+                .relative_key(path)
+                .and_then(|key| context.by_path.get(&key).copied())
+        })
+        .collect();
+    let mut preserved = Vec::new();
+    graph.backend().for_each_edge(|edge| {
+        if let (Some(&(Some(source), _)), Some(&(Some(target), _))) =
+            (owners.get(&edge.from), owners.get(&edge.to))
+            && ((!selected.contains(&source)
+                && !original.contains(&source)
+                && selected.contains(&target)
+                && !original.contains(&target))
+                || (edge.edge_type == EdgeType::Overrides
+                    && selected.contains(&source)
+                    && !original.contains(&source)
+                    && !selected.contains(&target)
+                    && !original.contains(&target)))
+        {
+            preserved.push(edge.clone());
+        }
+    })?;
+    Ok((paths, preserved))
+}
+
+fn base_uses_relative_paths(base: &ColumnarGraphMmap) -> bool {
+    let limit = base.node_count().min(64);
+    for idx in 0..limit {
+        if let Ok(Some(fp)) = base.node_file_path_str(idx)
+            && !fp.is_empty()
+            && fp != "<external>"
+        {
+            let norm = rgctl_graph::normalize_path_str(fp);
+            let s = norm.as_ref();
+            let is_abs = s.starts_with('/')
+                || (s.len() >= 3
+                    && s.as_bytes()[0].is_ascii_alphabetic()
+                    && s.as_bytes()[1] == b':'
+                    && s.as_bytes()[2] == b'/');
+            return !is_abs;
+        }
+    }
+    false
+}
+
+fn rebase_path_prefix(raw: &str, from_prefix: &str, to_prefix: &str) -> Option<String> {
+    let norm = rgctl_graph::normalize_path_str(raw);
+    let rel = rgctl_graph::strip_root_prefix(norm.as_ref(), from_prefix)?;
+    if to_prefix.is_empty() {
+        Some(rel.to_owned())
+    } else {
+        Some(format!("{}/{rel}", to_prefix.trim_end_matches('/')))
+    }
+}
+
+/// Align freshly extracted delta nodes/edges onto a foreign base snapshot's checkout root prefix
+/// so deterministic UUIDs and `StableNodeKey`s match across detached worktrees and `GraphCompactor`
+/// preserves incoming edges from untouched base callers (#301).
+fn rebase_delta_nodes_to_root(
+    new_nodes: &mut [Node],
+    new_edges: &mut [Edge],
+    from_prefix: &str,
+    to_prefix: &str,
+) {
+    if from_prefix.is_empty() || from_prefix == to_prefix {
+        return;
+    }
+    let mut id_remap: FxHashMap<Uuid, Uuid> = FxHashMap::default();
+    for node in new_nodes.iter_mut() {
+        let mut changed = false;
+        if let Some(fp) = node.file_path.as_deref()
+            && fp != "<external>"
+            && let Some(rebased) = rebase_path_prefix(fp, from_prefix, to_prefix)
+        {
+            node.file_path = Some(rebased.into());
+            changed = true;
+        }
+        if node.node_type == NodeType::File
+            && let Some(rebased) = rebase_path_prefix(node.name.as_str(), from_prefix, to_prefix)
+        {
+            node.name = rebased.into();
+            changed = true;
+        }
+        if let Some(qn) = node.qualified_name.as_deref()
+            && let Some(rebased) = rebase_path_prefix(qn, from_prefix, to_prefix)
+        {
+            node.qualified_name = Some(rebased.into());
+            changed = true;
+        }
+        if changed && node.file_path.is_some() {
+            let old_id = node.id;
+            let new_id = rgctl_graph::deterministic_node_id_with_discriminator(
+                node.file_path.as_deref(),
+                node.name.as_ref(),
+                node.node_type,
+                node.qualified_name.as_deref(),
+                node.identity_discriminator(),
+            );
+            if new_id != old_id {
+                node.id = new_id;
+                id_remap.insert(old_id, new_id);
+            }
+        }
+    }
+    if id_remap.is_empty() {
+        return;
+    }
+    for edge in new_edges.iter_mut() {
+        if let Some(&mapped) = id_remap.get(&edge.from) {
+            edge.from = mapped;
+        }
+        if let Some(&mapped) = id_remap.get(&edge.to) {
+            edge.to = mapped;
+        }
+    }
+}
+
 fn base_uses_foreign_or_relative_paths(base: &ColumnarGraphMmap, repo_prefix: &str) -> bool {
     let limit = base.node_count().min(64);
     for idx in 0..limit {
@@ -937,6 +1358,7 @@ fn base_uses_foreign_or_relative_paths(base: &ColumnarGraphMmap, repo_prefix: &s
 fn build_delta_segment(
     repo_root: &Path,
     base: &ColumnarGraphMmap,
+    base_root: Option<&str>,
     extract_paths: &[String],
     deleted_paths: &[String],
     new_nodes: Vec<Node>,
@@ -944,13 +1366,20 @@ fn build_delta_segment(
 ) -> DeltaSegment {
     let repo_prefix = normalize_path_str(&repo_root.to_string_lossy());
     let repo_prefix = repo_prefix.trim_end_matches('/');
-    let include_root_basenames = base_uses_foreign_or_relative_paths(base, repo_prefix);
+    let include_root_basenames =
+        base_root.is_none() && base_uses_foreign_or_relative_paths(base, repo_prefix);
 
     let mut delta = DeltaSegment::new();
     for rel in extract_paths.iter().chain(deleted_paths.iter()) {
         let norm_rel = normalize_path_str(rel);
         let abs = resolve_path(repo_root, &norm_rel);
         delta.invalidate_file(abs.to_string_lossy());
+        if let Some(br) = base_root
+            && !br.is_empty()
+        {
+            let trimmed = norm_rel.trim_start_matches('/');
+            delta.invalidate_file(format!("{br}/{trimmed}"));
+        }
         if norm_rel.contains('/') || include_root_basenames {
             delta.invalidate_file(&norm_rel);
         }
@@ -1089,6 +1518,7 @@ struct CompactRelationIndex {
 
 struct CompactRelationIndexBuilder<'a> {
     repo_prefix: String,
+    base_prefix: Option<String>,
     req: &'a TailResolutionRequirements<'a>,
     matched: Vec<PendingMatchedNode>,
     type_names: FxHashMap<Uuid, SharedStr>,
@@ -1096,12 +1526,20 @@ struct CompactRelationIndexBuilder<'a> {
 }
 
 impl<'a> CompactRelationIndexBuilder<'a> {
-    fn new(repo_root: &Path, req: &'a TailResolutionRequirements<'a>) -> Self {
+    fn new(
+        repo_root: &Path,
+        base_root: Option<&str>,
+        req: &'a TailResolutionRequirements<'a>,
+    ) -> Self {
         let repo_prefix = normalize_path_str(&repo_root.to_string_lossy())
             .trim_end_matches('/')
             .to_owned();
+        let base_prefix = base_root
+            .map(|r| normalize_path_str(r).trim_end_matches('/').to_owned())
+            .filter(|r| !r.is_empty() && r != &repo_prefix);
         Self {
             repo_prefix,
+            base_prefix,
             req,
             matched: Vec::new(),
             type_names: FxHashMap::default(),
@@ -1112,13 +1550,13 @@ impl<'a> CompactRelationIndexBuilder<'a> {
     fn canonical_rel_path(&self, raw: &str) -> SharedStr {
         let norm = rgctl_graph::normalize_path_str(raw);
         let s = norm.as_ref();
-        if !self.repo_prefix.is_empty()
-            && let Some(rest) = s.strip_prefix(self.repo_prefix.as_str())
+        if let Some(rel) = rgctl_graph::strip_root_prefix(s, &self.repo_prefix) {
+            return SharedStr::from(rel);
+        }
+        if let Some(ref bp) = self.base_prefix
+            && let Some(rel) = rgctl_graph::strip_root_prefix(s, bp)
         {
-            let trimmed = rest.trim_start_matches('/');
-            if !trimmed.is_empty() {
-                return SharedStr::from(trimmed);
-            }
+            return SharedStr::from(rel);
         }
         SharedStr::from(s.trim_start_matches("./"))
     }
@@ -1368,29 +1806,6 @@ fn push_candidate_deduped(bucket: &mut SmallVec<[CandidateSym; 2]>, cand: &Candi
 }
 
 impl CompactRelationIndex {
-    #[cfg(test)]
-    fn from_nodes_for_test(nodes: &[Node]) -> Self {
-        let mut tokens = FxHashSet::default();
-        for n in nodes {
-            tokens.insert(n.name.as_str());
-            if let Some(qn) = n.qualified_name.as_deref() {
-                tokens.insert(qn);
-            }
-        }
-        let req = TailResolutionRequirements {
-            tokens,
-            has_empty_method_probe: true,
-            need_inheritance: true,
-            need_member_methods: true,
-            need_param_identity: true,
-        };
-        let mut builder = CompactRelationIndexBuilder::new(Path::new(""), &req);
-        for n in nodes {
-            builder.observe_node(n, true);
-        }
-        builder.finish()
-    }
-
     #[inline]
     fn record_inheritance_edge(&mut self, from: Uuid, to: Uuid, edge_type: EdgeType) {
         if matches!(
@@ -1581,6 +1996,13 @@ fn resolve_tails_against_index(
             .unwrap_or_else(|_| normalize_path_str(&tail.path.to_string_lossy()));
         let mut batch = Vec::with_capacity(tail.relations.len());
         for relation in &tail.relations {
+            // Source-import destinations were selected by GraphBuilder using
+            // the written module and binding. This compact legacy index has
+            // no import context: a same-named kept declaration is not an
+            // alternate target, including for unresolved imported bindings.
+            if relation.import_call.is_some() {
+                continue;
+            }
             let callable = relation.relation_type == rgctl_plugin_api::RelationType::Calls;
             let from_id = index.resolve_symbol(
                 &relation.from,
@@ -1623,6 +2045,7 @@ fn resolve_cross_file_edges_from_tails(
     delta: &mut DeltaSegment,
     tails: &[ExtractionTail],
     repo_root: &Path,
+    base_root: Option<&str>,
     thread_count: Option<usize>,
 ) -> Result<()> {
     if tails.is_empty() {
@@ -1633,7 +2056,7 @@ fn resolve_cross_file_edges_from_tails(
         return Ok(());
     }
 
-    let mut builder = CompactRelationIndexBuilder::new(repo_root, &requirements);
+    let mut builder = CompactRelationIndexBuilder::new(repo_root, base_root, &requirements);
     let base_count = base.node_count();
     let mut kept_base_count = 0usize;
     let mut kept_base_ids: FxHashSet<Uuid> = FxHashSet::default();
@@ -1763,416 +2186,5 @@ fn relation_type_to_edge(relation_type: rgctl_plugin_api::RelationType) -> EdgeT
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::facts_key_for;
-    use rgctl_graph::schema::NodeType;
-    use std::fs;
-    use tempfile::TempDir;
-
-    #[test]
-    fn resolve_symbol_rejects_ambiguous_bare_names() {
-        let a = Node::new(NodeType::Function, "sibling_fn").with_file_path("a.rs");
-        let b = Node::new(NodeType::Function, "sibling_fn").with_file_path("b.rs");
-        let helper = Node::new(NodeType::Function, "helper").with_file_path("a.rs");
-        let index = CompactRelationIndex::from_nodes_for_test(&[a.clone(), b, helper.clone()]);
-        assert_eq!(
-            index.resolve_symbol("sibling_fn", "a.rs", true, None),
-            Some(a.id)
-        );
-        assert_eq!(index.resolve_symbol("sibling_fn", "c.rs", true, None), None);
-        assert_eq!(
-            index.resolve_symbol("helper", "missing.rs", true, None),
-            Some(helper.id)
-        );
-    }
-
-    #[test]
-    fn relation_rebuild_preserves_kinds_and_rejects_ambiguous_overloads() {
-        let field = Node::new(NodeType::Variable, "value").with_file_path("box.js");
-        let method = Node::new(NodeType::Function, "value").with_file_path("box.js");
-        let index = CompactRelationIndex::from_nodes_for_test(&[field.clone(), method.clone()]);
-        assert_eq!(
-            index.resolve_symbol("value", "box.js", true, None),
-            Some(method.id)
-        );
-        assert_eq!(index.resolve_symbol("value", "box.js", false, None), None);
-
-        let overload = method.clone().with_identity_discriminator("(int)");
-        let overloaded_index =
-            CompactRelationIndex::from_nodes_for_test(&[field, method, overload.clone()]);
-        assert_eq!(
-            overloaded_index.resolve_symbol("value", "box.js", true, None),
-            None
-        );
-        assert_eq!(
-            overloaded_index.resolve_symbol("value", "box.js", true, Some("(int)")),
-            Some(overload.id)
-        );
-    }
-
-    #[test]
-    fn global_bucket_caps_thousands_of_duplicate_names_to_single_ambiguous_slot() {
-        let mut nodes: Vec<Node> = (0..1_000)
-            .map(|i| Node::new(NodeType::Function, "new").with_file_path(format!("f{i}.rs")))
-            .collect();
-        let distinct_overload = Node::new(NodeType::Function, "new")
-            .with_file_path("overloaded.java")
-            .with_identity_discriminator("(int)");
-        let overload_id = distinct_overload.id;
-        nodes.push(distinct_overload);
-
-        let index = CompactRelationIndex::from_nodes_for_test(&nodes);
-        let bucket = index.global.get("new").expect("new bucket");
-        assert_eq!(
-            bucket.len(),
-            2,
-            "1000 non-overloaded `new` callables + 1 `(int)` overload must compress to 2 slots"
-        );
-        assert_eq!(index.resolve_symbol("new", "caller.rs", true, None), None);
-        assert_eq!(
-            index.resolve_symbol("new", "caller.rs", true, Some("(int)")),
-            Some(overload_id)
-        );
-    }
-
-    #[test]
-    fn test_incremental_update() {
-        let temp = TempDir::new().unwrap();
-        let root = temp.path();
-        let main = root.join("src/main.rs");
-        fs::create_dir_all(main.parent().unwrap()).unwrap();
-        fs::write(&main, "fn main() {}\n").unwrap();
-
-        let pipeline = ProcessingPipeline::new(Arc::new(rgctl_languages::default_registry()));
-        let (mut graph, _) = pipeline.process_repository(root).unwrap();
-        let initial_count = graph.node_count();
-
-        let mut tracker = FileTracker::new(root);
-        let files = vec![main.clone()];
-        tracker.index_files(&files, &graph).unwrap();
-        tracker.save().unwrap();
-        graph.save_to_repo(root).unwrap();
-        graph.save_snapshot(root).unwrap();
-
-        fs::write(&main, "fn main() { helper(); }\nfn helper() {}\n").unwrap();
-
-        let updater = IncrementalUpdater::new(Arc::new(rgctl_languages::default_registry()));
-        let result = updater.update(&mut graph, root).unwrap();
-
-        assert!(result.files_changed >= 1 || result.nodes_added > 0);
-        let delta = (graph.node_count() as i32 - initial_count as i32).unsigned_abs();
-        assert!(delta < 10, "node count delta too large: {delta}");
-    }
-
-    #[test]
-    fn test_force_rebuild() {
-        let temp = TempDir::new().unwrap();
-        let root = temp.path();
-        fs::write(root.join("lib.rs"), "fn alpha() {}\n").unwrap();
-
-        let registry = Arc::new(rgctl_languages::default_registry());
-        let pipeline = ProcessingPipeline::new(Arc::clone(&registry));
-        let (mut graph, _) = pipeline.process_repository(root).unwrap();
-
-        fs::write(root.join("lib.rs"), "fn beta() {}\n").unwrap();
-
-        let updater = IncrementalUpdater::with_options(
-            registry,
-            UpdateOptions {
-                force: true,
-                show_progress: false,
-                ..Default::default()
-            },
-        );
-        let result = updater.update(&mut graph, root).unwrap();
-        assert!(result.nodes_added > 0);
-
-        let functions = graph.find_by_type(NodeType::Function).unwrap();
-        assert!(functions.iter().any(|n| n.name == "beta"));
-    }
-
-    #[test]
-    fn callee_rename_cascades_to_caller_file() {
-        let temp = TempDir::new().unwrap();
-        let root = temp.path();
-        fs::create_dir_all(root.join("src")).unwrap();
-        fs::write(
-            root.join("src/main.rs"),
-            "mod auth;\nfn main() { auth::login(); }\n",
-        )
-        .unwrap();
-        fs::write(root.join("src/auth.rs"), "pub fn login() {}\n").unwrap();
-
-        let registry = Arc::new(rgctl_languages::default_registry());
-        let pipeline = ProcessingPipeline::new(Arc::clone(&registry));
-        let (mut graph, _) = pipeline.process_repository(root).unwrap();
-
-        let mut tracker = FileTracker::new(root);
-        tracker
-            .index_files(
-                &[root.join("src/main.rs"), root.join("src/auth.rs")],
-                &graph,
-            )
-            .unwrap();
-        tracker.save().unwrap();
-        graph.save_to_repo(root).unwrap();
-        graph.save_snapshot(root).unwrap();
-
-        fs::write(root.join("src/auth.rs"), "pub fn authenticate() {}\n").unwrap();
-        fs::write(
-            root.join("src/main.rs"),
-            "mod auth;\nfn main() { auth::authenticate(); }\n",
-        )
-        .unwrap();
-
-        let updater = IncrementalUpdater::with_options(
-            registry,
-            UpdateOptions {
-                cascade_depth: 1,
-                show_progress: false,
-                ..Default::default()
-            },
-        );
-        updater
-            .update_files(&mut graph, root, &["src/auth.rs".into()])
-            .unwrap();
-
-        let functions = graph.find_by_type(NodeType::Function).unwrap();
-        assert!(
-            !functions.iter().any(|n| &*n.name == "login"),
-            "renamed callee `login` must be dropped from src/auth.rs"
-        );
-        assert!(
-            functions.iter().any(|n| &*n.name == "main"),
-            "expected main after cascade; got {:?}",
-            functions
-                .iter()
-                .map(|n| (&*n.name, n.file_path.clone()))
-                .collect::<Vec<_>>()
-        );
-        let authenticate_id = functions
-            .iter()
-            .find(|n| &*n.name == "authenticate")
-            .map(|n| n.id)
-            .expect("authenticate");
-
-        let main_id = functions
-            .iter()
-            .find(|n| &*n.name == "main")
-            .map(|n| n.id)
-            .expect("main");
-
-        assert!(
-            graph
-                .backend()
-                .has_edge(main_id, authenticate_id, EdgeType::Calls),
-            "cascade should re-extract main.rs and rebuild main→authenticate"
-        );
-    }
-
-    #[test]
-    fn facts_cache_warm_hit_skips_reparse() {
-        let temp = TempDir::new().unwrap();
-        let root = temp.path();
-        fs::create_dir_all(root.join("src")).unwrap();
-        let path = root.join("src/lib.rs");
-        fs::write(&path, "pub fn alpha() {}\n").unwrap();
-        let source = fs::read(&path).unwrap();
-
-        let registry = Arc::new(rgctl_languages::default_registry());
-        let facts = Arc::new(FactsCache::new());
-        let extractor = Extractor::new(Arc::clone(&registry)).with_facts_cache(Arc::clone(&facts));
-
-        let first = extractor
-            .extract_file_with_source(&path, source.clone())
-            .unwrap();
-        assert_eq!(facts.miss_count(), 1);
-        assert_eq!(facts.hit_count(), 0);
-        assert!(!first.symbols.is_empty());
-
-        facts.save(root).unwrap();
-        assert!(FactsCache::path_for(root).is_file());
-
-        let reloaded = Arc::new(FactsCache::load(root));
-        let extractor2 =
-            Extractor::new(Arc::clone(&registry)).with_facts_cache(Arc::clone(&reloaded));
-        let second = extractor2.extract_file_with_source(&path, source).unwrap();
-        assert_eq!(reloaded.hit_count(), 1);
-        assert_eq!(reloaded.miss_count(), 0);
-        assert_eq!(first.symbols.len(), second.symbols.len());
-        assert_eq!(first.symbols[0].name, second.symbols[0].name);
-
-        let plugin = registry.get_plugin_for_file(&path).unwrap();
-        let key = facts_key_for(plugin.as_ref(), fs::read(&path).unwrap().as_slice());
-        assert!(reloaded.get(&key).is_some());
-    }
-
-    #[test]
-    fn compact_leaves_prior_snapshot_when_tmp_orphan() {
-        let temp = TempDir::new().unwrap();
-        let root = temp.path();
-        fs::create_dir_all(root.join("src")).unwrap();
-        fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
-
-        let registry = Arc::new(rgctl_languages::default_registry());
-        let pipeline = ProcessingPipeline::new(Arc::clone(&registry));
-        let (graph, _) = pipeline.process_repository(root).unwrap();
-        let mut tracker = FileTracker::new(root);
-        tracker
-            .index_files(&[root.join("src/main.rs")], &graph)
-            .unwrap();
-        tracker.save().unwrap();
-        graph.save_to_repo(root).unwrap();
-        graph.save_snapshot(root).unwrap();
-
-        let snapshot = MmappedGraphSnapshot::default_path(root);
-        let before = fs::read(&snapshot).unwrap();
-        let nodes_before = graph.node_count();
-
-        // Simulate crash mid-compact: orphan .tmp without replacing the live snapshot.
-        let tmp = snapshot.with_extension("bin.tmp");
-        fs::write(&tmp, b"truncated-compact").unwrap();
-        assert_eq!(fs::read(&snapshot).unwrap(), before);
-        assert_eq!(
-            CodeGraph::open_snapshot(&snapshot).unwrap().node_count(),
-            nodes_before,
-            "live snapshot must remain readable after orphan tmp"
-        );
-        let _ = fs::remove_file(&tmp);
-    }
-
-    #[test]
-    fn single_file_edit_cleans_stale_call_edge() {
-        let temp = TempDir::new().unwrap();
-        let root = temp.path();
-        fs::create_dir_all(root.join("src")).unwrap();
-        fs::write(
-            root.join("src/main.rs"),
-            "mod util;\nfn main() { util::old_helper(); }\n",
-        )
-        .unwrap();
-        fs::write(root.join("src/util.rs"), "pub fn old_helper() {}\n").unwrap();
-
-        let registry = Arc::new(rgctl_languages::default_registry());
-        let pipeline = ProcessingPipeline::new(Arc::clone(&registry));
-        let (mut graph, _) = pipeline.process_repository(root).unwrap();
-        let mut tracker = FileTracker::new(root);
-        tracker
-            .index_files(
-                &[root.join("src/main.rs"), root.join("src/util.rs")],
-                &graph,
-            )
-            .unwrap();
-        tracker.save().unwrap();
-        graph.save_to_repo(root).unwrap();
-        graph.save_snapshot(root).unwrap();
-
-        let functions_before = graph.find_by_type(NodeType::Function).unwrap();
-        let old_id = functions_before
-            .iter()
-            .find(|n| &*n.name == "old_helper")
-            .map(|n| n.id)
-            .expect("old_helper before edit");
-        let main_id = functions_before
-            .iter()
-            .find(|n| &*n.name == "main")
-            .map(|n| n.id)
-            .expect("main");
-        assert!(
-            graph.backend().has_edge(main_id, old_id, EdgeType::Calls),
-            "precondition: main→old_helper"
-        );
-
-        fs::write(root.join("src/util.rs"), "pub fn new_helper() {}\n").unwrap();
-        fs::write(
-            root.join("src/main.rs"),
-            "mod util;\nfn main() { util::new_helper(); }\n",
-        )
-        .unwrap();
-
-        let updater = IncrementalUpdater::with_options(
-            Arc::clone(&registry),
-            UpdateOptions {
-                cascade_depth: 1,
-                show_progress: false,
-                ..Default::default()
-            },
-        );
-        updater
-            .update_files(
-                &mut graph,
-                root,
-                &["src/util.rs".into(), "src/main.rs".into()],
-            )
-            .unwrap();
-
-        let functions = graph.find_by_type(NodeType::Function).unwrap();
-        assert!(
-            functions.iter().any(|n| &*n.name == "new_helper"),
-            "expected new_helper"
-        );
-        assert!(
-            !functions.iter().any(|n| &*n.name == "old_helper"),
-            "old_helper must be dropped on compact"
-        );
-        let main_id = functions.iter().find(|n| &*n.name == "main").unwrap().id;
-        let new_id = functions
-            .iter()
-            .find(|n| &*n.name == "new_helper")
-            .unwrap()
-            .id;
-        assert!(
-            graph.backend().has_edge(main_id, new_id, EdgeType::Calls),
-            "main→new_helper call edge required after edit"
-        );
-        assert!(
-            !graph.backend().has_edge(main_id, old_id, EdgeType::Calls),
-            "stale main→old_helper edge must be cleaned up"
-        );
-    }
-
-    #[test]
-    fn compact_update_invalidates_digest_sidecars() {
-        let temp = TempDir::new().unwrap();
-        let root = temp.path();
-        let main = root.join("src/main.rs");
-        fs::create_dir_all(main.parent().unwrap()).unwrap();
-        fs::write(&main, "fn main() {}\n").unwrap();
-
-        let registry = Arc::new(rgctl_languages::default_registry());
-        let pipeline = ProcessingPipeline::new(Arc::clone(&registry));
-        let (mut graph, _) = pipeline.process_repository(root).unwrap();
-
-        let mut tracker = FileTracker::new(root);
-        tracker.index_files(&[main.clone()], &graph).unwrap();
-        tracker.save().unwrap();
-        graph.save_to_repo(root).unwrap();
-        graph.save_snapshot(root).unwrap();
-
-        let blast = BlastEngineSnapshot::default_path(root);
-        let macro_idx = MacroCallIndex::default_path(root);
-        let analysis = root.join(".rgctl").join("analysis_results.bin");
-        fs::create_dir_all(blast.parent().unwrap()).unwrap();
-        fs::write(&blast, b"stale").unwrap();
-        fs::write(&macro_idx, b"stale").unwrap();
-        fs::write(&analysis, b"stale").unwrap();
-
-        fs::write(&main, "fn main() { helper(); }\nfn helper() {}\n").unwrap();
-        let updater = IncrementalUpdater::new(registry);
-        updater.update(&mut graph, root).unwrap();
-
-        assert!(
-            !blast.exists(),
-            "blast sidecar should be removed after compact"
-        );
-        assert!(
-            !macro_idx.exists(),
-            "macro index should be removed after compact"
-        );
-        assert!(
-            !analysis.exists(),
-            "analysis_results should be removed after compact"
-        );
-    }
-}
+#[path = "tests/updater_tests.rs"]
+mod tests;
