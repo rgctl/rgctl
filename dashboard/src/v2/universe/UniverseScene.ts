@@ -769,7 +769,7 @@ export class UniverseScene {
     this.drill = { group, subjectId, cameraBefore, instanced, slots, members: members.map((m, instance) => ({
       index: m.index,
       name: m.name ?? `node ${m.index}`,
-      nodeTypeName: m.nodeTypeName ?? "node",
+      nodeTypeName: m.nodeTypeName ?? "",
       filePath: m.filePath ?? null,
       // Its slot in the InstancedMesh, so a mark can address it from anywhere — a scene click and a row in
       // the level's list both end up here.
@@ -1243,7 +1243,7 @@ export class UniverseScene {
           kind: "package",
           title: member.entry.name,
           lines: [
-            `${member.entry.nodeTypeName}${member.entry.filePath ? ` · ${member.entry.filePath}` : ""}`,
+            `${member.entry.nodeTypeName || "node"}${member.entry.filePath ? ` · ${member.entry.filePath}` : ""}`,
             "click for its name · double-click to open it in Understand",
           ],
         });

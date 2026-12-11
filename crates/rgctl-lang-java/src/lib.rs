@@ -14,3 +14,5 @@ pub use plugin::JavaPlugin;
 pub fn register(registry: &mut LanguageRegistry) {
     registry.register_language_plugin(Arc::new(JavaPlugin::new().expect("init JavaPlugin")));
 }
+
+mod semantics;

@@ -2,13 +2,15 @@
 
 use crate::schema::EdgeType;
 use crate::snapshot::SnapshotNodeStore;
-use crate::stable_key::{NodeRowRef, StableNodeKey, node_row_ref, stable_key_from_row};
+use crate::stable_key::{
+    NodeRowRef, StableNodeKey, infer_pair_root_prefixes, node_row_ref,
+    stable_key_from_row_with_roots,
+};
 use rayon::prelude::*;
 use rgctl_error::{Error, Result};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
-use uuid::Uuid;
 
 const NODE_INDEX_SHARDS: usize = 16;
 
@@ -143,6 +145,9 @@ impl DiffSink for NoopDiffSink {
 }
 
 /// Structural diff between two snapshots (columnar v2 required).
+///
+/// Automatically detects mismatched checkout/worktree root prefixes between `base` and `head`
+/// so snapshots built in different worktrees produce matching [`StableNodeKey`]s.
 pub fn diff_snapshots(
     base: &SnapshotNodeStore,
     head: &SnapshotNodeStore,
@@ -154,9 +159,30 @@ pub fn diff_snapshots(
 
     let base_col = require_columnar(base)?;
     let head_col = require_columnar(head)?;
+    let (base_roots, head_roots) = infer_pair_root_prefixes(base_col, head_col)?;
+    let base_refs: Vec<&str> = base_roots.iter().map(String::as_str).collect();
+    let head_refs: Vec<&str> = head_roots.iter().map(String::as_str).collect();
+    diff_snapshots_with_roots(base, head, &base_refs, &head_refs, sink)
+}
 
-    let head_index = build_node_index_parallel(head_col)?;
-    let base_index = build_node_index_sequential(base_col)?;
+/// Structural diff between two snapshots with explicit checkout/worktree root prefixes to strip
+/// when computing [`StableNodeKey`]s on each side.
+pub fn diff_snapshots_with_roots(
+    base: &SnapshotNodeStore,
+    head: &SnapshotNodeStore,
+    base_roots: &[&str],
+    head_roots: &[&str],
+    sink: &mut dyn DiffSink,
+) -> Result<DiffStats> {
+    if base.content_digest()? == head.content_digest()? {
+        return Ok(DiffStats::default());
+    }
+
+    let base_col = require_columnar(base)?;
+    let head_col = require_columnar(head)?;
+
+    let head_index = build_node_index_parallel(head_col, head_roots)?;
+    let base_index = build_node_index_sequential(base_col, base_roots)?;
 
     let mut stats = DiffStats::default();
     diff_nodes(&base_index, &head_index, sink, &mut stats)?;
@@ -181,10 +207,11 @@ fn require_columnar(
 
 fn build_node_index_sequential(
     col: &crate::columnar_snapshot::ColumnarGraphMmap,
+    root_prefixes: &[&str],
 ) -> Result<HashMap<StableNodeKey, NodeRowRef>> {
     let mut map = HashMap::with_capacity(col.node_count());
     for idx in 0..col.node_count() {
-        let key = stable_key_from_row(col, idx)?;
+        let key = stable_key_from_row_with_roots(col, idx, root_prefixes)?;
         let row_ref = node_row_ref(col, idx)?;
         map.insert(key, row_ref);
     }
@@ -193,6 +220,7 @@ fn build_node_index_sequential(
 
 fn build_node_index_parallel(
     col: &crate::columnar_snapshot::ColumnarGraphMmap,
+    root_prefixes: &[&str],
 ) -> Result<HashMap<StableNodeKey, NodeRowRef>> {
     let count = col.node_count();
     let shard_cap = count / NODE_INDEX_SHARDS + 64;
@@ -201,7 +229,7 @@ fn build_node_index_parallel(
         .map(|shard| {
             let mut map = HashMap::with_capacity(shard_cap);
             for idx in (shard..count).step_by(NODE_INDEX_SHARDS) {
-                if let Ok(key) = stable_key_from_row(col, idx)
+                if let Ok(key) = stable_key_from_row_with_roots(col, idx, root_prefixes)
                     && let Ok(row_ref) = node_row_ref(col, idx)
                 {
                     map.insert(key, row_ref);
@@ -295,41 +323,41 @@ fn diff_edges(
     sink: &mut dyn DiffSink,
     stats: &mut DiffStats,
 ) -> Result<()> {
-    let base_uuid_to_stable = uuid_to_stable_map(base_index);
-    let head_uuid_to_stable = uuid_to_stable_map(head_index);
+    let base_idx_to_stable = row_idx_to_stable_vec(base_col.node_count(), base_index);
+    let head_idx_to_stable = row_idx_to_stable_vec(head_col.node_count(), head_index);
 
     let mut base_edges = Vec::with_capacity(base_col.edge_count());
-    for idx in 0..base_col.edge_count() {
-        let (from, to, edge_type) = base_col.edge_at(idx)?;
-        let Some(from_key) = base_uuid_to_stable.get(&from) else {
-            continue;
+    base_col.for_each_edge_indexed(|src, dst, edge_type| {
+        let Some(from_key) = base_idx_to_stable.get(src as usize).and_then(|k| *k) else {
+            return Ok(());
         };
-        let Some(to_key) = base_uuid_to_stable.get(&to) else {
-            continue;
+        let Some(to_key) = base_idx_to_stable.get(dst as usize).and_then(|k| *k) else {
+            return Ok(());
         };
         base_edges.push(EdgeStableKey {
-            from: *from_key,
-            to: *to_key,
+            from: from_key,
+            to: to_key,
             edge_type,
         });
-    }
+        Ok(())
+    })?;
     base_edges.sort_unstable();
 
     let mut head_edges = Vec::with_capacity(head_col.edge_count());
-    for idx in 0..head_col.edge_count() {
-        let (from, to, edge_type) = head_col.edge_at(idx)?;
-        let Some(from_key) = head_uuid_to_stable.get(&from) else {
-            continue;
+    head_col.for_each_edge_indexed(|src, dst, edge_type| {
+        let Some(from_key) = head_idx_to_stable.get(src as usize).and_then(|k| *k) else {
+            return Ok(());
         };
-        let Some(to_key) = head_uuid_to_stable.get(&to) else {
-            continue;
+        let Some(to_key) = head_idx_to_stable.get(dst as usize).and_then(|k| *k) else {
+            return Ok(());
         };
         head_edges.push(EdgeStableKey {
-            from: *from_key,
-            to: *to_key,
+            from: from_key,
+            to: to_key,
             edge_type,
         });
-    }
+        Ok(())
+    })?;
     head_edges.sort_unstable();
 
     let mut base_i = 0usize;
@@ -363,8 +391,17 @@ fn diff_edges(
     Ok(())
 }
 
-fn uuid_to_stable_map(index: &HashMap<StableNodeKey, NodeRowRef>) -> HashMap<Uuid, StableNodeKey> {
-    index.iter().map(|(key, row)| (row.id, *key)).collect()
+fn row_idx_to_stable_vec(
+    node_count: usize,
+    index: &HashMap<StableNodeKey, NodeRowRef>,
+) -> Vec<Option<StableNodeKey>> {
+    let mut out = vec![None; node_count];
+    for (key, row) in index {
+        if row.idx < out.len() {
+            out[row.idx] = Some(*key);
+        }
+    }
+    out
 }
 
 fn emit_edge_removed(

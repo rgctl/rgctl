@@ -22,8 +22,8 @@ else
 fi
 
 step "cargo: dashboard integration gates"
-for t in dashboard_bundle dashboard_harness; do
-  if cargo test --test "$t" 2>&1 | grep -q "test result: ok"; then ok "$t"; else bad "$t"; fi
+for t in dashboard_bundle; do
+  if cargo test --test cli_contracts "${t}::" 2>&1 | grep -q "test result: ok"; then ok "$t"; else bad "$t"; fi
 done
 
 # Exit status, not output matching. Vitest prints a `failed` count only when something failed, so a check

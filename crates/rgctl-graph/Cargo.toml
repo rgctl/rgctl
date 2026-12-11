@@ -19,6 +19,7 @@ serde_json = "1"
 tracing = "0.1"
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
 rayon = "1.10"
+rustc-hash = "2"
 
 [dev-dependencies]
 tempfile = { workspace = true }

@@ -165,7 +165,8 @@ pub fn extract_all_single_pass(
     let active_kinds = c_active_kinds();
 
     let mut ctx = SinglePassCtx::new(dispatch);
-    let mut lexical_targets = rgctl_plugin_api::LexicalCallTargets::new("c");
+    let mut lexical_targets =
+        rgctl_plugin_api::LexicalCallTargets::with_semantics(&crate::semantics::SEMANTICS);
     let mut relations = Vec::new();
     let mut pending_calls: Vec<PendingCall<'_>> = Vec::new();
     let mut depth_warned = false;
@@ -239,7 +240,15 @@ pub fn extract_all_single_pass(
 
                 let mut pushed_scope = false;
                 match kind {
-                    "function_definition" | "declaration" => {
+                    "declaration" => {
+                        plugin.extract_function_declarations(
+                            node,
+                            source,
+                            &file_path_str,
+                            &mut ctx.symbols,
+                        )?;
+                    }
+                    "function_definition" => {
                         if let Some(sym) = plugin.extract_function(node, source, &file_path_str)? {
                             let params = sym.parameters.len() as u32;
                             let loc = ((node.end_position().row - node.start_position().row) + 1)
@@ -479,6 +488,11 @@ pub fn extract_all_single_pass(
             from_fn,
             "c",
             &mut relations,
+        );
+        crate::semantics::classify_call(
+            pending.node,
+            source,
+            &mut relations[identity_relation_start..],
         );
         rgctl_plugin_helpers::callable_identity::call(
             pending.node,

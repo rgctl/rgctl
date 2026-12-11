@@ -19,6 +19,29 @@ use std::hash::{Hash, Hasher};
 use std::path::{Component, Path, PathBuf};
 use uuid::Uuid;
 
+#[path = "graph_builder_imports.rs"]
+mod imports;
+use imports::RegisteredImport;
+#[path = "graph_builder_calls.rs"]
+mod calls;
+#[path = "graph_builder_dispatch.rs"]
+mod dispatch;
+#[path = "graph_builder_import_identity.rs"]
+mod import_identity;
+#[path = "graph_builder_includes.rs"]
+mod includes;
+
+fn is_puppet_class_relation(relation: &Relation) -> bool {
+    matches!(
+        relation.relation_type,
+        RelationType::IncludesClass | RelationType::InheritsClass
+    ) && (relation.language_str() == Some("puppet")
+        || relation
+            .to_type_hint
+            .as_deref()
+            .is_some_and(|hint| hint.eq_ignore_ascii_case("puppetclass")))
+}
+
 trait SymbolIndexLookup {
     fn key_parts(&self) -> (u32, &str, NodeType);
 }
@@ -60,6 +83,45 @@ impl<'a> Borrow<dyn SymbolIndexLookup + 'a> for (u32, Box<str>, NodeType) {
     }
 }
 
+/// Borrowed canonical identity columns, also available without decoding worker spill bytes.
+#[derive(Clone, Copy)]
+struct SymbolNodeParts<'a> {
+    id: Uuid,
+    node_type: NodeType,
+    name: &'a str,
+    qualified_name: Option<&'a str>,
+    visibility: rgctl_plugin_api::SymbolVisibility,
+}
+
+impl<'a> SymbolNodeParts<'a> {
+    fn from_symbol(symbol: &'a Symbol, id: Uuid) -> Self {
+        Self {
+            id,
+            node_type: symbol_type_to_node_type(symbol.symbol_type),
+            name: canonical_symbol_name(symbol),
+            qualified_name: canonical_symbol_qualified_name(symbol, None),
+            visibility: derive_symbol_visibility(symbol),
+        }
+    }
+
+    fn from_node(node: &'a Node) -> Self {
+        Self {
+            id: node.id,
+            node_type: node.node_type,
+            name: &node.name,
+            qualified_name: node.qualified_name.as_deref(),
+            visibility: node.visibility,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SourceOwnerSpan {
+    file: u32,
+    start: (usize, usize),
+    end: (usize, usize),
+}
+
 #[derive(Debug, Clone, Copy)]
 struct LineSpan {
     start: usize,
@@ -93,13 +155,21 @@ pub(crate) struct Pass2WorkerScratch {
     bare_fn_cache: FxHashMap<String, Option<Uuid>>,
     /// `resolve_scoped_callable` cache when `identity == None && arguments == None && !free_only`.
     scoped_none_cache: FxHashMap<String, Option<Option<Uuid>>>,
+    /// Cross-file zero-alloc cache for bare C calls with no same-file definition.
+    bare_c_call_cache: FxHashMap<String, Option<Uuid>>,
+    /// Per-file zero-alloc cache for bare Named calls, cleared on file change.
+    file_named_cache_file: Option<u32>,
+    file_named_cache_lang: Option<&'static str>,
+    file_named_cache: FxHashMap<String, Option<Uuid>>,
 }
 
 /// Deterministic Pass-2 resolution plan computed read-only against `&GraphBuilder`.
 pub(crate) enum NonInheritancePlan {
     Skip,
-    FastRejectPark {
+    Imported {
         from_id: Option<Uuid>,
+        binding_id: Option<Uuid>,
+        to_id: Option<Uuid>,
     },
     Standard {
         from_id: Option<Uuid>,
@@ -117,6 +187,13 @@ pub struct GraphBuilder {
     /// First callable `(signature_hash, line_span)` keyed by first node `Uuid`
     /// for non-discriminated `symbol_index` keys (zero duplicate key `String` clones).
     callable_disc: FxHashMap<Uuid, (u64, LineSpan)>,
+    /// Canonical declaration identities are distinct from override identities.
+    callable_identities: FxHashMap<Uuid, Box<str>>,
+    /// Declaration receiver evidence for extension applicability, keyed by source node.
+    extension_receivers: FxHashMap<Uuid, Box<str>>,
+    extension_scopes: FxHashMap<Uuid, (u32, u32)>,
+    /// Ruby's instance and singleton methods share owners but not lookup sides.
+    ruby_method_sides: FxHashMap<Uuid, bool>,
     /// Per-file line spans for non-discriminated overloaded callables.
     /// Empty when callables carry `identity_discriminator` or have no same-file overloads.
     overloaded_callables: FxHashMap<String, Vec<OverloadedCallableSpan>>,
@@ -143,7 +220,7 @@ pub struct GraphBuilder {
     // Fast resolution indexes (built on demand)
     /// Qualified name → candidate UUIDs (may be ambiguous when FQNs collide).
     symbols_by_qualified: FxHashMap<String, SmallVec<[Uuid; 1]>>,
-    symbols_by_suffix: FxHashMap<String, Vec<Uuid>>,
+    symbols_by_suffix: FxHashMap<String, SmallVec<[Uuid; 1]>>,
     indexes_built: bool,
     /// `OwnerType.field` → simple field type (for late Go selector resolution; spill-safe).
     field_type_index: FxHashMap<String, String>,
@@ -177,27 +254,46 @@ pub struct GraphBuilder {
     hot_functions: Vec<HotFunctionSummary>,
     /// AnnotatedWith argument text keyed for sidecar (columnar edges drop properties).
     annotation_args: Vec<AnnotationArgEntry>,
-    /// Child type simple name → direct bases `(base_simple_name, is_interface)`.
-    /// Populated from Extends / Implements / IncludesClass / InheritsClass in pass 2.
-    inheritance_bases: HashMap<String, Vec<(String, bool)>>,
-    /// Owner simple name → `(method_simple_name, function_node_id)` declared on that type.
-    type_methods: FxHashMap<String, Vec<(String, Uuid)>>,
-    /// Cached MRO chains (simple type names, self first).
-    mro_cache: FxHashMap<String, Vec<String>>,
     /// Unresolved / external-stub relations parked for cross-repo merge.
     parked_relations: Vec<ParkedRelationRecord>,
     declaration_ids: FxHashSet<Uuid>,
     callable_parameters: FxHashMap<Uuid, String>,
+    override_resolver: rgctl_graph::override_resolution::OverrideResolver,
+    dispatch_policies: FxHashMap<u32, rgctl_plugin_api::DispatchPolicy>,
+    dispatch_type_names: FxHashMap<Uuid, Box<str>>,
+    dispatch_type_kinds: FxHashMap<Uuid, rgctl_plugin_api::DispatchTypeKind>,
+    /// Source C# types whose declared base could not resolve to source facts.
+    /// Keep this evidence even when the relation materializes an external stub.
+    csharp_incomplete_bases: FxHashSet<Uuid>,
+    pending_override_methods: Vec<dispatch::PendingMethod>,
+    dispatch_ready: bool,
+    callable_signatures: FxHashMap<Uuid, Box<rgctl_plugin_api::CallableSignature>>,
+    signature_matchers: FxHashMap<u32, rgctl_plugin_api::SignatureMatcher>,
     /// Shared dispatch contracts, available even when graph nodes spill to disk.
     method_identities: FxHashMap<Uuid, String>,
     /// Type members cannot be selected as free functions by lexical fallback.
     member_method_ids: FxHashSet<Uuid>,
-    method_override_owners: FxHashMap<Uuid, String>,
-    signature_families: FxHashSet<Uuid>,
     unresolved_calls: usize,
     callable_resolution_samples: Vec<Relation>,
     /// `file_path → (imported_symbol_or_alias → module_source_path)` from Import symbols.
     file_imports_index: FxHashMap<String, FxHashMap<String, String>>,
+    source_imports: FxHashMap<u32, FxHashMap<u32, RegisteredImport>>,
+    rust_modules: imports::RustModuleIndex,
+    export_imports: FxHashMap<u32, FxHashMap<Box<str>, Vec<u32>>>,
+    ecmascript_local_imports: FxHashMap<u32, FxHashMap<Box<str>, Vec<u32>>>,
+    import_paths: FxHashMap<String, SmallVec<[u32; 1]>>,
+    import_callable_names: FxHashMap<u32, FxHashMap<String, Vec<Uuid>>>,
+    import_file_languages: FxHashMap<u32, Box<str>>,
+    import_file_modules: FxHashMap<u32, Box<str>>,
+    import_binding_nodes: FxHashSet<Uuid>,
+    import_lexical_ids: FxHashSet<Uuid>,
+    import_superseded_ids: FxHashSet<Uuid>,
+    import_callable_arities: FxHashMap<Uuid, (u16, u16)>,
+    import_private_cpp_ids: FxHashSet<Uuid>,
+    cpp_include_paths: FxHashMap<u32, FxHashSet<String>>,
+    cpp_visible_headers: FxHashMap<u32, FxHashSet<u32>>,
+    puppet_class_spans: FxHashMap<Uuid, SourceOwnerSpan>,
+    import_declaration_links: FxHashSet<(Uuid, Uuid)>,
     /// External stub node UUIDs (`O(1)` membership test in `park_relation_if_needed`).
     external_stub_ids: FxHashSet<Uuid>,
 }
@@ -236,6 +332,38 @@ impl GraphBuilder {
         let mut builder = Self::new();
         builder.spill = Some(SegmentedSpill::create(spill_dir)?);
         Ok(builder)
+    }
+
+    /// Pre-size Pass-1 hash tables from discovered file count to reduce merge-thread rehashes.
+    ///
+    /// Bounded safely when `--with-limits` constrained memory mode is active.
+    pub fn reserve_for_files(&mut self, file_count: usize) {
+        if file_count < 128 {
+            return;
+        }
+        let constrained = rgctl_graph::segmented_spill::has_sort_run_bytes_override();
+        let cap_symbols = if constrained { 131_072 } else { 1_500_000 };
+        let est_symbols = file_count.saturating_mul(16).min(cap_symbols);
+        let est_files = file_count.min(if constrained { 16_384 } else { 131_072 });
+        self.symbol_index.reserve(est_symbols);
+        self.node_types.reserve(est_symbols);
+        self.symbol_files.reserve(est_symbols);
+        self.symbols_by_qualified.reserve(est_symbols / 2);
+        self.symbols_by_suffix.reserve(est_symbols / 2);
+        self.hot_functions.reserve(est_symbols / 2);
+        self.file_nodes.reserve(est_files);
+        self.file_intern_map.reserve(est_files);
+        self.tracker_mapping.reserve(est_files);
+        self.file_line_spans.reserve(est_files);
+        self.dispatch_policies.reserve(est_files);
+        self.dispatch_type_names.reserve(est_symbols / 8);
+        self.dispatch_type_kinds.reserve(est_symbols / 8);
+        self.callable_identities.reserve(est_symbols / 4);
+    }
+
+    pub(crate) fn register_file_namespace(&mut self, file: &str, namespace: Box<str>) {
+        let file_id = self.intern_file(file);
+        self.import_file_modules.entry(file_id).or_insert(namespace);
     }
 
     /// When true, materialize `Symbol.fields` as `Variable` graph nodes (CPG / `--with-cfg`).
@@ -360,11 +488,12 @@ impl GraphBuilder {
             return;
         };
         let end = node.end_line.unwrap_or(start);
-        let span = LineSpan {
-            start,
-            end,
-            id: node.id,
-        };
+        self.record_line_span_parts(file, start, end, node.id);
+    }
+
+    #[inline]
+    fn record_line_span_parts(&mut self, file: &str, start: usize, end: usize, id: Uuid) {
+        let span = LineSpan { start, end, id };
         if let Some((ref active_raw, _)) = self.active_file_raw
             && active_raw == file
         {
@@ -378,63 +507,88 @@ impl GraphBuilder {
         }
     }
 
+    #[inline]
+    fn push_qualified(&mut self, key: &str, id: Uuid) {
+        if let Some(bucket) = self.symbols_by_qualified.get_mut(key) {
+            bucket.push(id);
+        } else {
+            self.symbols_by_qualified
+                .insert(key.to_owned(), smallvec::smallvec![id]);
+        }
+    }
+
+    #[inline]
+    fn push_suffix(&mut self, key: &str, id: Uuid) {
+        if let Some(bucket) = self.symbols_by_suffix.get_mut(key) {
+            bucket.push(id);
+        } else {
+            self.symbols_by_suffix
+                .insert(key.to_owned(), smallvec::smallvec![id]);
+        }
+    }
+
     fn index_symbol_resolution(&mut self, name_part: &str, node: &Node, generated_qualified: bool) {
-        if rgctl_plugin_helpers::qualified_names::is_anonymous_callable(&node.name) {
+        self.index_symbol_resolution_parts(
+            name_part,
+            &node.name,
+            node.qualified_name.as_deref(),
+            node.id,
+            node.has_label("field"),
+            node.identity_discriminator().is_some(),
+            generated_qualified,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn index_symbol_resolution_parts(
+        &mut self,
+        name_part: &str,
+        node_name: &str,
+        qualified_name: Option<&str>,
+        node_id: Uuid,
+        is_field_member: bool,
+        has_identity_discriminator: bool,
+        generated_qualified: bool,
+    ) {
+        if rgctl_plugin_helpers::qualified_names::is_anonymous_callable(node_name) {
             return;
         }
-        if let Some(qualified) = &node.qualified_name {
-            self.symbols_by_qualified
-                .entry(qualified.to_string())
-                .or_default()
-                .push(node.id);
-            // Package-qualified suffixes (Java/Go): `com.foo.Bar.baz` → `Bar.baz`, `baz`.
-            // Skip for C struct field nodes (`Struct.field`, label `field`) — bare names
-            // like `data` would collide across the whole kernel.
-            let is_field_member = node.has_label("field");
+        if let Some(qualified) = qualified_name {
+            self.push_qualified(qualified, node_id);
             // File path components are not package or receiver aliases. Keep
             // the full qualified identity and bare lookup without expanding
             // every suffix of every path for generated file or lexical names.
-            let parts: Vec<&str> = if !is_field_member && !generated_qualified {
-                qualified.split('.').collect()
-            } else {
-                Vec::new()
-            };
-            if parts.len() >= 3 {
-                for i in 0..parts.len() {
-                    let suffix = parts[i..].join(".");
-                    self.symbols_by_suffix
-                        .entry(suffix)
-                        .or_default()
-                        .push(node.id);
+            if !is_field_member && !generated_qualified {
+                let mut dot_iter = qualified.match_indices('.');
+                if let (Some((first_dot, _)), Some((second_dot, _))) =
+                    (dot_iter.next(), dot_iter.next())
+                {
+                    self.push_suffix(qualified, node_id);
+                    self.push_suffix(&qualified[first_dot + 1..], node_id);
+                    self.push_suffix(&qualified[second_dot + 1..], node_id);
+                    for (dot_pos, _) in dot_iter {
+                        self.push_suffix(&qualified[dot_pos + 1..], node_id);
+                    }
                 }
             }
             // PHP namespace suffixes: `App\Service\AuthService` → `Service\AuthService`, `AuthService`.
             if !is_field_member && qualified.contains('\\') {
                 let trimmed = qualified.trim_start_matches('\\');
-                let ns_parts: Vec<&str> = trimmed.split('\\').collect();
-                if ns_parts.len() >= 2 {
-                    for i in 1..ns_parts.len() {
-                        let suffix = ns_parts[i..].join("\\");
-                        if !suffix.is_empty() {
-                            self.symbols_by_suffix
-                                .entry(suffix)
-                                .or_default()
-                                .push(node.id);
-                        }
+                for (pos, _) in trimmed.match_indices('\\') {
+                    let suffix = &trimmed[pos + 1..];
+                    if !suffix.is_empty() {
+                        self.push_suffix(suffix, node_id);
                     }
                 }
             }
             // Namespace-qualified callables also need bare suffixes without
             // the discriminator appended to symbol_index's logical key.
             // Without a discriminator, the key suffix loop below already adds them.
-            if !is_field_member && node.identity_discriminator().is_some() {
+            if !is_field_member && has_identity_discriminator {
                 for (offset, _) in qualified.match_indices("::") {
                     let suffix = &qualified[offset + 2..];
                     if !suffix.is_empty() {
-                        self.symbols_by_suffix
-                            .entry(suffix.to_owned())
-                            .or_default()
-                            .push(node.id);
+                        self.push_suffix(suffix, node_id);
                     }
                 }
             }
@@ -443,29 +597,17 @@ impl GraphBuilder {
                 if let Some((_, method)) = qualified.rsplit_once('#')
                     && !method.is_empty()
                 {
-                    self.symbols_by_suffix
-                        .entry(method.to_string())
-                        .or_default()
-                        .push(node.id);
+                    self.push_suffix(method, node_id);
                 } else if let Some((_, method)) = qualified.rsplit_once('.')
                     && !method.is_empty()
                 {
-                    self.symbols_by_suffix
-                        .entry(method.to_string())
-                        .or_default()
-                        .push(node.id);
-                } else if qualified.ends_with("::<entry>") && !node.name.is_empty() {
-                    self.symbols_by_suffix
-                        .entry(node.name.to_string())
-                        .or_default()
-                        .push(node.id);
+                    self.push_suffix(method, node_id);
+                } else if qualified.ends_with("::<entry>") && !node_name.is_empty() {
+                    self.push_suffix(node_name, node_id);
                 }
             }
         } else {
-            self.symbols_by_suffix
-                .entry(node.name.to_string())
-                .or_default()
-                .push(node.id);
+            self.push_suffix(node_name, node_id);
         }
         if generated_qualified {
             return;
@@ -473,23 +615,42 @@ impl GraphBuilder {
         // Strip internal `#field` partition tag before populating suffix lookup keys.
         let clean_name = name_part.strip_suffix("#field").unwrap_or(name_part);
         if clean_name.contains("::") {
-            let parts: Vec<&str> = clean_name.split("::").collect();
-            for i in 0..parts.len() {
-                let suffix = parts[i..].join("::");
-                self.symbols_by_suffix
-                    .entry(suffix)
-                    .or_default()
-                    .push(node.id);
+            self.push_suffix(clean_name, node_id);
+            for (pos, _) in clean_name.match_indices("::") {
+                self.push_suffix(&clean_name[pos + 2..], node_id);
             }
         } else {
             // For unqualified bare names the insert above already covers resolution —
             // skip to avoid a duplicate push + alloc per C-like symbol.
-            let duplicate_bare = node.qualified_name.is_none() && clean_name == node.name.as_str();
+            let duplicate_bare = qualified_name.is_none() && clean_name == node_name;
             if !duplicate_bare {
-                self.symbols_by_suffix
-                    .entry(clean_name.to_string())
-                    .or_default()
-                    .push(node.id);
+                self.push_suffix(clean_name, node_id);
+            }
+        }
+    }
+
+    fn commit_preencoded_node(
+        &mut self,
+        id: Uuid,
+        node_type: NodeType,
+        file_path: &str,
+        start_line: usize,
+        end_line: usize,
+        encoded_node: &[u8],
+    ) {
+        self.node_types.insert(id, node_type);
+        self.record_line_span_parts(file_path, start_line, end_line, id);
+        if self.active_tracker_key.is_some() {
+            self.active_tracker_ids.push(id);
+        } else {
+            let key = normalize_path_str(file_path).into_owned();
+            self.tracker_mapping.entry(key).or_default().push(id);
+        }
+        if let Some(spill) = self.spill.as_mut() {
+            if let Err(e) = spill.append_node_preencoded(id, encoded_node) {
+                self.spill_error = Some(e.to_string());
+            } else {
+                self.spilled_nodes += 1;
             }
         }
     }
@@ -532,8 +693,31 @@ impl GraphBuilder {
     }
 
     fn commit_edge(&mut self, edge: Edge) {
+        self.commit_edge_with_spill_pad(edge, [0u8; 7]);
+    }
+
+    /// Commit an edge; when spilling, `spill_pad` carries its columnar metadata.
+    ///
+    /// Spilled edges should not get `Edge::properties` (P3), so metadata the
+    /// snapshot has a column for (`call_site_line`) is passed as a precomputed 7-byte
+    /// pad instead; any properties the edge does carry are merged in field by field,
+    /// never dropped. Ignored in memory mode, where the edge's properties carry it.
+    fn commit_edge_with_spill_pad(&mut self, edge: Edge, spill_pad: [u8; 7]) {
         if let Some(spill) = self.spill.as_mut() {
-            if let Err(e) = spill.append_edge(&edge) {
+            let res = if spill_pad == [0u8; 7] {
+                spill.append_edge(&edge)
+            } else {
+                let pad = if edge.properties.is_empty() {
+                    spill_pad
+                } else {
+                    rgctl_graph::segmented_spill::merge_edge_pads(
+                        spill_pad,
+                        rgctl_graph::segmented_spill::encode_edge_pad_of(&edge),
+                    )
+                };
+                spill.append_edge_with_pad(edge.from, edge.to, edge.edge_type, pad)
+            };
+            if let Err(e) = res {
                 self.spill_error = Some(e.to_string());
             } else {
                 self.spilled_edges += 1;
@@ -571,6 +755,7 @@ impl GraphBuilder {
         }
         let id = node.id;
         let norm = normalize_file_key(&file_path);
+        self.index_import_file(&file_path);
         self.file_nodes.insert(file_path, id);
         register_file_lookup_keys(&mut self.file_path_lookup, &norm, id);
         self.commit_node(node);
@@ -643,12 +828,31 @@ impl GraphBuilder {
         body: Option<&str>,
         prep: Option<&SymbolPass1Prep>,
     ) -> Uuid {
+        self.add_symbol_with_prep_encoded(symbol, file_id, body, prep, None, None)
+    }
+
+    /// Add a symbol using worker-precomputed spill bytes when spilling and non-colliding.
+    pub(crate) fn add_symbol_with_prep_encoded(
+        &mut self,
+        symbol: &Symbol,
+        file_id: Uuid,
+        body: Option<&str>,
+        prep: Option<&SymbolPass1Prep>,
+        encoded_arena: Option<&[u8]>,
+        owned_signature: Option<Box<rgctl_plugin_api::CallableSignature>>,
+    ) -> Uuid {
+        if let Some(key) = includes::pool_key(symbol) {
+            return self.add_pooled_include_reference(symbol, key, file_id, prep, encoded_arena);
+        }
         let node_type = symbol_type_to_node_type(symbol.symbol_type);
-        let discriminator_opt = symbol
-            .identity_discriminator_str()
-            .filter(|v| !v.is_empty());
+        let import_discriminator = import_identity::discriminator(symbol);
+        let discriminator_opt = import_discriminator.as_deref().or_else(|| {
+            symbol
+                .identity_discriminator_str()
+                .filter(|v| !v.is_empty())
+        });
         let file_intern = self.intern_file(&symbol.location.file);
-        let mut key_file_intern = file_intern;
+        let key_file_intern = file_intern;
         let base_name = symbol
             .qualified_name
             .as_deref()
@@ -659,78 +863,135 @@ impl GraphBuilder {
             Cow::Borrowed(base_name)
         };
         let has_identity_discriminator = discriminator_opt.is_some();
-        // C `#include` paths are per-translation-unit; dedupe globally by path string
-        // so kernel-scale repos do not materialize one Import node per occurrence.
-        if symbol.symbol_type == SymbolType::Import
-            && !symbol.metadata.is_null()
-            && symbol.metadata.get("kind").and_then(|v| v.as_str()) == Some("include")
-        {
-            key_file_intern = self.intern_file("c_include");
-            key_name = Cow::Borrowed(symbol.name.as_str());
-            if let Some(id) = self.get_symbol_id(key_file_intern, &key_name, node_type) {
-                self.add_edge(file_id, id, EdgeType::Uses);
-                return id;
-            }
-        }
         let mut qn_override: Option<String> = None;
         let mut overloaded_base_qn: Option<String> = None;
+        let precomputed_disc = prep.and_then(|p| p.overload_disc);
         if has_identity_discriminator {
             if let Some(id) = self.get_symbol_id(key_file_intern, &key_name, node_type) {
+                self.index_source_import_binding(symbol, id);
                 return id;
             }
         } else if let Some(id) = self.resolve_overload_collision(
             symbol,
             key_file_intern,
             node_type,
+            precomputed_disc,
             &mut key_name,
             &mut qn_override,
             &mut overloaded_base_qn,
         ) {
+            self.index_source_import_binding(symbol, id);
             return id;
         }
 
-        let start_byte = prep.and_then(|p| p.start_byte).or(symbol.start_byte);
-        let end_byte = prep.and_then(|p| p.end_byte).or(symbol.end_byte);
-        let name_rel_offset = prep
-            .and_then(|p| p.name_rel_offset)
-            .or(symbol.name_rel_offset);
-        let name_token_len = prep
-            .and_then(|p| p.name_token_len)
-            .or(symbol.name_token_len);
-        let name_span_overflow = prep
-            .and_then(|p| p.name_span_overflow)
-            .or(symbol.name_span_overflow);
+        let role_str = symbol.callable_role_str();
+        let superseded = symbol.is_superseded_definition();
+        let param_id = symbol.parameter_identity_str();
+        let generated_qualified = matches!(
+            symbol.qualified_name_origin,
+            rgctl_plugin_api::QualifiedNameOrigin::File
+                | rgctl_plugin_api::QualifiedNameOrigin::Lexical
+        );
 
-        let mut node = Node::new(node_type, symbol.name.clone())
-            .with_file_path(symbol.location.file.clone())
-            .with_location(symbol.location.start_line, symbol.location.end_line)
-            .with_byte_spans(
-                start_byte,
-                end_byte,
-                name_rel_offset,
-                name_token_len,
-                name_span_overflow,
-            );
-        node.visibility = derive_symbol_visibility(symbol);
-
-        if let Some(qn) = qn_override.as_deref().or(symbol.qualified_name.as_deref()) {
-            node = node.with_qualified_name(qn);
-        }
-        if let Some(sig) = &symbol.signature {
-            node = node.with_signature(sig.clone());
-        }
-        if let Some(ret) = &symbol.return_type {
-            node = node.with_return_type(ret.clone());
-        }
-        if !symbol.parameters.is_empty() {
-            node = node.with_parameters(
-                symbol
-                    .parameters
-                    .iter()
-                    .cloned()
-                    .map(graph_parameter_from_plugin)
-                    .collect(),
-            );
+        // Fast path: when spilling without a code_index and with no overload QN rewrite,
+        // commit the worker's pre-serialized bincode Node bytes verbatim (zero merge-thread
+        // Node alloc, HashMap properties, UUID v5, or bincode::serialize).
+        if self.spill.is_some()
+            && self.code_index.is_none()
+            && qn_override.is_none()
+            && let (Some(p), Some(arena)) = (prep, encoded_arena)
+            && let (Some(id), Some((off, len))) = (p.node_id, p.encoded_node_range)
+        {
+            let start = off as usize;
+            let end = start + len as usize;
+            if let Some(encoded_bytes) = arena.get(start..end) {
+                let parts = SymbolNodeParts::from_symbol(symbol, id);
+                self.index_symbol_source_facts(symbol, id, node_type, file_intern, owned_signature);
+                if node_type == NodeType::Function && !self.node_types.contains_key(&id) {
+                    let (cyclomatic, cognitive, loc) = p.hot_metrics.unwrap_or((1, 1, 0));
+                    self.hot_functions.push(HotFunctionSummary {
+                        id,
+                        cyclomatic,
+                        cognitive,
+                        loc,
+                        token_bloom: p.token_bloom,
+                    });
+                }
+                if !has_identity_discriminator
+                    && matches!(
+                        symbol.symbol_type,
+                        SymbolType::Function | SymbolType::Method
+                    )
+                {
+                    let span = LineSpan {
+                        start: symbol.location.start_line,
+                        end: symbol.location.end_line.max(symbol.location.start_line),
+                        id,
+                    };
+                    let disc = precomputed_disc.unwrap_or_else(|| overload_disc(symbol));
+                    self.callable_disc.insert(id, (disc, span));
+                    if let Some(base_qn) = overloaded_base_qn {
+                        let entries = self
+                            .overloaded_callables
+                            .entry(symbol.location.file.clone())
+                            .or_default();
+                        if !entries.iter().any(|e| e.span.id == id) {
+                            entries.push(OverloadedCallableSpan {
+                                base_qn,
+                                bare_name: symbol.name.clone(),
+                                span,
+                            });
+                        }
+                    }
+                }
+                if role_str == Some("declaration") {
+                    self.declaration_ids.insert(id);
+                }
+                if role_str == Some("implementation")
+                    && !superseded
+                    && let Some(parameters) = param_id
+                {
+                    self.callable_parameters.insert(id, parameters.to_owned());
+                }
+                self.symbol_files.insert(id, file_intern);
+                if node_type != NodeType::Import && symbol.import_binding.is_none() {
+                    self.index_symbol_resolution_parts(
+                        &key_name,
+                        parts.name,
+                        parts.qualified_name,
+                        id,
+                        p.is_field_label,
+                        has_identity_discriminator,
+                        generated_qualified,
+                    );
+                }
+                self.symbol_index.insert(
+                    (
+                        key_file_intern,
+                        key_name.into_owned().into_boxed_str(),
+                        node_type,
+                    ),
+                    id,
+                );
+                self.index_native_import_facts(symbol, parts);
+                self.index_type_method(symbol, id);
+                self.index_dispatch_symbol(symbol, parts, file_intern);
+                self.index_import_binding(symbol);
+                self.commit_preencoded_node(
+                    id,
+                    node_type,
+                    &symbol.location.file,
+                    symbol.location.start_line,
+                    symbol.location.end_line,
+                    encoded_bytes,
+                );
+                self.add_edge(id, file_id, EdgeType::DefinedIn);
+                self.add_edge(file_id, id, EdgeType::Contains);
+                if self.materialize_fields {
+                    self.add_field_members(id, symbol, file_id);
+                }
+                return id;
+            }
         }
 
         let code_hash = prep.and_then(|p| p.code_hash.clone()).or_else(|| {
@@ -742,142 +1003,49 @@ impl GraphBuilder {
                 }
             })
         });
-        if let Some(code_hash) = code_hash {
-            node = node.with_code_hash(code_hash);
-        }
-
-        let semantic_tags = if symbol.metadata.is_null() {
-            None
-        } else {
-            symbol
-                .metadata
-                .get("semantic_tags")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-        };
-        if let Some(bloom) = prep.and_then(|p| p.token_bloom) {
-            node = node.with_token_bloom(bloom);
-        } else if should_sketch_symbol(symbol.symbol_type, semantic_tags.is_some()) {
-            let bloom = build_token_bloom(
-                &symbol.name,
-                symbol.qualified_name.as_deref(),
-                symbol.signature.as_deref(),
-                body,
-                semantic_tags,
-            );
-            node = node.with_token_bloom(bloom);
-        }
-
         let metrics = rgctl_plugin_api::complexity_from_metadata(symbol);
-        let lang_str = symbol.language_str();
-        let role_str = symbol.callable_role_str();
-        let superseded = symbol.is_superseded_definition();
-        let override_id = symbol.override_identity_str();
-        let override_owner = symbol.override_owner_str();
-        let param_id = symbol.parameter_identity_str();
-        let generic_arity = symbol.generic_arity_val();
-
-        let prop_cap = usize::from(!symbol.modifiers.is_empty())
-            + usize::from(symbol.documentation.is_some())
-            + if metrics.is_some() { 5 } else { 0 }
-            + usize::from(lang_str.is_some())
-            + usize::from(role_str == Some("declaration"))
-            + usize::from(superseded)
-            + usize::from(override_id.is_some())
-            + usize::from(override_owner.is_some())
-            + usize::from(param_id.is_some())
-            + usize::from(generic_arity.is_some());
-        if prop_cap > 0 {
-            node.properties.reserve(prop_cap);
-        }
-
-        if let Some(lang) = lang_str {
-            node.properties
-                .insert("language".to_string(), lang.to_owned());
-        }
-        if !symbol.modifiers.is_empty() {
-            node.properties
-                .insert("modifiers".to_string(), symbol.modifiers.join(" "));
-        }
-        if let Some(doc) = &symbol.documentation {
-            node.properties
-                .insert("documentation".to_string(), doc.clone());
-        }
-        if let Some(ref m) = metrics {
-            node.properties
-                .insert("cyclomatic".to_string(), m.cyclomatic.to_string());
-            node.properties
-                .insert("cognitive".to_string(), m.cognitive.to_string());
-            node.properties.insert("loc".to_string(), m.loc.to_string());
-            node.properties
-                .insert("nesting_depth".to_string(), m.nesting_depth.to_string());
-            node.properties
-                .insert("returns".to_string(), m.returns.to_string());
-        }
-        if role_str == Some("declaration") {
-            node.properties
-                .insert("callable_role".to_string(), "declaration".to_string());
-        }
-        if superseded {
-            node.properties
-                .insert("superseded_definition".to_string(), "true".to_string());
-        }
-        if let Some(dispatch) = override_id
-            && (dispatch.is_empty() || discriminator_opt != Some(dispatch))
-        {
-            node.properties
-                .insert("override_identity".to_string(), dispatch.to_owned());
-        }
-        if let Some(owner) = override_owner {
-            node.properties
-                .insert("override_owner".to_string(), owner.to_owned());
-        }
-        if let Some(params) = param_id {
-            node.properties
-                .insert("parameter_identity".to_string(), params.to_owned());
-        }
-        if let Some(arity) = generic_arity {
-            node.properties
-                .insert("generic_arity".to_string(), arity.to_string());
-        }
-        if let Some(obj) = symbol.metadata.as_object() {
-            for (k, v) in obj {
-                if k == rgctl_plugin_api::COMPLEXITY_META_KEY
-                    || matches!(
-                        k.as_str(),
-                        "source_start_byte"
-                            | "source_end_byte"
-                            | "identity_discriminator"
-                            | "language"
-                            | "callable_role"
-                            | "override_identity"
-                            | "override_owner"
-                            | "parameter_identity"
-                            | "generic_arity"
-                            | "superseded_definition"
-                    )
-                {
-                    continue;
-                }
-                let prop_val = match v {
-                    serde_json::Value::String(s) => Some(s.clone()),
-                    serde_json::Value::Bool(b) => Some(b.to_string()),
-                    serde_json::Value::Number(n) => Some(n.to_string()),
-                    _ => None,
+        let mut node = build_node_from_symbol(
+            symbol,
+            qn_override.as_deref(),
+            body,
+            code_hash,
+            prep,
+            metrics.as_ref(),
+        );
+        if self.spill.is_none() {
+            let capability = dispatch::capability(symbol);
+            if capability != rgctl_plugin_api::OverrideCapability::ALL {
+                node.properties
+                    .insert("override_capability".into(), capability.bits().to_string());
+            }
+            if let Some(owner) = &symbol.dispatch_owner {
+                node.properties
+                    .insert("dispatch_owner".into(), owner.to_string());
+            }
+            if let Some(kind) = symbol.dispatch_kind {
+                let kind = match kind {
+                    rgctl_plugin_api::DispatchTypeKind::Class => "class",
+                    rgctl_plugin_api::DispatchTypeKind::Interface => "interface",
+                    rgctl_plugin_api::DispatchTypeKind::Mixin => "mixin",
                 };
-                if let Some(s) = prop_val {
-                    if k == "kind" && s == "field" {
-                        node = node.with_label("field".to_string());
-                    }
-                    node.properties.insert(k.clone(), s);
-                }
+                node.properties.insert("dispatch_kind".into(), kind.into());
+            }
+            if matches!(
+                node_type,
+                NodeType::Class
+                    | NodeType::Struct
+                    | NodeType::Interface
+                    | NodeType::Enum
+                    | NodeType::Module
+                    | NodeType::Annotation
+            ) && let Some(policy) = self.dispatch_policies.get(&file_intern)
+            {
+                node.properties
+                    .insert("dispatch_policy".into(), policy.as_str().into());
             }
         }
-
-        if let Some(discriminator) = discriminator_opt {
-            node = node.with_identity_discriminator(discriminator);
-        }
         let id = node.id;
+        self.index_symbol_source_facts(symbol, id, node_type, file_intern, owned_signature);
         if node_type == NodeType::Function && !self.node_types.contains_key(&id) {
             let cyclomatic = metrics.as_ref().map_or(1, |m| m.cyclomatic) as u32;
             let cognitive = metrics
@@ -903,7 +1071,8 @@ impl GraphBuilder {
                 end: symbol.location.end_line.max(symbol.location.start_line),
                 id,
             };
-            self.callable_disc.insert(id, (overload_disc(symbol), span));
+            let disc = precomputed_disc.unwrap_or_else(|| overload_disc(symbol));
+            self.callable_disc.insert(id, (disc, span));
             if let Some(base_qn) = overloaded_base_qn {
                 let entries = self
                     .overloaded_callables
@@ -928,15 +1097,9 @@ impl GraphBuilder {
             self.callable_parameters.insert(id, parameters.to_owned());
         }
         self.symbol_files.insert(id, file_intern);
-        self.index_symbol_resolution(
-            &key_name,
-            &node,
-            matches!(
-                symbol.qualified_name_origin,
-                rgctl_plugin_api::QualifiedNameOrigin::File
-                    | rgctl_plugin_api::QualifiedNameOrigin::Lexical
-            ),
-        );
+        if node_type != NodeType::Import && symbol.import_binding.is_none() {
+            self.index_symbol_resolution(&key_name, &node, generated_qualified);
+        }
         self.symbol_index.insert(
             (
                 key_file_intern,
@@ -945,7 +1108,9 @@ impl GraphBuilder {
             ),
             id,
         );
+        self.index_native_import_facts(symbol, SymbolNodeParts::from_node(&node));
         self.index_type_method(symbol, id);
+        self.index_dispatch_symbol(symbol, SymbolNodeParts::from_node(&node), file_intern);
         self.index_import_binding(symbol);
         self.commit_node(node);
         self.add_edge(id, file_id, EdgeType::DefinedIn);
@@ -954,6 +1119,59 @@ impl GraphBuilder {
             self.add_field_members(id, symbol, file_id);
         }
         id
+    }
+
+    fn index_symbol_source_facts(
+        &mut self,
+        symbol: &Symbol,
+        id: Uuid,
+        node_type: NodeType,
+        file_intern: u32,
+        owned_signature: Option<Box<rgctl_plugin_api::CallableSignature>>,
+    ) {
+        if node_type == NodeType::Function
+            && let Some(receiver) = symbol.extension_receiver_type.as_deref()
+        {
+            self.extension_receivers.insert(id, receiver.into());
+            if let Some(scope) = symbol.extension_scope {
+                self.extension_scopes.insert(id, scope);
+            }
+        }
+        if node_type == NodeType::Function
+            && symbol.language_str() == Some("ruby")
+            && let Some(name) = symbol.qualified_name.as_deref()
+            && (name.contains('#') || name.contains('.'))
+        {
+            self.ruby_method_sides.insert(id, name.contains('#'));
+        }
+        if node_type == NodeType::Function
+            && let Some(identity) = symbol.identity_discriminator_str()
+        {
+            self.callable_identities.insert(id, identity.into());
+        }
+        if node_type == NodeType::Function
+            && symbol.language_str() == Some("elixir")
+            && let Some(arity) = symbol
+                .override_identity_str()
+                .and_then(|identity| identity.strip_prefix("arity:"))
+                .and_then(|arity| arity.split(':').next())
+                .and_then(|arity| arity.parse::<u16>().ok())
+        {
+            self.import_callable_arities.insert(id, (arity, arity));
+        }
+        if node_type == NodeType::PuppetClass {
+            self.puppet_class_spans.insert(
+                id,
+                SourceOwnerSpan {
+                    file: file_intern,
+                    start: (symbol.location.start_line, symbol.location.start_column),
+                    end: (symbol.location.end_line, symbol.location.end_column),
+                },
+            );
+        }
+        if let Some(signature) = owned_signature.or_else(|| symbol.callable_signature.clone()) {
+            self.callable_signatures.insert(id, signature);
+        }
     }
 
     /// Record Import symbol bindings for parked-relation module hints.
@@ -1037,44 +1255,19 @@ impl GraphBuilder {
         {
             self.method_identities.insert(id, identity.to_owned());
         }
-        if let Some(owner) = symbol.override_owner_str() {
-            self.method_override_owners.insert(id, owner.to_owned());
-        }
-        if symbol.language_str() == Some("typescript") {
-            self.signature_families.insert(id);
-        }
-        // A logical module or lexical function prefix is not a receiver type.
-        if symbol.qualified_name_origin != rgctl_plugin_api::QualifiedNameOrigin::Native {
-            return;
-        }
-        let Some(qn) = symbol.qualified_name.as_deref() else {
-            return;
-        };
-        let Some((owner, method)) = split_owner_method(qn) else {
-            return;
-        };
-        let method = method.to_string();
-        let owners = [owner, type_simple_name(owner)];
-        for o in owners {
-            if o.is_empty() {
-                continue;
-            }
-            let entry = self.type_methods.entry(o.to_string()).or_default();
-            if !entry.iter().any(|(m, uid)| m == &method && *uid == id) {
-                entry.push((method.clone(), id));
-            }
-        }
     }
 
     /// Keep a second callable that shares a qualified name when its signature differs.
     ///
     /// Returns the existing node id when this symbol is a duplicate. Otherwise
     /// rewrites `key_name` / `qn_override` so the overload is stored beside the first.
+    #[allow(clippy::too_many_arguments)]
     fn resolve_overload_collision<'a>(
         &mut self,
         symbol: &'a Symbol,
         file_intern: u32,
         node_type: NodeType,
+        precomputed_disc: Option<u64>,
         key_name: &mut Cow<'a, str>,
         qn_override: &mut Option<String>,
         overloaded_base_qn: &mut Option<String>,
@@ -1086,7 +1279,7 @@ impl GraphBuilder {
         ) {
             return Some(existing);
         }
-        let disc = overload_disc(symbol);
+        let disc = precomputed_disc.unwrap_or_else(|| overload_disc(symbol));
         if let Some(&(first_disc, first_span)) = self.callable_disc.get(&existing)
             && first_disc != disc
         {
@@ -1282,33 +1475,9 @@ impl GraphBuilder {
             }
         }
 
-        self.member_method_ids.clear();
-        for (owner, methods) in &self.type_methods {
-            if self
-                .symbols_by_qualified
-                .get(owner)
-                .map(SmallVec::as_slice)
-                .or_else(|| self.symbols_by_suffix.get(owner).map(Vec::as_slice))
-                .is_some_and(|ids| {
-                    ids.iter().any(|id| {
-                        matches!(
-                            self.node_types.get(id),
-                            Some(
-                                NodeType::Class
-                                    | NodeType::Struct
-                                    | NodeType::Interface
-                                    | NodeType::Enum
-                                    | NodeType::Annotation
-                            )
-                        )
-                    })
-                })
-            {
-                self.member_method_ids
-                    .extend(methods.iter().map(|(_, id)| *id));
-            }
-        }
+        self.index_dispatch_members();
         self.build_c_preferred_impl();
+        self.link_import_declarations();
 
         self.indexes_built = true;
 
@@ -1366,6 +1535,74 @@ impl GraphBuilder {
         id
     }
 
+    pub(crate) fn register_signature_matcher(
+        &mut self,
+        file: &str,
+        matcher: rgctl_plugin_api::SignatureMatcher,
+    ) {
+        let file_id = self.intern_file(file);
+        self.signature_matchers.insert(file_id, matcher);
+    }
+
+    /// Select only among an established source family, never discover a receiver.
+    fn select_signature_candidate(
+        &self,
+        candidates: &[Uuid],
+        relation: &Relation,
+        eligible: impl Fn(&Uuid) -> bool,
+    ) -> Option<Option<Uuid>> {
+        use rgctl_plugin_api::SignatureMatch;
+        let call = relation.call_signature.as_deref()?;
+        let rel_file = self.lookup_file_id(&relation.location.file)?;
+        let matcher = self.signature_matchers.get(&rel_file)?;
+        let eligible = |id: &Uuid| {
+            eligible(id)
+                && (!relation.lexical_callable_target
+                    || ((relation.call_binding != rgctl_plugin_api::CallBinding::Named
+                        || self.symbol_files.get(id) == Some(&rel_file))
+                        && self
+                            .callable_identities
+                            .get(id)
+                            .map(AsRef::as_ref)
+                            .unwrap_or("")
+                            == relation.to_identity_discriminator_str().unwrap_or("")))
+        };
+        let mut ranked = Vec::new();
+        let mut missing = false;
+        let mut known = false;
+        for id in candidates.iter().filter(|id| eligible(id)) {
+            let Some(declaration) = self.callable_signatures.get(id) else {
+                missing = true;
+                continue;
+            };
+            known = true;
+            match matcher(declaration, call) {
+                SignatureMatch::Inapplicable => {}
+                SignatureMatch::Applicable(rank) => ranked.push((*id, rank, false)),
+                SignatureMatch::Possible(rank) => ranked.push((*id, rank, true)),
+            }
+        }
+        if !known {
+            return None;
+        }
+        if missing {
+            return Some(None);
+        }
+        let Some(best) = ranked.iter().map(|(_, rank, _)| *rank).min() else {
+            return Some(None);
+        };
+        let mut winners = ranked.iter().filter(|(_, rank, _)| *rank == best);
+        let winner = winners.next();
+        if winners.next().is_some()
+            || winner.is_some_and(|(_, _, possible)| *possible && ranked.len() > 1)
+        {
+            return Some(None);
+        }
+        // A less certain candidate can still win if it is the only applicable
+        // member of the proven family; no type-dependent tie is guessed.
+        Some(winner.map(|(id, _, _)| *id))
+    }
+
     /// Resolve only the supplied canonical identity. Do not fall back to a
     /// different overload if the exact identity is absent or ambiguous.
     fn resolve_callable_identity(
@@ -1407,7 +1644,7 @@ impl GraphBuilder {
                         && (!free_only || !self.member_method_ids.contains(id))
                 })
             })
-            .or_else(|| self.symbols_by_suffix.get(name).map(Vec::as_slice))?;
+            .or_else(|| self.symbols_by_suffix.get(name).map(SmallVec::as_slice))?;
         let mut known = false;
         let mut global = None;
         let mut local = None;
@@ -1459,11 +1696,17 @@ impl GraphBuilder {
         &self,
         name: &str,
         file: &str,
-        identity: Option<&str>,
-        arguments: Option<&str>,
+        evidence: (Option<&str>, Option<&str>),
         inherited_overloads: bool,
         free_only: bool,
+        proof: Option<&Relation>,
     ) -> Option<Option<Uuid>> {
+        let (identity, arguments) = evidence;
+        let typed_arguments = proof.is_some_and(|proof| proof.call_signature.is_some())
+            && self
+                .lookup_file_id(file)
+                .is_some_and(|file_id| self.signature_matchers.contains_key(&file_id));
+        let search_arguments = typed_arguments || (arguments.is_some() && identity.is_none());
         let direct = |name: &str| {
             let candidates = self
                 .symbols_by_qualified
@@ -1475,13 +1718,59 @@ impl GraphBuilder {
                             && (!free_only || !self.member_method_ids.contains(id))
                     })
                 })
-                .or_else(|| self.symbols_by_suffix.get(name).map(Vec::as_slice))?;
+                .or_else(|| self.symbols_by_suffix.get(name).map(SmallVec::as_slice))?;
+            if let Some(proof) = proof
+                && proof.relation_type == RelationType::Calls
+            {
+                if !candidates.iter().any(|id| {
+                    self.call_candidate_eligible(id, proof)
+                        && (!free_only || !self.member_method_ids.contains(id))
+                }) {
+                    return None;
+                }
+                // Canonical file/name identity is a declaration family, while
+                // a suffix bucket may also contain Owner::name methods. Keep
+                // the existing exact-family precedence before suffix ambiguity.
+                // Signature matchers still own overload selection when present.
+                if let Some(identity) = identity {
+                    if let Some(selected) =
+                        self.select_signature_candidate(candidates, proof, |id| {
+                            self.call_candidate_eligible(id, proof)
+                                && (!free_only || !self.member_method_ids.contains(id))
+                        })
+                    {
+                        return Some(selected);
+                    }
+                    let key: Cow<'_, str> = if identity.is_empty() {
+                        Cow::Borrowed(name)
+                    } else {
+                        Cow::Owned(format!("{name}\u{1f}{identity}"))
+                    };
+                    if let Some(id) = self
+                        .lookup_file_id(file)
+                        .and_then(|file| self.get_symbol_id(file, &key, NodeType::Function))
+                        .filter(|id| {
+                            candidates.contains(id)
+                                && self.call_candidate_eligible(id, proof)
+                                && (!free_only || !self.member_method_ids.contains(id))
+                        })
+                    {
+                        return Some(Some(id));
+                    }
+                }
+                return Some(self.resolve_call_family(candidates, proof, true, free_only));
+            }
             let eligible = |id: &Uuid| {
                 self.node_types.get(id) == Some(&NodeType::Function)
                     && (!free_only || !self.member_method_ids.contains(id))
             };
             if !candidates.iter().any(eligible) {
                 return None;
+            }
+            if let Some(proof) = proof
+                && let Some(selected) = self.select_signature_candidate(candidates, proof, eligible)
+            {
+                return Some(selected);
             }
             if let Some(identity) = identity {
                 return Some(
@@ -1521,40 +1810,47 @@ impl GraphBuilder {
             });
             Some(chosen)
         };
+        if inherited_overloads
+            && typed_arguments
+            && let Some(proof) = proof
+            && let Some((owner, method)) = split_owner_method(name)
+            && let Some(owner) = self.resolve_dispatch_type(owner, Some(file))
+        {
+            let candidates =
+                self.inherited_signature_candidates(self.override_resolver.chain(owner), method);
+            if !candidates.is_empty()
+                && let Some(selected) = self.select_signature_candidate(&candidates, proof, |id| {
+                    (!free_only || !self.member_method_ids.contains(id))
+                        && self.call_candidate_eligible(id, proof)
+                })
+            {
+                return Some(selected);
+            }
+        }
         let local = direct(name);
         if local.is_some_and(|found| found.is_some())
-            || local.is_some()
-                && !(inherited_overloads && arguments.is_some() && identity.is_none())
+            || local.is_some() && !(inherited_overloads && search_arguments)
         {
             return local;
         }
         let Some((owner, method)) = split_owner_method(name) else {
             return local;
         };
-        let owner_simple = type_simple_name(owner);
-        if !self.inheritance_bases.contains_key(owner_simple) {
+        let Some(owner_id) = self.resolve_dispatch_type(owner, Some(file)) else {
             return local;
-        }
-        let cached_chain;
-        let chain: &[String] = if let Some(cached) = self.mro_cache.get(owner_simple) {
-            cached.as_slice()
-        } else {
-            cached_chain = compute_mro_chain(owner, &self.inheritance_bases);
-            cached_chain.as_slice()
         };
         let mut key = String::with_capacity(name.len());
-        for ancestor in chain.iter().skip(1) {
+        for ancestor in self.override_resolver.chain(owner_id).iter().skip(1) {
+            let Some(ancestor) = self.dispatch_type_names.get(ancestor) else {
+                continue;
+            };
             for separator in [".", "::", "#"] {
                 key.clear();
                 key.push_str(ancestor);
                 key.push_str(separator);
                 key.push_str(method);
                 if let Some(found) = direct(&key) {
-                    if found.is_some()
-                        || !inherited_overloads
-                        || arguments.is_none()
-                        || identity.is_some()
-                    {
+                    if found.is_some() || !inherited_overloads || !search_arguments {
                         return Some(found);
                     }
                 }
@@ -1565,19 +1861,24 @@ impl GraphBuilder {
 
     /// Pre-warm MRO chains after inheritance relations finish so parallel Pass-2 reads `&self` lock-free.
     pub(crate) fn warm_mro_cache(&mut self) {
-        if self.inheritance_bases.is_empty() {
-            return;
-        }
-        let keys: Vec<String> = self.inheritance_bases.keys().cloned().collect();
-        for key in keys {
-            if !self.mro_cache.contains_key(key.as_str()) {
-                let chain = compute_mro_chain(&key, &self.inheritance_bases);
-                self.mro_cache.insert(key, chain);
-            }
-        }
+        self.prepare_dispatch();
     }
 
     fn resolve_from_endpoint_readonly(&self, relation: &Relation, is_calls: bool) -> Option<Uuid> {
+        if is_puppet_class_relation(relation)
+            && let Some(class) = self
+                .resolve_symbol_readonly_typed(
+                    &relation.from,
+                    &relation.location.file,
+                    None,
+                    None,
+                    Some(NodeType::PuppetClass),
+                    None,
+                )
+                .filter(|id| self.puppet_class_owns(*id, relation))
+        {
+            return Some(class);
+        }
         let expected_callable = is_calls.then_some(NodeType::Function);
         let exact_from = relation.from_identity_discriminator_str();
         let mut from_id = if let Some(identity) = exact_from {
@@ -1621,51 +1922,108 @@ impl GraphBuilder {
         relation: &Relation,
         scratch: &mut Pass2WorkerScratch,
     ) -> NonInheritancePlan {
-        let is_calls = relation.relation_type == RelationType::Calls;
-        let lang = relation.language_str();
-        if is_calls && lang == Some("c") && !self.c_preferred_impl.contains_key(&relation.to) {
-            let can_resolve = if let Some(&cached) = scratch.bare_fn_cache.get(relation.to.as_str())
-            {
-                cached.is_some()
-            } else {
-                let resolved = self.symbols_by_suffix.get(&relation.to).and_then(|ids| {
-                    self.unique_typed(ids, Some(NodeType::Function))
-                        .or_else(|| {
-                            single_c_preferred_impl(
-                                ids,
-                                &self.symbol_files,
-                                &self.interned_file_is_dot_c,
-                                &self.declaration_ids,
-                            )
-                        })
-                });
-                scratch.bare_fn_cache.insert(relation.to.clone(), resolved);
-                resolved.is_some()
-            };
-            if !can_resolve {
-                let mut from_id = self.resolve_symbol_readonly_typed(
-                    &relation.from,
-                    &relation.location.file,
-                    None,
-                    None,
-                    Some(NodeType::Function),
-                    Some(&mut scratch.bare_fn_cache),
-                );
-                if from_id.is_none() {
-                    from_id =
-                        self.unique_same_file_symbol(&relation.from, &relation.location.file, true);
-                }
-                if from_id.is_none() {
-                    from_id = self
-                        .symbols_by_qualified
-                        .get(&relation.from)
-                        .and_then(|ids| self.unique_typed(ids, Some(NodeType::Function)));
-                }
-                return NonInheritancePlan::FastRejectPark { from_id };
+        if relation.relation_type == RelationType::Calls {
+            if relation.import_call.is_some() && !relation.indirect_call {
+                return self.resolve_import_plan(relation);
             }
+            let cacheable = relation.call_binding == rgctl_plugin_api::CallBinding::Named
+                && !relation.indirect_call
+                && relation.dispatch.is_none()
+                && relation.receiver_type_lookup.is_none()
+                && relation.receiver_type_constraints.is_none()
+                && relation.extension_receiver_type.is_none()
+                && relation.to_qualified_hint.is_none()
+                && relation.to_type_hint.is_none()
+                && relation.fallback_qualified_hint.is_none()
+                && !relation.is_inferred_callable_owner()
+                && !relation.lexical_callable_target
+                && relation.call_signature.is_none()
+                && relation.to_identity_discriminator_str().is_none()
+                && relation.argument_identity_discriminator_str().is_none()
+                && relation.explicit_generic_arity_val().is_none()
+                && relation.to_qualified_hint_origin
+                    != rgctl_plugin_api::QualifiedNameOrigin::Package;
+            let to_id = if cacheable {
+                let lang = relation.language_str();
+                if lang == Some("c")
+                    && self
+                        .unique_same_file_symbol(&relation.to, &relation.location.file, true)
+                        .is_none()
+                {
+                    if let Some(&cached) = scratch.bare_c_call_cache.get(relation.to.as_str()) {
+                        cached
+                    } else {
+                        let resolved = self.resolve_bound_call_target(relation);
+                        scratch
+                            .bare_c_call_cache
+                            .insert(relation.to.clone(), resolved);
+                        resolved
+                    }
+                } else if let Some(file) = self.lookup_file_id(&relation.location.file) {
+                    let lang_static = match lang {
+                        Some("c") => Some("c"),
+                        Some("cpp") => Some("cpp"),
+                        Some("java") => Some("java"),
+                        Some("python") => Some("python"),
+                        Some("javascript") => Some("javascript"),
+                        Some("typescript") => Some("typescript"),
+                        Some("rust") => Some("rust"),
+                        Some("go") => Some("go"),
+                        Some("csharp") => Some("csharp"),
+                        Some("ruby") => Some("ruby"),
+                        Some("php") => Some("php"),
+                        Some("kotlin") => Some("kotlin"),
+                        Some("groovy") => Some("groovy"),
+                        _ => None,
+                    };
+                    if scratch.file_named_cache_file != Some(file)
+                        || scratch.file_named_cache_lang != lang_static
+                    {
+                        scratch.file_named_cache.clear();
+                        scratch.file_named_cache_file = Some(file);
+                        scratch.file_named_cache_lang = lang_static;
+                    }
+                    if lang_static.is_some() {
+                        if let Some(&cached) = scratch.file_named_cache.get(relation.to.as_str()) {
+                            cached
+                        } else {
+                            let resolved = self.resolve_bound_call_target(relation);
+                            scratch
+                                .file_named_cache
+                                .insert(relation.to.clone(), resolved);
+                            resolved
+                        }
+                    } else {
+                        self.resolve_bound_call_target(relation)
+                    }
+                } else {
+                    self.resolve_bound_call_target(relation)
+                }
+            } else {
+                self.resolve_bound_call_target(relation)
+            };
+            return NonInheritancePlan::Standard {
+                from_id: self.resolve_from_endpoint_readonly(relation, true),
+                to_id,
+                to_type_hint: relation.to_type_hint.clone(),
+                to_qualified_hint: relation.to_qualified_hint.clone(),
+                signature_call: relation.language_str() == Some("java")
+                    || relation.is_exact_callable_resolution()
+                    || relation.call_signature.is_some()
+                    || relation.dispatch.is_some(),
+            };
         }
+        if relation.import_call.is_some() && !relation.indirect_call {
+            return self.resolve_import_plan(relation);
+        }
+        let is_calls = false;
+        let lang = relation.language_str();
 
-        let expected_callable = is_calls.then_some(NodeType::Function);
+        let expected_callable = if is_puppet_class_relation(relation) {
+            Some(NodeType::PuppetClass)
+        } else {
+            is_calls.then_some(NodeType::Function)
+        };
         let from_id = self.resolve_from_endpoint_readonly(relation, is_calls);
         let (to_type_hint, to_qualified_hint) = self.enrich_go_type_hints(relation);
 
@@ -1676,21 +2034,28 @@ impl GraphBuilder {
             .unwrap_or(&relation.to);
         let explicit_to = relation.to_identity_discriminator_str();
         let argument_to = relation.argument_identity_discriminator_str();
-        let unresolved_generic =
-            relation.explicit_generic_arity_val().is_some() && explicit_to.is_none();
+        let unresolved_generic = relation.explicit_generic_arity_val().is_some()
+            && explicit_to.is_none()
+            && relation.call_signature.is_none();
 
-        let mut scoped = if is_calls && !relation.indirect_call {
-            if explicit_to.is_none() && argument_to.is_none() {
+        let mut scoped = if is_calls && !relation.indirect_call && relation.dispatch.is_some() {
+            self.resolve_dispatch_call(relation)
+        } else if let Some(identity) =
+            explicit_to.filter(|_| !is_calls && relation.relation_type == RelationType::Defines)
+        {
+            Some(self.resolve_callable_identity(target, &relation.location.file, identity))
+        } else if is_calls && !relation.indirect_call {
+            if explicit_to.is_none() && argument_to.is_none() && relation.call_signature.is_none() {
                 if let Some(&cached) = scratch.scoped_none_cache.get(target) {
                     cached
                 } else {
                     let res = self.resolve_scoped_callable(
                         target,
                         &relation.location.file,
-                        None,
-                        None,
+                        (None, None),
                         java_call,
                         false,
+                        Some(relation),
                     );
                     scratch.scoped_none_cache.insert(target.to_owned(), res);
                     res
@@ -1699,10 +2064,10 @@ impl GraphBuilder {
                 self.resolve_scoped_callable(
                     target,
                     &relation.location.file,
-                    explicit_to,
-                    argument_to,
+                    (explicit_to, argument_to),
                     java_call,
                     false,
+                    Some(relation),
                 )
             }
         } else {
@@ -1714,35 +2079,58 @@ impl GraphBuilder {
             scoped = self.resolve_scoped_callable(
                 &relation.to,
                 &relation.location.file,
-                None,
-                argument_to,
+                (None, argument_to),
                 java_call,
                 true,
+                Some(relation),
             );
         }
         let exact_id = if unresolved_generic {
             None
+        } else if !is_calls
+            && relation.to_qualified_hint_origin == rgctl_plugin_api::QualifiedNameOrigin::Package
+        {
+            self.symbols_by_qualified
+                .get(target)
+                .and_then(|ids| self.unique_typed(ids, expected_callable))
         } else {
             scoped.flatten()
         };
-        let signature_call = java_call || (is_calls && relation.is_exact_callable_resolution());
+        let exact_id = exact_id.or_else(|| {
+            if !is_calls
+                || self
+                    .symbols_by_qualified
+                    .get(target)
+                    .is_some_and(|ids| ids.iter().any(|id| self.is_callable_id(*id)))
+            {
+                return None;
+            }
+            let fallback = relation.fallback_qualified_hint.as_deref()?;
+            self.resolve_exact_fallback(fallback, relation)
+        });
+        let signature_call = java_call
+            || (is_calls
+                && (relation.is_exact_callable_resolution()
+                    || relation.call_signature.is_some()
+                    || relation.dispatch.is_some()));
         let ambiguous_java = signature_call
             && exact_id.is_none()
             && self
                 .symbols_by_qualified
                 .get(target)
                 .map(SmallVec::as_slice)
-                .or_else(|| self.symbols_by_suffix.get(target).map(Vec::as_slice))
+                .or_else(|| self.symbols_by_suffix.get(target).map(SmallVec::as_slice))
                 .is_some_and(|ids| self.unique_typed(ids, Some(NodeType::Function)).is_none());
         let mut to_id = if exact_id.is_some() {
             exact_id
         } else if relation.indirect_call
             || explicit_to.is_some()
-            || (is_calls
-                && relation.to_qualified_hint_origin
-                    == rgctl_plugin_api::QualifiedNameOrigin::Package)
+            || relation.to_qualified_hint_origin == rgctl_plugin_api::QualifiedNameOrigin::Package
             || ambiguous_java
-            || signature_call && (argument_to.is_some() || scoped == Some(None))
+            || signature_call
+                && (argument_to.is_some()
+                    || relation.call_signature.is_some()
+                    || scoped == Some(None))
         {
             None
         } else {
@@ -1761,7 +2149,9 @@ impl GraphBuilder {
         if to_id.is_none() && is_mainframe_relation(relation) {
             to_id = self.unique_same_file_symbol(&relation.to, &relation.location.file, is_calls);
         }
-        if to_id.is_none() {
+        if to_id.is_none()
+            && relation.to_qualified_hint_origin != rgctl_plugin_api::QualifiedNameOrigin::Package
+        {
             if let Some(id) = self.lookup_file_node(&relation.to, &relation.location.file) {
                 to_id = Some(id);
             } else if relation
@@ -1791,16 +2181,12 @@ impl GraphBuilder {
     ) -> Result<()> {
         match plan {
             NonInheritancePlan::Skip => Ok(()),
-            NonInheritancePlan::FastRejectPark { from_id } => {
-                if let Some(from) = from_id {
-                    self.park_relation_if_needed(
-                        relation,
-                        from,
-                        None,
-                        relation.to_type_hint.clone(),
-                        relation.to_qualified_hint.clone(),
-                    );
-                }
+            NonInheritancePlan::Imported {
+                from_id,
+                binding_id,
+                to_id,
+            } => {
+                self.apply_import_plan(relation, from_id, binding_id, to_id);
                 Ok(())
             }
             NonInheritancePlan::Standard {
@@ -1864,11 +2250,56 @@ impl GraphBuilder {
         relation: &Relation,
         runtime_stub_qns: Option<&mut FxHashSet<String>>,
     ) -> Result<()> {
+        if relation.relation_type == RelationType::Calls {
+            self.prepare_dispatch();
+            let plan =
+                self.resolve_non_inheritance_relation(relation, &mut Pass2WorkerScratch::default());
+            return match plan {
+                NonInheritancePlan::Imported {
+                    from_id,
+                    binding_id,
+                    to_id,
+                } => {
+                    self.apply_import_plan(relation, from_id, binding_id, to_id);
+                    Ok(())
+                }
+                NonInheritancePlan::Standard {
+                    from_id,
+                    mut to_id,
+                    to_type_hint,
+                    to_qualified_hint,
+                    signature_call,
+                } => self.finish_resolved_relation(
+                    relation,
+                    from_id,
+                    &mut to_id,
+                    to_type_hint,
+                    to_qualified_hint,
+                    signature_call,
+                    runtime_stub_qns,
+                ),
+                _ => Ok(()),
+            };
+        }
+        if relation.import_call.is_some() && !relation.indirect_call {
+            if let NonInheritancePlan::Imported {
+                from_id,
+                binding_id,
+                to_id,
+            } = self.resolve_import_plan(relation)
+            {
+                self.apply_import_plan(relation, from_id, binding_id, to_id);
+            }
+            return Ok(());
+        }
         let is_calls = relation.relation_type == RelationType::Calls;
         let lang = relation.language_str();
         if is_calls
             && lang == Some("c")
             && !self.c_preferred_impl.contains_key(&relation.to)
+            && self
+                .unique_same_file_symbol(&relation.to, &relation.location.file, true)
+                .is_none()
             && !self.suffix_resolve_cache.contains_key(&relation.to)
         {
             let can_resolve = self.symbols_by_suffix.get(&relation.to).is_some_and(|ids| {
@@ -1912,7 +2343,12 @@ impl GraphBuilder {
             }
         }
 
-        let expected_callable = is_calls.then_some(NodeType::Function);
+        let expected_callable = if is_puppet_class_relation(relation) {
+            Some(NodeType::PuppetClass)
+        } else {
+            is_calls.then_some(NodeType::Function)
+        };
+        let from_expected_callable = is_calls.then_some(NodeType::Function);
         let exact_from = relation.from_identity_discriminator_str();
         let mut from_id = if let Some(identity) = exact_from {
             self.resolve_callable_identity(&relation.from, &relation.location.file, identity)
@@ -1928,7 +2364,7 @@ impl GraphBuilder {
                     &relation.location.file,
                     None,
                     None,
-                    expected_callable,
+                    from_expected_callable,
                 )
             })
         };
@@ -1940,10 +2376,25 @@ impl GraphBuilder {
             from_id = self
                 .symbols_by_qualified
                 .get(&relation.from)
-                .and_then(|ids| self.unique_typed(ids, expected_callable));
+                .and_then(|ids| self.unique_typed(ids, from_expected_callable));
         }
         if from_id.is_none() && exact_from.is_none() && !is_calls {
             from_id = self.lookup_file_node(&relation.from, &relation.location.file);
+        }
+
+        if is_puppet_class_relation(relation)
+            && let Some(class) = self
+                .resolve_symbol_readonly_typed(
+                    &relation.from,
+                    &relation.location.file,
+                    None,
+                    None,
+                    Some(NodeType::PuppetClass),
+                    None,
+                )
+                .filter(|id| self.puppet_class_owns(*id, relation))
+        {
+            from_id = Some(class);
         }
 
         let (to_type_hint, to_qualified_hint) = self.enrich_go_type_hints(relation);
@@ -1955,16 +2406,23 @@ impl GraphBuilder {
             .unwrap_or(&relation.to);
         let explicit_to = relation.to_identity_discriminator_str();
         let argument_to = relation.argument_identity_discriminator_str();
-        let unresolved_generic =
-            relation.explicit_generic_arity_val().is_some() && explicit_to.is_none();
-        let mut scoped = if is_calls && !relation.indirect_call {
+        let unresolved_generic = relation.explicit_generic_arity_val().is_some()
+            && explicit_to.is_none()
+            && relation.call_signature.is_none();
+        let mut scoped = if is_calls && !relation.indirect_call && relation.dispatch.is_some() {
+            self.resolve_dispatch_call(relation)
+        } else if let Some(identity) =
+            explicit_to.filter(|_| !is_calls && relation.relation_type == RelationType::Defines)
+        {
+            Some(self.resolve_callable_identity(target, &relation.location.file, identity))
+        } else if is_calls && !relation.indirect_call {
             self.resolve_scoped_callable(
                 target,
                 &relation.location.file,
-                explicit_to,
-                argument_to,
+                (explicit_to, argument_to),
                 java_call,
                 false,
+                Some(relation),
             )
         } else {
             None
@@ -1974,39 +2432,62 @@ impl GraphBuilder {
             scoped = self.resolve_scoped_callable(
                 &relation.to,
                 &relation.location.file,
-                None,
-                argument_to,
+                (None, argument_to),
                 java_call,
                 true,
+                Some(relation),
             );
         }
         let exact_id = if unresolved_generic {
             None
+        } else if !is_calls
+            && relation.to_qualified_hint_origin == rgctl_plugin_api::QualifiedNameOrigin::Package
+        {
+            self.symbols_by_qualified
+                .get(target)
+                .and_then(|ids| self.unique_typed(ids, expected_callable))
         } else {
             scoped.flatten()
         };
-        let signature_call = java_call || (is_calls && relation.is_exact_callable_resolution());
+        let exact_id = exact_id.or_else(|| {
+            if !is_calls
+                || self
+                    .symbols_by_qualified
+                    .get(target)
+                    .is_some_and(|ids| ids.iter().any(|id| self.is_callable_id(*id)))
+            {
+                return None;
+            }
+            let fallback = relation.fallback_qualified_hint.as_deref()?;
+            self.resolve_exact_fallback(fallback, relation)
+        });
+        let signature_call = java_call
+            || (is_calls
+                && (relation.is_exact_callable_resolution()
+                    || relation.call_signature.is_some()
+                    || relation.dispatch.is_some()));
         let ambiguous_java = signature_call
             && exact_id.is_none()
             && self
                 .symbols_by_qualified
                 .get(target)
                 .map(SmallVec::as_slice)
-                .or_else(|| self.symbols_by_suffix.get(target).map(Vec::as_slice))
+                .or_else(|| self.symbols_by_suffix.get(target).map(SmallVec::as_slice))
                 .is_some_and(|ids| self.unique_typed(ids, Some(NodeType::Function)).is_none());
         let mut to_id = if exact_id.is_some() {
             exact_id
         } else if relation.indirect_call
             || explicit_to.is_some()
-            || (is_calls
-                && relation.to_qualified_hint_origin
-                    == rgctl_plugin_api::QualifiedNameOrigin::Package)
+            || relation.to_qualified_hint_origin == rgctl_plugin_api::QualifiedNameOrigin::Package
             || ambiguous_java
-            || signature_call && (argument_to.is_some() || scoped == Some(None))
+            || signature_call
+                && (argument_to.is_some()
+                    || relation.call_signature.is_some()
+                    || scoped == Some(None))
         {
             None
         } else {
-            self.resolve_symbol_tracked_typed(
+            self.resolve_symbol_tracked_with_mro(
                 &relation.to,
                 &relation.location.file,
                 to_qualified_hint
@@ -2014,12 +2495,15 @@ impl GraphBuilder {
                     .or(relation.to_qualified_hint.as_deref()),
                 to_type_hint.as_deref().or(relation.to_type_hint.as_deref()),
                 expected_callable,
+                !is_inheritance_relation(relation.relation_type),
             )
         };
         if to_id.is_none() && is_mainframe_relation(relation) {
             to_id = self.unique_same_file_symbol(&relation.to, &relation.location.file, is_calls);
         }
-        if to_id.is_none() {
+        if to_id.is_none()
+            && relation.to_qualified_hint_origin != rgctl_plugin_api::QualifiedNameOrigin::Package
+        {
             if let Some(id) = self.lookup_file_node(&relation.to, &relation.location.file) {
                 to_id = Some(id);
             } else if relation
@@ -2033,6 +2517,8 @@ impl GraphBuilder {
 
         if is_inheritance_relation(relation.relation_type)
             && let Some(to) = to_id
+            && !(is_puppet_class_relation(relation)
+                && self.node_types.get(&to) == Some(&NodeType::PuppetClass))
             && !matches!(
                 self.node_types.get(&to),
                 Some(
@@ -2071,13 +2557,30 @@ impl GraphBuilder {
         signature_call: bool,
         mut runtime_stub_qns: Option<&mut FxHashSet<String>>,
     ) -> Result<()> {
-        if relation.indirect_call {
+        if relation.language_str() == Some("csharp")
+            && is_inheritance_relation(relation.relation_type)
+            && let Some(owner) = from_id.filter(|id| self.dispatch_type_kinds.contains_key(id))
+            && !to_id.as_ref().is_some_and(|id| {
+                self.dispatch_type_kinds.contains_key(id) && !self.external_stub_ids.contains(id)
+            })
+        {
+            // An unavailable ancestor can supply a better overload. A stub
+            // preserves the written relationship, not a complete member set.
+            self.csharp_incomplete_bases.insert(owner);
+        }
+        if relation.indirect_call
+            || (relation.relation_type == RelationType::Calls
+                && relation.call_binding == rgctl_plugin_api::CallBinding::Unresolved)
+        {
             // Lexical values are not external declaration names. Keep the raw
             // fact and diagnostics, but never commit or park a guessed target
             // for a later name-based module merge.
             *to_id = None;
         }
-        if !relation.indirect_call && relation_allows_external_stub(relation) {
+        if !relation.indirect_call
+            && relation.relation_type != RelationType::Calls
+            && relation_allows_external_stub(relation)
+        {
             // Only stub unresolved *targets*. Stubbing missing `from` when
             // resolution is ambiguous invents phantom callers and inflates
             // Function counts on large Java repos.
@@ -2123,16 +2626,29 @@ impl GraphBuilder {
             }
         }
 
-        // Calls must target callables only — never Class field stubs via fuzzy suffix.
+        // Binding and extension/member precedence were selected by the shared
+        // resolver. Commit only real eligible callables; do not reinterpret an
+        // ordinary member as the provisional extension it took precedence over.
         if relation.relation_type == RelationType::Calls
             && let Some(to) = *to_id
-            && !self.is_callable_id(to)
+            && !self.call_base_candidate_eligible(&to, relation)
         {
             *to_id = None;
         }
 
+        let effective_qualified_hint = to_qualified_hint
+            .clone()
+            .or_else(|| relation.to_qualified_hint.clone());
+        let call_parkable = match relation.call_binding {
+            rgctl_plugin_api::CallBinding::Named => true,
+            rgctl_plugin_api::CallBinding::Receiver | rgctl_plugin_api::CallBinding::Qualified => {
+                effective_qualified_hint.is_some()
+            }
+            rgctl_plugin_api::CallBinding::Unresolved => false,
+        };
         if let Some(from) = from_id
             && !relation.indirect_call
+            && (relation.relation_type != RelationType::Calls || call_parkable)
         {
             self.park_relation_if_needed(
                 relation,
@@ -2152,9 +2668,7 @@ impl GraphBuilder {
                                 .map(str::to_string)
                         }
                     }),
-                to_qualified_hint
-                    .clone()
-                    .or_else(|| relation.to_qualified_hint.clone()),
+                effective_qualified_hint,
             );
         }
 
@@ -2190,6 +2704,13 @@ impl GraphBuilder {
             }
             let spilling = self.spill.is_some();
             let mut edge = Edge::new(from, to, edge_type);
+            // P3: no `edge.properties` while spilling. `call_site_line` has a pad
+            // column, so it goes straight into the spill key instead.
+            let spill_pad = if spilling && relation.relation_type == RelationType::Calls {
+                rgctl_graph::segmented_spill::call_site_line_pad(relation.location.start_line)
+            } else {
+                [0u8; 7]
+            };
             if !spilling && relation.relation_type == RelationType::Calls {
                 edge = edge.with_property(
                     "call_site_line".to_string(),
@@ -2214,31 +2735,7 @@ impl GraphBuilder {
                 }
             }
             if is_inheritance_relation(relation.relation_type) {
-                let child = type_simple_name(&relation.from);
-                let parent = type_simple_name(
-                    relation
-                        .to_qualified_hint
-                        .as_deref()
-                        .unwrap_or(relation.to.as_str()),
-                );
-                let is_iface = target_is_interface_node
-                    || matches!(
-                        relation.relation_type,
-                        RelationType::Implements | RelationType::IncludesClass
-                    )
-                    || relation.to_type_hint.as_deref().is_some_and(|h| {
-                        matches!(
-                            h.to_ascii_lowercase().as_str(),
-                            "interface" | "trait" | "module" | "annotation"
-                        )
-                    });
-                let prepend_front = !relation.metadata.is_null()
-                    && relation
-                        .metadata
-                        .get("mixin")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|m| matches!(m, "include" | "prepend"));
-                self.record_inheritance(child, parent, is_iface, prepend_front);
+                self.record_dispatch_base(from, to, relation);
             }
             if relation.relation_type == RelationType::AnnotatedWith
                 && !relation.metadata.is_null()
@@ -2297,7 +2794,7 @@ impl GraphBuilder {
             {
                 self.append_target_vocab(to, target_vocab);
             }
-            self.commit_edge(edge);
+            self.commit_edge_with_spill_pad(edge, spill_pad);
         }
         Ok(())
     }
@@ -2351,189 +2848,26 @@ impl GraphBuilder {
         node.token_bloom = Some(cur);
     }
 
-    fn record_inheritance(
-        &mut self,
-        child: &str,
-        parent: &str,
-        is_interface: bool,
-        prepend_front: bool,
-    ) {
-        if child.is_empty() || parent.is_empty() || child == parent {
-            return;
-        }
-        let entry = self.inheritance_bases.entry(child.to_string()).or_default();
-        if !entry.iter().any(|(p, _)| p == parent) {
-            if prepend_front {
-                entry.insert(0, (parent.to_string(), is_interface));
-            } else {
-                entry.push((parent.to_string(), is_interface));
-            }
-            self.mro_cache.clear();
-        }
-    }
-
-    /// Class-over-interface MRO: `self` → non-interface bases (DFS) → interfaces.
-    /// Good default for Java/TS/Kotlin/PHP and a sound ancestor walk for call resolve.
-    fn mro_chain_cached(&mut self, type_name: &str) -> Vec<String> {
-        let key = type_simple_name(type_name).to_string();
-        if let Some(cached) = self.mro_cache.get(key.as_str()) {
-            return cached.clone();
-        }
-        let out = compute_mro_chain(type_name, &self.inheritance_bases);
-        self.mro_cache.insert(key, out.clone());
-        out
-    }
-
-    /// Resolve `method` on `type_name` by walking the MRO (`sep` ∈ `.` / `::` / `#`).
+    /// Compatibility lookup over the same prepared declaration-identity index.
     fn resolve_via_mro(&mut self, type_name: &str, method: &str, skip_self: bool) -> Option<Uuid> {
-        if method.is_empty() || type_name.is_empty() {
-            return None;
-        }
-        // C / non-OOP corpora: skip String + Vec allocs when no inheritance graph.
-        if self.inheritance_bases.is_empty()
-            || !self
-                .inheritance_bases
-                .contains_key(type_simple_name(type_name))
-        {
-            return None;
-        }
-        let chain = self.mro_chain_cached(type_name);
-        self.lookup_method_on_chain(&chain, method, skip_self)
+        self.prepare_dispatch();
+        self.resolve_via_mro_ref(type_name, method, skip_self)
     }
 
-    fn resolve_via_mro_ref(&self, type_name: &str, method: &str, skip_self: bool) -> Option<Uuid> {
-        if method.is_empty() || type_name.is_empty() {
-            return None;
-        }
-        if self.inheritance_bases.is_empty()
-            || !self
-                .inheritance_bases
-                .contains_key(type_simple_name(type_name))
-        {
-            return None;
-        }
-        let chain = self
-            .mro_cache
-            .get(type_simple_name(type_name))
-            .cloned()
-            .unwrap_or_else(|| compute_mro_chain(type_name, &self.inheritance_bases));
-        self.lookup_method_on_chain(&chain, method, skip_self)
-    }
-
-    fn lookup_method_on_chain(
-        &self,
-        chain: &[String],
-        method: &str,
-        skip_self: bool,
-    ) -> Option<Uuid> {
-        // Always skip chain[0] (self): Step 2/3 already probed the receiver type
-        // via qualified/suffix indexes. Re-walking self through `type_methods`
-        // would collapse ambiguous FQNs (QE duplicate-qualified-name invariant).
-        // `skip_self` is retained for API clarity (super.* callers pass true).
-        let _ = skip_self;
-        // Reuse one buffer across separator probes — avoid `format!` per hop on
-        // the sequential merge / relation-resolution thread (AGENTS.md hot path).
-        let mut key = String::with_capacity(64);
-        for ancestor in chain.iter().skip(1) {
-            for sep in [".", "::", "#"] {
-                key.clear();
-                key.push_str(ancestor);
-                key.push_str(sep);
-                key.push_str(method);
-                if let Some(id) = self
-                    .symbols_by_qualified
-                    .get(&key)
-                    .and_then(|ids| self.unique_resolved_for(ids, true))
-                {
-                    return Some(id);
-                }
-                if let Some(id) = self
-                    .symbols_by_suffix
-                    .get(&key)
-                    .and_then(|ids| self.unique_resolved_for(ids, true))
-                {
-                    return Some(id);
-                }
-            }
-            if let Some(id) = self
-                .type_methods
-                .get(ancestor)
-                .and_then(|ms| unique_method_id(ms, method))
-            {
-                return Some(id);
-            }
-        }
-        None
+    fn resolve_via_mro_ref(&self, type_name: &str, method: &str, _skip_self: bool) -> Option<Uuid> {
+        let owner = self.resolve_dispatch_type(type_name, None)?;
+        // Own members were already checked with exact overload evidence. Never
+        // collapse an ambiguous direct family through the compatibility path.
+        self.override_resolver.resolve_method(owner, method, true)
     }
 
     /// Emit `EdgeType::Overrides` for every subtype method that shadows an ancestor.
     ///
     /// Call after inheritance relations are committed (end of pass 2).
     pub fn emit_mro_overrides(&mut self) {
-        if self.inheritance_bases.is_empty() || self.type_methods.is_empty() {
-            return;
-        }
-        let mut owners: Vec<String> = self.type_methods.keys().cloned().collect();
-        owners.sort_unstable();
-        let mut edges = Vec::new();
-        for owner in owners {
-            let methods = match self.type_methods.get(&owner) {
-                Some(m) => m.clone(),
-                None => continue,
-            };
-            let chain = self.mro_chain_cached(&owner);
-            if chain.len() < 2 {
-                continue;
-            }
-            for (method, child_id) in methods {
-                for ancestor in chain.iter().skip(1) {
-                    if self
-                        .method_override_owners
-                        .get(&child_id)
-                        .is_some_and(|owner| {
-                            owner != ancestor && type_simple_name(owner) != ancestor
-                        })
-                    {
-                        continue;
-                    }
-                    let Some(methods) = self.type_methods.get(ancestor) else {
-                        continue;
-                    };
-                    let identity = self.method_identities.get(&child_id);
-                    let mut candidates: Vec<_> = methods
-                        .iter()
-                        .filter(|(name, id)| {
-                            name == &method && self.method_identities.get(id) == identity
-                        })
-                        .map(|(_, id)| *id)
-                        .collect();
-                    // A paired declaration must not hide its runtime body.
-                    if candidates
-                        .iter()
-                        .any(|id| !self.declaration_ids.contains(id))
-                    {
-                        candidates.retain(|id| !self.declaration_ids.contains(id));
-                    }
-                    if candidates.len() != 1
-                        && !(self.signature_families.contains(&child_id)
-                            && !candidates.is_empty()
-                            && candidates
-                                .iter()
-                                .all(|id| self.signature_families.contains(id)))
-                    {
-                        continue;
-                    }
-                    for ancestor_id in candidates {
-                        if ancestor_id != child_id {
-                            edges.push(Edge::new(child_id, ancestor_id, EdgeType::Overrides));
-                        }
-                    }
-                    break; // nearest ancestor with a matching dispatch contract
-                }
-            }
-        }
-        for edge in edges {
-            self.commit_edge(edge);
+        self.prepare_dispatch();
+        for (child, parent) in self.override_resolver.override_pairs() {
+            self.commit_edge(Edge::new(child, parent, EdgeType::Overrides));
         }
     }
 
@@ -3027,14 +3361,10 @@ impl GraphBuilder {
 
     fn matches_expected(&self, id: &Uuid, expected: Option<NodeType>) -> bool {
         match expected {
-            None => true,
+            None => self.node_types.get(id) != Some(&NodeType::Import),
             Some(NodeType::Function) => self.is_callable_id(*id),
             Some(kind) => self.node_types.get(id) == Some(&kind),
         }
-    }
-
-    fn unique_resolved_for(&self, ids: &[Uuid], calls_only: bool) -> Option<Uuid> {
-        self.unique_typed(ids, calls_only.then_some(NodeType::Function))
     }
 
     fn unique_same_file_symbol(&self, name: &str, file: &str, calls_only: bool) -> Option<Uuid> {
@@ -3084,7 +3414,7 @@ impl GraphBuilder {
             .symbols_by_qualified
             .get(name)
             .map(SmallVec::as_slice)
-            .or_else(|| self.symbols_by_suffix.get(name).map(Vec::as_slice))?;
+            .or_else(|| self.symbols_by_suffix.get(name).map(SmallVec::as_slice))?;
         let mut result = None;
         for id in candidates {
             let nt = *self.node_types.get(id)?;
@@ -3245,6 +3575,18 @@ impl GraphBuilder {
         type_hint: Option<&str>,
         expected: Option<NodeType>,
     ) -> Option<Uuid> {
+        self.resolve_symbol_tracked_with_mro(name, file, qualified_hint, type_hint, expected, true)
+    }
+
+    fn resolve_symbol_tracked_with_mro(
+        &mut self,
+        name: &str,
+        file: &str,
+        qualified_hint: Option<&str>,
+        type_hint: Option<&str>,
+        expected: Option<NodeType>,
+        allow_inherited_methods: bool,
+    ) -> Option<Uuid> {
         self.resolution_stats.total_calls += 1;
 
         // 1. Try exact match in current file (probe qualified_hint first when present).
@@ -3286,6 +3628,9 @@ impl GraphBuilder {
 
         // 3. Try type hint + simple name (O(1)); walk MRO when the subtype
         //    did not declare the method (inherited Calls would otherwise drop).
+        // Inheritance endpoints retain direct type-qualified lookup, but must
+        // not enter inherited-method lookup while bases are being collected.
+        // Pass 2 prepares the complete hierarchy after recording all bases.
         if let Some(type_name) = type_hint {
             self.resolution_stats.type_hint_scans += 1;
             let simple_name = method_simple_name(name, qualified_hint);
@@ -3313,11 +3658,14 @@ impl GraphBuilder {
                 }
             }
 
-            if let Some(id) = self.resolve_via_mro(type_name, simple_name, skip_self) {
+            if allow_inherited_methods
+                && let Some(id) = self.resolve_via_mro(type_name, simple_name, skip_self)
+            {
                 self.resolution_stats.type_hint_hits += 1;
                 return Some(id);
             }
-        } else if let Some(hint) = qualified_hint
+        } else if allow_inherited_methods
+            && let Some(hint) = qualified_hint
             && let Some((owner, method)) = split_owner_method(hint)
         {
             // Qualified hint alone (e.g. `Child.run`) — walk MRO when Child has no `run`.
@@ -3562,6 +3910,231 @@ fn is_callable_kind(kind: NodeType) -> bool {
     )
 }
 
+pub(crate) fn overload_disc_for_symbol(symbol: &Symbol) -> u64 {
+    overload_disc(symbol)
+}
+
+fn canonical_symbol_name(symbol: &Symbol) -> &str {
+    symbol
+        .import_binding
+        .as_ref()
+        .map_or(symbol.name.as_str(), |binding| binding.local.as_ref())
+}
+
+fn canonical_symbol_qualified_name<'a>(
+    symbol: &'a Symbol,
+    qn_override: Option<&'a str>,
+) -> Option<&'a str> {
+    symbol
+        .import_binding
+        .as_ref()
+        .map(|binding| binding.target.as_ref())
+        .or(qn_override)
+        .or(symbol.qualified_name.as_deref())
+}
+
+/// Construct the canonical [`Node`] for `symbol` (shared between parallel extract workers and
+/// the merge-thread fallback so pre-encoded bytes match bit-for-bit).
+pub(crate) fn build_node_from_symbol(
+    symbol: &Symbol,
+    qn_override: Option<&str>,
+    body: Option<&str>,
+    code_hash: Option<String>,
+    prep: Option<&SymbolPass1Prep>,
+    metrics: Option<&ComplexityMetrics>,
+) -> Node {
+    let node_type = symbol_type_to_node_type(symbol.symbol_type);
+    let discriminator_opt = symbol
+        .identity_discriminator_str()
+        .filter(|v| !v.is_empty());
+
+    let start_byte = prep.and_then(|p| p.start_byte).or(symbol.start_byte);
+    let end_byte = prep.and_then(|p| p.end_byte).or(symbol.end_byte);
+    let name_rel_offset = prep
+        .and_then(|p| p.name_rel_offset)
+        .or(symbol.name_rel_offset);
+    let name_token_len = prep
+        .and_then(|p| p.name_token_len)
+        .or(symbol.name_token_len);
+    let name_span_overflow = prep
+        .and_then(|p| p.name_span_overflow)
+        .or(symbol.name_span_overflow);
+
+    let mut node = Node::new(node_type, canonical_symbol_name(symbol))
+        .with_file_path(symbol.location.file.clone())
+        .with_location(symbol.location.start_line, symbol.location.end_line)
+        .with_byte_spans(
+            start_byte,
+            end_byte,
+            name_rel_offset,
+            name_token_len,
+            name_span_overflow,
+        );
+    node.visibility = derive_symbol_visibility(symbol);
+
+    if let Some(qn) = canonical_symbol_qualified_name(symbol, qn_override) {
+        node = node.with_qualified_name(qn);
+    }
+    if let Some(sig) = &symbol.signature {
+        node = node.with_signature(sig.clone());
+    }
+    if let Some(ret) = &symbol.return_type {
+        node = node.with_return_type(ret.clone());
+    }
+    if !symbol.parameters.is_empty() {
+        node = node.with_parameters(
+            symbol
+                .parameters
+                .iter()
+                .cloned()
+                .map(graph_parameter_from_plugin)
+                .collect(),
+        );
+    }
+
+    if let Some(code_hash) = code_hash {
+        node = node.with_code_hash(code_hash);
+    }
+
+    let semantic_tags = if symbol.metadata.is_null() {
+        None
+    } else {
+        symbol
+            .metadata
+            .get("semantic_tags")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+    };
+    if let Some(bloom) = prep.and_then(|p| p.token_bloom) {
+        node = node.with_token_bloom(bloom);
+    } else if should_sketch_symbol(symbol.symbol_type, semantic_tags.is_some()) {
+        let bloom = build_token_bloom(
+            &symbol.name,
+            symbol.qualified_name.as_deref(),
+            symbol.signature.as_deref(),
+            body,
+            semantic_tags,
+        );
+        node = node.with_token_bloom(bloom);
+    }
+
+    let lang_str = symbol.language_str();
+    let role_str = symbol.callable_role_str();
+    let persist_role = role_str == Some("declaration")
+        || (lang_str == Some("typescript") && role_str == Some("implementation"));
+    let superseded = symbol.is_superseded_definition();
+    let override_id = symbol.override_identity_str();
+    let override_owner = symbol.override_owner_str();
+    let param_id = symbol.parameter_identity_str();
+    let generic_arity = symbol.generic_arity_val();
+
+    let prop_cap = usize::from(!symbol.modifiers.is_empty())
+        + usize::from(symbol.documentation.is_some())
+        + if metrics.is_some() { 5 } else { 0 }
+        + usize::from(lang_str.is_some())
+        + usize::from(persist_role)
+        + usize::from(superseded)
+        + usize::from(override_id.is_some())
+        + usize::from(override_owner.is_some())
+        + usize::from(param_id.is_some())
+        + usize::from(generic_arity.is_some());
+    if prop_cap > 0 {
+        node.properties.reserve(prop_cap);
+    }
+
+    if let Some(lang) = lang_str {
+        node.properties
+            .insert("language".to_string(), lang.to_owned());
+    }
+    if !symbol.modifiers.is_empty() {
+        node.properties
+            .insert("modifiers".to_string(), symbol.modifiers.join(" "));
+    }
+    if let Some(doc) = &symbol.documentation {
+        node.properties
+            .insert("documentation".to_string(), doc.clone());
+    }
+    if let Some(m) = metrics {
+        node.properties
+            .insert("cyclomatic".to_string(), m.cyclomatic.to_string());
+        node.properties
+            .insert("cognitive".to_string(), m.cognitive.to_string());
+        node.properties.insert("loc".to_string(), m.loc.to_string());
+        node.properties
+            .insert("nesting_depth".to_string(), m.nesting_depth.to_string());
+        node.properties
+            .insert("returns".to_string(), m.returns.to_string());
+    }
+    if persist_role && let Some(role) = role_str {
+        node.properties
+            .insert("callable_role".to_string(), role.to_string());
+    }
+    if superseded {
+        node.properties
+            .insert("superseded_definition".to_string(), "true".to_string());
+    }
+    if let Some(dispatch) = override_id
+        && (dispatch.is_empty() || discriminator_opt != Some(dispatch))
+    {
+        node.properties
+            .insert("override_identity".to_string(), dispatch.to_owned());
+    }
+    if let Some(owner) = override_owner {
+        node.properties
+            .insert("override_owner".to_string(), owner.to_owned());
+    }
+    if let Some(params) = param_id {
+        node.properties
+            .insert("parameter_identity".to_string(), params.to_owned());
+    }
+    if let Some(arity) = generic_arity {
+        node.properties
+            .insert("generic_arity".to_string(), arity.to_string());
+    }
+    if let Some(obj) = symbol.metadata.as_object() {
+        for (k, v) in obj {
+            if k == rgctl_plugin_api::COMPLEXITY_META_KEY
+                || matches!(
+                    k.as_str(),
+                    "source_start_byte"
+                        | "source_end_byte"
+                        | "identity_discriminator"
+                        | "language"
+                        | "callable_role"
+                        | "override_identity"
+                        | "override_owner"
+                        | "parameter_identity"
+                        | "generic_arity"
+                        | "superseded_definition"
+                )
+            {
+                continue;
+            }
+            let prop_val = match v {
+                serde_json::Value::String(s) => Some(s.clone()),
+                serde_json::Value::Bool(b) => Some(b.to_string()),
+                serde_json::Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            };
+            if let Some(s) = prop_val {
+                if k == "kind" && s == "field" {
+                    node = node.with_label("field".to_string());
+                }
+                node.properties.insert(k.clone(), s);
+            }
+        }
+    }
+
+    if let Some(discriminator) = discriminator_opt {
+        node = node.with_identity_discriminator(discriminator);
+    }
+    if let Some(discriminator) = import_identity::discriminator(symbol) {
+        node = node.with_identity_discriminator(discriminator);
+    }
+    includes::canonicalize_reference(symbol, &mut node);
+    node
+}
+
 fn overload_disc(symbol: &Symbol) -> u64 {
     let mut hasher = blake3::Hasher::new();
     if let Some(sig) = symbol.signature.as_deref() {
@@ -3653,22 +4226,6 @@ fn unique_resolved(ids: &[Uuid]) -> Option<Uuid> {
 }
 
 /// Return the sole method UUID for `method` on an owner, or `None` if ambiguous.
-fn unique_method_id(ms: &[(String, Uuid)], method: &str) -> Option<Uuid> {
-    let mut found: Option<Uuid> = None;
-    for (m, id) in ms {
-        if m != method {
-            continue;
-        }
-        match found {
-            None => found = Some(*id),
-            Some(prev) if prev == *id => {}
-            Some(_) => return None,
-        }
-    }
-    found
-}
-
-/// When a C symbol appears in both `.h` and `.c`, prefer the sole `.c` definition.
 fn single_c_preferred_impl(
     ids: &[Uuid],
     symbol_files: &FxHashMap<Uuid, u32>,
@@ -4133,106 +4690,6 @@ pub(crate) fn is_inheritance_relation(rt: RelationType) -> bool {
     )
 }
 
-fn compute_mro_chain(type_name: &str, bases: &HashMap<String, Vec<(String, bool)>>) -> Vec<String> {
-    let key = type_simple_name(type_name);
-    let mut visiting = std::collections::HashSet::new();
-    let mut memo: HashMap<String, Vec<String>> = HashMap::new();
-    if let Some(c3) = compute_c3_mro(key, bases, &mut visiting, &mut memo) {
-        return c3;
-    }
-
-    let mut out = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    fn walk(
-        name: &str,
-        bases: &HashMap<String, Vec<(String, bool)>>,
-        out: &mut Vec<String>,
-        seen: &mut std::collections::HashSet<String>,
-    ) {
-        if !seen.insert(name.to_string()) {
-            return;
-        }
-        out.push(name.to_string());
-        let Some(direct) = bases.get(name) else {
-            return;
-        };
-        let (classes, ifaces): (Vec<_>, Vec<_>) =
-            direct.iter().cloned().partition(|(_, iface)| !*iface);
-        for (base, _) in classes.into_iter().chain(ifaces) {
-            walk(&base, bases, out, seen);
-        }
-    }
-    walk(key, bases, &mut out, &mut seen);
-    out
-}
-
-fn compute_c3_mro(
-    name: &str,
-    bases: &HashMap<String, Vec<(String, bool)>>,
-    visiting: &mut std::collections::HashSet<String>,
-    memo: &mut HashMap<String, Vec<String>>,
-) -> Option<Vec<String>> {
-    if let Some(cached) = memo.get(name) {
-        return Some(cached.clone());
-    }
-    if !visiting.insert(name.to_string()) {
-        return None;
-    }
-    let Some(direct) = bases.get(name) else {
-        visiting.remove(name);
-        let single = vec![name.to_string()];
-        memo.insert(name.to_string(), single.clone());
-        return Some(single);
-    };
-    let (classes, ifaces): (Vec<_>, Vec<_>) =
-        direct.iter().cloned().partition(|(_, iface)| !*iface);
-    let ordered_parents: Vec<String> = classes.into_iter().chain(ifaces).map(|(p, _)| p).collect();
-    if ordered_parents.is_empty() {
-        visiting.remove(name);
-        let single = vec![name.to_string()];
-        memo.insert(name.to_string(), single.clone());
-        return Some(single);
-    }
-
-    let mut sequences: Vec<std::collections::VecDeque<String>> =
-        Vec::with_capacity(ordered_parents.len() + 1);
-    for parent in &ordered_parents {
-        let parent_mro = compute_c3_mro(parent, bases, visiting, memo)?;
-        sequences.push(parent_mro.into_iter().collect());
-    }
-    sequences.push(ordered_parents.into_iter().collect());
-
-    let mut result = vec![name.to_string()];
-    loop {
-        sequences.retain(|seq| !seq.is_empty());
-        if sequences.is_empty() {
-            break;
-        }
-        let mut chosen: Option<String> = None;
-        for seq in &sequences {
-            let candidate = &seq[0];
-            let in_any_tail = sequences
-                .iter()
-                .any(|other| other.iter().skip(1).any(|item| item == candidate));
-            if !in_any_tail {
-                chosen = Some(candidate.clone());
-                break;
-            }
-        }
-        let head = chosen?;
-        result.push(head.clone());
-        for seq in &mut sequences {
-            if seq.front() == Some(&head) {
-                seq.pop_front();
-            }
-        }
-    }
-
-    visiting.remove(name);
-    memo.insert(name.to_string(), result.clone());
-    Some(result)
-}
-
 /// Strip known source/header file extensions from import paths (e.g. `package:foo/client.dart` →
 /// `package:foo/client`, `openssl/ssl.h` → `openssl/ssl`) before extracting the trailing binding stem.
 fn strip_import_extension(module: &str) -> &str {
@@ -4307,2688 +4764,6 @@ fn is_super_call(name: &str, qualified_hint: Option<&str>, type_name: &str) -> b
         || probe.starts_with("super#")
         || name == "super"
 }
-
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use rgctl_plugin_api::{ConfigValueType, SourceLocation, SymbolType};
-
-    #[test]
-    fn derive_symbol_visibility_precedence() {
-        use rgctl_plugin_api::SymbolVisibility as SV;
-        let mut s = sample_symbol();
-        // 1. Plugin-typed wins.
-        s.visibility = SV::Private;
-        assert_eq!(derive_symbol_visibility(&s), SV::Private);
-        s.visibility = SV::Unknown;
-        // 2. Metadata `visibility` marker (Java plugins).
-        s.metadata = serde_json::json!({"visibility": "public"});
-        assert_eq!(derive_symbol_visibility(&s), SV::Public);
-        s.metadata = serde_json::Value::Null;
-        // 3. Modifier tokens (declaration order; first visibility token wins).
-        s.modifiers = vec!["async".to_string(), "pub".to_string()];
-        assert_eq!(derive_symbol_visibility(&s), SV::Public);
-        s.modifiers = vec!["pub(crate)".to_string()];
-        assert_eq!(derive_symbol_visibility(&s), SV::Internal);
-        s.modifiers = vec!["private".to_string()];
-        assert_eq!(derive_symbol_visibility(&s), SV::Private);
-        s.modifiers = vec!["static".to_string(), "final".to_string()];
-        assert_eq!(
-            derive_symbol_visibility(&s),
-            SV::Unknown,
-            "non-visibility tokens"
-        );
-        // 4a. Go uppercase-initial exports.
-        s.modifiers = vec![];
-        s.name = "CorrectnessRoot".to_string();
-        s.language = Some(std::borrow::Cow::Borrowed("go"));
-        assert_eq!(derive_symbol_visibility(&s), SV::Public);
-        s.name = "correctnessRoot".to_string();
-        assert_eq!(derive_symbol_visibility(&s), SV::Unknown);
-        // 4b. Elixir def/defp kind metadata.
-        s.language = Some(std::borrow::Cow::Borrowed("elixir"));
-        s.name = "handle_call".to_string();
-        s.metadata = serde_json::json!({"kind": "def"});
-        assert_eq!(derive_symbol_visibility(&s), SV::Public);
-        s.metadata = serde_json::json!({"kind": "defp"});
-        assert_eq!(derive_symbol_visibility(&s), SV::Private);
-    }
-
-    fn sample_symbol() -> Symbol {
-        Symbol {
-            name: "main".to_string(),
-            symbol_type: SymbolType::Function,
-            qualified_name: None,
-            location: SourceLocation {
-                file: "src/main.rs".to_string(),
-                start_line: 1,
-                end_line: 3,
-                start_column: 0,
-                end_column: 1,
-            },
-            signature: Some("fn main()".to_string()),
-            return_type: None,
-            parameters: vec![],
-            fields: vec![],
-            modifiers: vec![],
-            documentation: None,
-            metadata: serde_json::json!({}),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn java_overloaded_callers_and_literal_targets_are_independent() {
-        let registry = std::sync::Arc::new(rgctl_languages::default_registry());
-        let extractor = crate::Extractor::new(registry);
-        let source = br#"package demo;
-class Library {
- static int intHelper() { return 1; }
- static int stringHelper() { return 2; }
- static int quote(int value) { return intHelper(); }
- static int quote(String value) { return stringHelper(); }
- static int runInt() { return quote(7); }
- static int runString() { return quote("hello"); }
-}"#;
-        let extraction = extractor
-            .extract_file_with_source(Path::new("Library.java"), source.to_vec())
-            .unwrap();
-        let mut builder = GraphBuilder::new();
-        extractor
-            .populate_graph(&[extraction], &mut builder)
-            .unwrap();
-        let (nodes, edges) = builder.into_graph();
-        let find = |name: &str, identity: Option<&str>| {
-            nodes
-                .iter()
-                .find(|n| {
-                    n.name == name && identity.is_none_or(|i| n.identity_discriminator() == Some(i))
-                })
-                .unwrap()
-                .id
-        };
-        let calls = |from, to| {
-            edges
-                .iter()
-                .any(|e| e.from == from && e.to == to && e.edge_type == EdgeType::Calls)
-        };
-        let int = find("quote", Some("(int)"));
-        let string = find("quote", Some("(String)"));
-        assert!(calls(int, find("intHelper", None)));
-        assert!(calls(string, find("stringHelper", None)));
-        assert!(!calls(int, find("stringHelper", None)));
-        assert!(calls(find("runInt", None), int));
-        assert!(!calls(find("runInt", None), string));
-        assert!(calls(find("runString", None), string));
-    }
-
-    #[test]
-    fn java_overloads_survive_snapshots_body_changes_line_shifts_and_removal() {
-        use crate::Extractor;
-        use rgctl_graph::{
-            SnapshotNodeStore, stable_key_from_node, stable_key_from_row,
-            write_columnar_from_nodes_edges,
-        };
-        let registry = std::sync::Arc::new(rgctl_languages::default_registry());
-        let extractor = Extractor::new(registry);
-        let baseline = include_bytes!(
-            "../../../tests/fixtures/tier1_identity_dependencies/java/dependencies/library/baseline/demo/Library.java"
-        );
-        let candidate = include_bytes!(
-            "../../../tests/fixtures/tier1_identity_dependencies/java/dependencies/library/candidate/demo/Library.java"
-        );
-        let build = |source: &[u8]| {
-            let extraction = extractor
-                .extract_file_with_source(Path::new("Library.java"), source.to_vec())
-                .unwrap();
-            let mut builder = GraphBuilder::new();
-            extractor
-                .populate_graph(&[extraction], &mut builder)
-                .unwrap();
-            let (nodes, edges) = builder.into_graph();
-            let temporary = tempfile::tempdir().unwrap();
-            let path = temporary.path().join("graph.snapshot.bin");
-            write_columnar_from_nodes_edges(nodes.clone(), edges, &path).unwrap();
-            let store = SnapshotNodeStore::open(&path).unwrap();
-            let col = store.columnar().unwrap();
-            for index in 0..col.node_count() {
-                let node = col.materialize_node_at(index).unwrap();
-                assert_eq!(
-                    stable_key_from_row(col, index).unwrap(),
-                    stable_key_from_node(&node)
-                );
-            }
-            nodes
-                .into_iter()
-                .filter(|node| node.name == "quote")
-                .map(|node| {
-                    let restored = store.get_node(node.id).unwrap().unwrap();
-                    assert_eq!(
-                        restored.identity_discriminator(),
-                        node.identity_discriminator()
-                    );
-                    (
-                        node.identity_discriminator().unwrap().to_owned(),
-                        (node.id, node.code_hash.clone()),
-                    )
-                })
-                .collect::<std::collections::BTreeMap<_, _>>()
-        };
-        let before = build(baseline);
-        let after = build(candidate);
-        assert_eq!(before.len(), 2);
-        assert_eq!(after.len(), 2);
-        assert_ne!(before["(int)"].0, before["(String)"].0);
-        assert_eq!(before["(int)"], after["(int)"]);
-        assert_eq!(before["(String)"].0, after["(String)"].0);
-        assert_ne!(before["(String)"].1, after["(String)"].1);
-        let shifted = format!("\n\n{}", std::str::from_utf8(baseline).unwrap());
-        assert_eq!(before, build(shifted.as_bytes()));
-        let removed = std::str::from_utf8(baseline).unwrap().replace(
-            "    public static int quote(String value) {\n        return value.length();\n    }\n",
-            "",
-        );
-        let remaining = build(removed.as_bytes());
-        assert_eq!(remaining.len(), 1);
-        assert_eq!(remaining["(int)"], before["(int)"]);
-    }
-
-    #[test]
-    fn java_annotated_with_resolves_package_qualified_annotation() {
-        let mut builder = GraphBuilder::new();
-        let marker_file = builder.ensure_file_node(Path::new("Marker.java"));
-        let foo_file = builder.ensure_file_node(Path::new("Foo.java"));
-
-        let annotation = Symbol {
-            name: "Marker".to_string(),
-            symbol_type: SymbolType::Annotation,
-            qualified_name: Some("demo.Marker".to_string()),
-            location: SourceLocation {
-                file: "Marker.java".to_string(),
-                start_line: 1,
-                end_line: 1,
-                start_column: 0,
-                end_column: 1,
-            },
-            signature: None,
-            return_type: None,
-            parameters: vec![],
-            fields: vec![],
-            modifiers: vec!["public".into()],
-            documentation: None,
-            metadata: serde_json::json!({ "language": "java" }),
-            ..Default::default()
-        };
-        let method = Symbol {
-            name: "bar".to_string(),
-            symbol_type: SymbolType::Function,
-            qualified_name: Some("demo.Foo.bar".to_string()),
-            location: SourceLocation {
-                file: "Foo.java".to_string(),
-                start_line: 3,
-                end_line: 4,
-                start_column: 0,
-                end_column: 1,
-            },
-            signature: None,
-            return_type: None,
-            parameters: vec![],
-            fields: vec![],
-            modifiers: vec!["public".into()],
-            documentation: None,
-            metadata: serde_json::json!({ "language": "java" }),
-            ..Default::default()
-        };
-        builder.add_symbol(&annotation, marker_file);
-        builder.add_symbol(&method, foo_file);
-        builder
-            .add_relation(&Relation {
-                from: "demo.Foo.bar".to_string(),
-                to: "Marker".to_string(),
-                relation_type: RelationType::AnnotatedWith,
-                location: SourceLocation {
-                    file: "Foo.java".to_string(),
-                    start_line: 3,
-                    end_line: 3,
-                    start_column: 0,
-                    end_column: 1,
-                },
-                metadata: serde_json::json!({ "language": "java" }),
-                to_qualified_hint: None,
-                to_type_hint: None,
-                ..Default::default()
-            })
-            .unwrap();
-
-        assert!(
-            builder
-                .edges
-                .iter()
-                .any(|e| e.edge_type == EdgeType::AnnotatedWith),
-            "AnnotatedWith edge must resolve Marker via dotted QN suffix index"
-        );
-    }
-
-    #[test]
-    fn instantiates_unresolved_type_creates_stub_and_edge() {
-        let mut builder = GraphBuilder::new();
-        let file_id = builder.ensure_file_node(Path::new("C.java"));
-        let method = Symbol {
-            name: "m".to_string(),
-            symbol_type: SymbolType::Function,
-            qualified_name: Some("C.m".to_string()),
-            location: SourceLocation {
-                file: "C.java".to_string(),
-                start_line: 2,
-                end_line: 3,
-                start_column: 0,
-                end_column: 1,
-            },
-            signature: None,
-            return_type: None,
-            parameters: vec![],
-            fields: vec![],
-            modifiers: vec![],
-            documentation: None,
-            metadata: serde_json::json!({ "language": "java" }),
-            ..Default::default()
-        };
-        builder.add_symbol(&method, file_id);
-        builder
-            .add_relation(&Relation {
-                from: "C.m".to_string(),
-                to: "String".to_string(),
-                relation_type: RelationType::Instantiates,
-                location: SourceLocation {
-                    file: "C.java".to_string(),
-                    start_line: 2,
-                    end_line: 2,
-                    start_column: 0,
-                    end_column: 1,
-                },
-                metadata: serde_json::json!({ "language": "java" }),
-                to_qualified_hint: Some("java.lang.String".to_string()),
-                to_type_hint: None,
-                ..Default::default()
-            })
-            .unwrap();
-
-        let stub = builder
-            .nodes()
-            .iter()
-            .find(|n| {
-                n.name == "String"
-                    && n.properties.get("is_external_stub").map(String::as_str) == Some("true")
-            })
-            .expect("String stub");
-        assert_eq!(stub.node_type, NodeType::Class);
-        assert!(
-            builder
-                .edges
-                .iter()
-                .any(|e| { e.edge_type == EdgeType::Instantiates && e.to == stub.id })
-        );
-    }
-
-    #[test]
-    fn extends_unresolved_superclass_creates_stub_and_edge() {
-        let mut builder = GraphBuilder::new();
-        let file_id = builder.ensure_file_node(Path::new("App.java"));
-        let class = Symbol {
-            name: "App".to_string(),
-            symbol_type: SymbolType::Class,
-            qualified_name: Some("com.example.App".to_string()),
-            location: SourceLocation {
-                file: "App.java".to_string(),
-                start_line: 1,
-                end_line: 5,
-                start_column: 0,
-                end_column: 1,
-            },
-            signature: None,
-            return_type: None,
-            parameters: vec![],
-            fields: vec![],
-            modifiers: vec![],
-            documentation: None,
-            metadata: serde_json::json!({ "language": "java" }),
-            ..Default::default()
-        };
-        builder.add_symbol(&class, file_id);
-        builder.build_resolution_indexes();
-        builder
-            .add_relation(&Relation {
-                from: "com.example.App".to_string(),
-                to: "RuntimeException".to_string(),
-                relation_type: RelationType::Extends,
-                location: SourceLocation {
-                    file: "App.java".to_string(),
-                    start_line: 1,
-                    end_line: 1,
-                    start_column: 0,
-                    end_column: 1,
-                },
-                metadata: serde_json::json!({ "language": "java" }),
-                to_qualified_hint: None,
-                to_type_hint: None,
-                ..Default::default()
-            })
-            .unwrap();
-
-        let stub = builder
-            .nodes()
-            .iter()
-            .find(|n| {
-                n.name == "RuntimeException"
-                    && n.properties.get("is_external_stub").map(String::as_str) == Some("true")
-            })
-            .expect("RuntimeException stub");
-        assert_eq!(stub.node_type, NodeType::Class);
-        assert!(
-            builder
-                .edges
-                .iter()
-                .any(|e| e.edge_type == EdgeType::Extends && e.to == stub.id)
-        );
-    }
-
-    #[test]
-    fn implements_unresolved_interface_creates_stub_and_edge() {
-        let mut builder = GraphBuilder::new();
-        let file_id = builder.ensure_file_node(Path::new("Svc.java"));
-        let class = Symbol {
-            name: "Svc".to_string(),
-            symbol_type: SymbolType::Class,
-            qualified_name: Some("com.example.Svc".to_string()),
-            location: SourceLocation {
-                file: "Svc.java".to_string(),
-                start_line: 1,
-                end_line: 5,
-                start_column: 0,
-                end_column: 1,
-            },
-            signature: None,
-            return_type: None,
-            parameters: vec![],
-            fields: vec![],
-            modifiers: vec![],
-            documentation: None,
-            metadata: serde_json::json!({ "language": "java" }),
-            ..Default::default()
-        };
-        builder.add_symbol(&class, file_id);
-        builder.build_resolution_indexes();
-        builder
-            .add_relation(&Relation {
-                from: "com.example.Svc".to_string(),
-                to: "UserDetailsService".to_string(),
-                relation_type: RelationType::Implements,
-                location: SourceLocation {
-                    file: "Svc.java".to_string(),
-                    start_line: 1,
-                    end_line: 1,
-                    start_column: 0,
-                    end_column: 1,
-                },
-                metadata: serde_json::json!({ "language": "java" }),
-                to_qualified_hint: Some(
-                    "org.springframework.security.core.userdetails.UserDetailsService".to_string(),
-                ),
-                to_type_hint: None,
-                ..Default::default()
-            })
-            .unwrap();
-
-        let stub = builder
-            .nodes()
-            .iter()
-            .find(|n| {
-                n.name == "UserDetailsService"
-                    && n.properties.get("is_external_stub").map(String::as_str) == Some("true")
-            })
-            .expect("UserDetailsService stub");
-        assert_eq!(stub.node_type, NodeType::Interface);
-        assert!(
-            builder
-                .edges
-                .iter()
-                .any(|e| e.edge_type == EdgeType::Implements && e.to == stub.id)
-        );
-    }
-
-    #[test]
-    fn permits_unresolved_type_creates_stub_and_edge() {
-        let mut builder = GraphBuilder::new();
-        let file_id = builder.ensure_file_node(Path::new("Shape.java"));
-        let class = Symbol {
-            name: "Shape".to_string(),
-            symbol_type: SymbolType::Class,
-            qualified_name: Some("com.example.Shape".to_string()),
-            location: SourceLocation {
-                file: "Shape.java".to_string(),
-                start_line: 1,
-                end_line: 5,
-                start_column: 0,
-                end_column: 1,
-            },
-            signature: None,
-            return_type: None,
-            parameters: vec![],
-            fields: vec![],
-            modifiers: vec![],
-            documentation: None,
-            metadata: serde_json::json!({ "language": "java" }),
-            ..Default::default()
-        };
-        builder.add_symbol(&class, file_id);
-        builder.build_resolution_indexes();
-        builder
-            .add_relation(&Relation {
-                from: "com.example.Shape".to_string(),
-                to: "Circle".to_string(),
-                relation_type: RelationType::Permits,
-                location: SourceLocation {
-                    file: "Shape.java".to_string(),
-                    start_line: 1,
-                    end_line: 1,
-                    start_column: 0,
-                    end_column: 1,
-                },
-                metadata: serde_json::json!({ "language": "java" }),
-                to_qualified_hint: None,
-                to_type_hint: None,
-                ..Default::default()
-            })
-            .unwrap();
-
-        let stub = builder
-            .nodes()
-            .iter()
-            .find(|n| {
-                n.name == "Circle"
-                    && n.properties.get("is_external_stub").map(String::as_str) == Some("true")
-            })
-            .expect("Circle stub");
-        assert!(
-            builder
-                .edges
-                .iter()
-                .any(|e| e.edge_type == EdgeType::Permits && e.to == stub.id)
-        );
-    }
-
-    #[test]
-    fn depends_on_unresolved_module_creates_module_stub() {
-        let mut builder = GraphBuilder::new();
-        let file_id = builder.ensure_file_node(Path::new("module-info.java"));
-        let module = Symbol {
-            name: "M".to_string(),
-            symbol_type: SymbolType::Module,
-            qualified_name: Some("M".to_string()),
-            location: SourceLocation {
-                file: "module-info.java".to_string(),
-                start_line: 1,
-                end_line: 4,
-                start_column: 0,
-                end_column: 1,
-            },
-            signature: None,
-            return_type: None,
-            parameters: vec![],
-            fields: vec![],
-            modifiers: vec![],
-            documentation: None,
-            metadata: serde_json::json!({ "language": "java" }),
-            ..Default::default()
-        };
-        builder.add_symbol(&module, file_id);
-        builder
-            .add_relation(&Relation {
-                from: "M".to_string(),
-                to: "java.base".to_string(),
-                relation_type: RelationType::DependsOn,
-                location: SourceLocation {
-                    file: "module-info.java".to_string(),
-                    start_line: 2,
-                    end_line: 2,
-                    start_column: 0,
-                    end_column: 1,
-                },
-                metadata: serde_json::json!({ "language": "java" }),
-                to_qualified_hint: Some("java.base".to_string()),
-                to_type_hint: None,
-                ..Default::default()
-            })
-            .unwrap();
-
-        let stub = builder
-            .nodes()
-            .iter()
-            .find(|n| {
-                n.qualified_name.as_deref() == Some("java.base")
-                    && n.properties.get("is_external_stub").map(String::as_str) == Some("true")
-            })
-            .expect("java.base stub");
-        assert_eq!(stub.node_type, NodeType::Module);
-        assert!(
-            builder
-                .edges
-                .iter()
-                .any(|e| { e.edge_type == EdgeType::DependsOn && e.to == stub.id })
-        );
-    }
-
-    #[test]
-    fn annotated_with_unresolved_annotation_creates_stub() {
-        let mut builder = GraphBuilder::new();
-        let file_id = builder.ensure_file_node(Path::new("C.java"));
-        let method = Symbol {
-            name: "m".to_string(),
-            symbol_type: SymbolType::Function,
-            qualified_name: Some("C.m".to_string()),
-            location: SourceLocation {
-                file: "C.java".to_string(),
-                start_line: 2,
-                end_line: 3,
-                start_column: 0,
-                end_column: 1,
-            },
-            signature: None,
-            return_type: None,
-            parameters: vec![],
-            fields: vec![],
-            modifiers: vec![],
-            documentation: None,
-            metadata: serde_json::json!({ "language": "java" }),
-            ..Default::default()
-        };
-        builder.add_symbol(&method, file_id);
-        builder
-            .add_relation(&Relation {
-                from: "C.m".to_string(),
-                to: "NonNull".to_string(),
-                relation_type: RelationType::AnnotatedWith,
-                location: SourceLocation {
-                    file: "C.java".to_string(),
-                    start_line: 2,
-                    end_line: 2,
-                    start_column: 0,
-                    end_column: 1,
-                },
-                metadata: serde_json::json!({ "language": "java" }),
-                to_qualified_hint: None,
-                to_type_hint: None,
-                ..Default::default()
-            })
-            .unwrap();
-
-        let stub = builder
-            .nodes()
-            .iter()
-            .find(|n| n.name == "NonNull" && n.node_type == NodeType::Annotation)
-            .expect("NonNull stub");
-        assert_eq!(
-            stub.properties.get("is_external_stub").map(String::as_str),
-            Some("true")
-        );
-        assert!(
-            builder
-                .edges
-                .iter()
-                .any(|e| { e.edge_type == EdgeType::AnnotatedWith && e.to == stub.id })
-        );
-    }
-
-    #[test]
-    fn c_header_and_source_disambiguate_to_dot_c() {
-        let mut builder = GraphBuilder::new();
-        let header = builder.ensure_file_node(Path::new("cart_service.h"));
-        let source = builder.ensure_file_node(Path::new("cart_service.c"));
-        let proto = Symbol {
-            name: "cart_add_item".to_string(),
-            symbol_type: SymbolType::Function,
-            qualified_name: Some("cart_service::cart_add_item".to_string()),
-            location: SourceLocation {
-                file: "cart_service.h".to_string(),
-                start_line: 1,
-                end_line: 1,
-                start_column: 0,
-                end_column: 1,
-            },
-            signature: None,
-            return_type: None,
-            parameters: vec![],
-            fields: vec![],
-            modifiers: vec![],
-            documentation: None,
-            metadata: serde_json::json!({ "language": "c" }),
-            ..Default::default()
-        };
-        let defn = Symbol {
-            location: SourceLocation {
-                file: "cart_service.c".to_string(),
-                start_line: 1,
-                end_line: 5,
-                start_column: 0,
-                end_column: 1,
-            },
-            ..proto.clone()
-        };
-        builder.add_symbol(&proto, header);
-        builder.add_symbol(&defn, source);
-        builder.build_resolution_indexes();
-
-        let rel = Relation {
-            from: "cart_service::cart_add_item".to_string(),
-            to: "cart_add_item".to_string(),
-            relation_type: RelationType::Calls,
-            location: SourceLocation {
-                file: "cart_service.c".to_string(),
-                start_line: 2,
-                end_line: 2,
-                start_column: 0,
-                end_column: 1,
-            },
-            metadata: serde_json::json!({ "language": "c" }),
-            to_qualified_hint: None,
-            to_type_hint: None,
-            ..Default::default()
-        };
-        let before = builder.edge_count();
-        builder.add_relation(&rel).unwrap();
-        assert_eq!(builder.edge_count(), before + 1);
-    }
-
-    #[test]
-    fn cpp_cross_namespace_call_resolves_with_qualified_hint() {
-        let mut builder = GraphBuilder::new();
-        let checkout_file = builder.ensure_file_node(Path::new("order_service.cpp"));
-        let repo_file = builder.ensure_file_node(Path::new("order_repository.cpp"));
-        let checkout = Symbol {
-            name: "checkout".to_string(),
-            symbol_type: SymbolType::Function,
-            qualified_name: Some("ecommerce::services::checkout".to_string()),
-            location: SourceLocation {
-                file: "order_service.cpp".to_string(),
-                start_line: 2,
-                end_line: 6,
-                start_column: 0,
-                end_column: 1,
-            },
-            signature: None,
-            return_type: None,
-            parameters: vec![],
-            fields: vec![],
-            modifiers: vec![],
-            documentation: None,
-            metadata: serde_json::json!({ "language": "cpp" }),
-            ..Default::default()
-        };
-        let order_create = Symbol {
-            name: "order_create".to_string(),
-            symbol_type: SymbolType::Function,
-            qualified_name: Some("ecommerce::repositories::order_create".to_string()),
-            location: SourceLocation {
-                file: "order_repository.cpp".to_string(),
-                start_line: 2,
-                end_line: 4,
-                start_column: 0,
-                end_column: 1,
-            },
-            signature: None,
-            return_type: None,
-            parameters: vec![],
-            fields: vec![],
-            modifiers: vec![],
-            documentation: None,
-            metadata: serde_json::json!({ "language": "cpp" }),
-            ..Default::default()
-        };
-        builder.add_symbol(&checkout, checkout_file);
-        builder.add_symbol(&order_create, repo_file);
-        builder.build_resolution_indexes();
-
-        let rel = Relation {
-            from: "ecommerce::services::checkout".to_string(),
-            to: "repositories::order_create".to_string(),
-            relation_type: RelationType::Calls,
-            location: SourceLocation {
-                file: "order_service.cpp".to_string(),
-                start_line: 4,
-                end_line: 4,
-                start_column: 0,
-                end_column: 1,
-            },
-            metadata: serde_json::json!({ "language": "cpp" }),
-            to_qualified_hint: Some("ecommerce::repositories::order_create".to_string()),
-            to_type_hint: None,
-            ..Default::default()
-        };
-        let before = builder.edge_count();
-        builder.add_relation(&rel).unwrap();
-        assert_eq!(
-            builder.edge_count(),
-            before + 1,
-            "expected CALLS edge for cross-namespace C++ hint"
-        );
-    }
-
-    fn auth_register_symbol() -> Symbol {
-        Symbol {
-            name: "register".to_string(),
-            symbol_type: SymbolType::Function,
-            qualified_name: Some("AuthService.register".to_string()),
-            location: SourceLocation {
-                file: "AuthService.java".to_string(),
-                start_line: 1,
-                end_line: 10,
-                start_column: 0,
-                end_column: 1,
-            },
-            signature: None,
-            return_type: None,
-            parameters: vec![],
-            fields: vec![],
-            modifiers: vec![],
-            documentation: None,
-            metadata: serde_json::json!({ "language": "java" }),
-            ..Default::default()
-        }
-    }
-
-    fn auth_loc(line: usize) -> SourceLocation {
-        SourceLocation {
-            file: "AuthService.java".to_string(),
-            start_line: line,
-            end_line: line,
-            start_column: 0,
-            end_column: 1,
-        }
-    }
-
-    /// Issue #125: field References must not invent Class stubs that bare Calls can bind.
-    #[test]
-    fn references_to_field_does_not_create_class_stub() {
-        let mut builder = GraphBuilder::new();
-        let file_id = builder.ensure_file_node(Path::new("AuthService.java"));
-        builder.add_symbol(&auth_register_symbol(), file_id);
-        builder.build_resolution_indexes();
-        let before_nodes = builder.node_count();
-        builder
-            .add_relation(&Relation {
-                from: "AuthService.register".to_string(),
-                to: "email".to_string(),
-                relation_type: RelationType::References,
-                location: auth_loc(2),
-                metadata: serde_json::json!({ "language": "java" }),
-                to_qualified_hint: Some("User.email".to_string()),
-                to_type_hint: None,
-                ..Default::default()
-            })
-            .unwrap();
-        assert_eq!(
-            builder.node_count(),
-            before_nodes,
-            "unresolved field References must not invent nodes"
-        );
-        assert!(
-            !builder.nodes().iter().any(|n| {
-                n.name == "email"
-                    && n.node_type == NodeType::Class
-                    && n.properties.get("is_external_stub").map(String::as_str) == Some("true")
-            }),
-            "no Class stub named email"
-        );
-    }
-
-    /// Issue #125: bare Calls never bind Class stubs, regardless of relation order.
-    #[test]
-    fn calls_never_bind_class_stub_regardless_of_order() {
-        let references = Relation {
-            from: "AuthService.register".to_string(),
-            to: "email".to_string(),
-            relation_type: RelationType::References,
-            location: auth_loc(2),
-            metadata: serde_json::json!({ "language": "java" }),
-            to_qualified_hint: Some("User.email".to_string()),
-            to_type_hint: None,
-            ..Default::default()
-        };
-        let calls = Relation {
-            from: "AuthService.register".to_string(),
-            to: "email".to_string(),
-            relation_type: RelationType::Calls,
-            location: auth_loc(3),
-            metadata: serde_json::json!({ "language": "java" }),
-            to_qualified_hint: None,
-            to_type_hint: None,
-            ..Default::default()
-        };
-
-        for order_refs_first in [true, false] {
-            let mut builder = GraphBuilder::new();
-            let file_id = builder.ensure_file_node(Path::new("AuthService.java"));
-            builder.add_symbol(&auth_register_symbol(), file_id);
-            // Plant a Class stub via Instantiates (still allowlisted) to prove Calls rejects it.
-            builder
-                .add_relation(&Relation {
-                    from: "AuthService.register".to_string(),
-                    to: "email".to_string(),
-                    relation_type: RelationType::Instantiates,
-                    location: auth_loc(1),
-                    metadata: serde_json::json!({ "language": "java" }),
-                    to_qualified_hint: Some("User.email".to_string()),
-                    to_type_hint: None,
-                    ..Default::default()
-                })
-                .unwrap();
-            let stub_id = builder
-                .nodes()
-                .iter()
-                .find(|n| {
-                    n.name == "email"
-                        && n.node_type == NodeType::Class
-                        && n.properties.get("is_external_stub").map(String::as_str) == Some("true")
-                })
-                .map(|n| n.id)
-                .expect("Class stub via Instantiates");
-            builder.build_resolution_indexes();
-            if order_refs_first {
-                builder.add_relation(&references).unwrap();
-                builder.add_relation(&calls).unwrap();
-            } else {
-                builder.add_relation(&calls).unwrap();
-                builder.add_relation(&references).unwrap();
-            }
-            assert!(
-                !builder
-                    .edges
-                    .iter()
-                    .any(|e| e.edge_type == EdgeType::Calls && e.to == stub_id),
-                "Calls must not target Class stub (refs_first={order_refs_first})"
-            );
-        }
-    }
-
-    #[test]
-    fn calls_to_existing_function_suffix_still_commits() {
-        let mut builder = GraphBuilder::new();
-        let file_id = builder.ensure_file_node(Path::new("AuthService.java"));
-        builder.add_symbol(&auth_register_symbol(), file_id);
-        let callee = Symbol {
-            name: "encode".to_string(),
-            symbol_type: SymbolType::Function,
-            qualified_name: Some("PasswordEncoder.encode".to_string()),
-            location: SourceLocation {
-                file: "PasswordEncoder.java".to_string(),
-                start_line: 1,
-                end_line: 3,
-                start_column: 0,
-                end_column: 1,
-            },
-            signature: None,
-            return_type: None,
-            parameters: vec![],
-            fields: vec![],
-            modifiers: vec![],
-            documentation: None,
-            metadata: serde_json::json!({ "language": "java" }),
-            ..Default::default()
-        };
-        let enc_file = builder.ensure_file_node(Path::new("PasswordEncoder.java"));
-        builder.add_symbol(&callee, enc_file);
-        builder.build_resolution_indexes();
-        let before = builder.edge_count();
-        builder
-            .add_relation(&Relation {
-                from: "AuthService.register".to_string(),
-                to: "encode".to_string(),
-                relation_type: RelationType::Calls,
-                location: auth_loc(5),
-                metadata: serde_json::json!({ "language": "java" }),
-                to_qualified_hint: None,
-                to_type_hint: None,
-                ..Default::default()
-            })
-            .unwrap();
-        assert_eq!(builder.edge_count(), before + 1);
-        assert!(builder.edges.iter().any(|e| e.edge_type == EdgeType::Calls));
-    }
-
-    #[test]
-    fn same_file_lambdas_with_different_qn_keep_distinct_ids() {
-        let mut builder = GraphBuilder::new();
-        let file_id = builder.ensure_file_node(Path::new("AuthService.java"));
-        let login_lambda = Symbol {
-            name: "$lambda$0".to_string(),
-            symbol_type: SymbolType::Function,
-            qualified_name: Some("AuthService.login.$lambda$0".to_string()),
-            location: SourceLocation {
-                file: "AuthService.java".to_string(),
-                start_line: 63,
-                end_line: 63,
-                start_column: 0,
-                end_column: 1,
-            },
-            signature: None,
-            return_type: None,
-            parameters: vec![],
-            fields: vec![],
-            modifiers: vec![],
-            documentation: None,
-            metadata: serde_json::json!({ "language": "java", "is_lambda": true }),
-            ..Default::default()
-        };
-        let current_lambda = Symbol {
-            name: "$lambda$0".to_string(),
-            symbol_type: SymbolType::Function,
-            qualified_name: Some("AuthService.currentUser.$lambda$0".to_string()),
-            location: SourceLocation {
-                file: "AuthService.java".to_string(),
-                start_line: 77,
-                end_line: 77,
-                start_column: 0,
-                end_column: 1,
-            },
-            signature: None,
-            return_type: None,
-            parameters: vec![],
-            fields: vec![],
-            modifiers: vec![],
-            documentation: None,
-            metadata: serde_json::json!({ "language": "java", "is_lambda": true }),
-            ..Default::default()
-        };
-        let id_a = builder.add_symbol(&login_lambda, file_id);
-        let id_b = builder.add_symbol(&current_lambda, file_id);
-        assert_ne!(id_a, id_b);
-        let qns: Vec<_> = builder
-            .nodes()
-            .iter()
-            .filter(|n| n.name == "$lambda$0")
-            .filter_map(|n| n.qualified_name.as_deref())
-            .collect();
-        assert!(qns.contains(&"AuthService.login.$lambda$0"));
-        assert!(qns.contains(&"AuthService.currentUser.$lambda$0"));
-    }
-
-    #[test]
-    fn external_stub_dedupes_by_qualified_name() {
-        let mut builder = GraphBuilder::new();
-        let file_id = builder.ensure_file_node(Path::new("C.java"));
-        let method = Symbol {
-            name: "m".to_string(),
-            symbol_type: SymbolType::Function,
-            qualified_name: Some("C.m".to_string()),
-            location: SourceLocation {
-                file: "C.java".to_string(),
-                start_line: 2,
-                end_line: 5,
-                start_column: 0,
-                end_column: 1,
-            },
-            signature: None,
-            return_type: None,
-            parameters: vec![],
-            fields: vec![],
-            modifiers: vec![],
-            documentation: None,
-            metadata: serde_json::json!({ "language": "java" }),
-            ..Default::default()
-        };
-        builder.add_symbol(&method, file_id);
-        for _ in 0..2 {
-            builder
-                .add_relation(&Relation {
-                    from: "C.m".to_string(),
-                    to: "String".to_string(),
-                    relation_type: RelationType::Instantiates,
-                    location: SourceLocation {
-                        file: "C.java".to_string(),
-                        start_line: 3,
-                        end_line: 3,
-                        start_column: 0,
-                        end_column: 1,
-                    },
-                    metadata: serde_json::json!({ "language": "java" }),
-                    to_qualified_hint: Some("java.lang.String".to_string()),
-                    to_type_hint: None,
-                    ..Default::default()
-                })
-                .unwrap();
-        }
-        let stubs: Vec<_> = builder
-            .nodes()
-            .iter()
-            .filter(|n| {
-                n.qualified_name.as_deref() == Some("java.lang.String")
-                    && n.properties.get("is_external_stub").map(String::as_str) == Some("true")
-            })
-            .collect();
-        assert_eq!(stubs.len(), 1, "expected one stub for java.lang.String");
-    }
-
-    #[test]
-    fn references_file_target_resolves_to_file_node() {
-        let mut builder = GraphBuilder::new();
-        let guide_id = builder.ensure_file_node(Path::new("docs/guide.md"));
-        let adr_id = builder.ensure_file_node(Path::new("docs/adr.md"));
-        let heading = Symbol {
-            name: "Checkout Flow".to_string(),
-            symbol_type: SymbolType::Module,
-            qualified_name: Some("docs/guide.md#checkout-flow".to_string()),
-            location: SourceLocation {
-                file: "docs/guide.md".to_string(),
-                start_line: 1,
-                end_line: 1,
-                start_column: 0,
-                end_column: 1,
-            },
-            signature: None,
-            return_type: None,
-            parameters: vec![],
-            fields: vec![],
-            modifiers: vec![],
-            documentation: None,
-            metadata: serde_json::json!({ "kind": "heading" }),
-            ..Default::default()
-        };
-        builder.add_symbol(&heading, guide_id);
-        builder.build_resolution_indexes();
-        builder
-            .add_relation(&Relation {
-                from: "docs/guide.md#checkout-flow".to_string(),
-                to: "docs/adr.md".to_string(),
-                relation_type: RelationType::References,
-                location: SourceLocation {
-                    file: "docs/guide.md".to_string(),
-                    start_line: 2,
-                    end_line: 2,
-                    start_column: 0,
-                    end_column: 1,
-                },
-                metadata: serde_json::json!({ "kind": "markdown_link" }),
-                to_qualified_hint: Some("docs/adr.md".to_string()),
-                to_type_hint: Some("file".to_string()),
-                ..Default::default()
-            })
-            .unwrap();
-
-        let heading_id = builder
-            .nodes()
-            .iter()
-            .find(|n| n.qualified_name.as_deref() == Some("docs/guide.md#checkout-flow"))
-            .expect("heading node")
-            .id;
-        assert!(builder.edges.iter().any(|e| {
-            e.edge_type == EdgeType::References && e.from == heading_id && e.to == adr_id
-        }));
-        assert!(
-            !builder.nodes().iter().any(|n| {
-                n.node_type == NodeType::Class
-                    && n.properties.get("is_external_stub").map(String::as_str) == Some("true")
-                    && n.name.contains("adr")
-            }),
-            "file target must not create Class stub"
-        );
-    }
-
-    #[test]
-    fn references_from_document_path_resolves_to_file_node() {
-        let mut builder = GraphBuilder::new();
-        let guide_id = builder.ensure_file_node(Path::new("docs/guide.md"));
-        let adr_id = builder.ensure_file_node(Path::new("docs/adr.md"));
-        builder.build_resolution_indexes();
-        builder
-            .add_relation(&Relation {
-                from: "docs/guide.md".to_string(),
-                to: "docs/adr.md".to_string(),
-                relation_type: RelationType::References,
-                location: SourceLocation {
-                    file: "docs/guide.md".to_string(),
-                    start_line: 1,
-                    end_line: 1,
-                    start_column: 0,
-                    end_column: 1,
-                },
-                metadata: serde_json::json!({ "kind": "markdown_link" }),
-                to_qualified_hint: Some("docs/adr.md".to_string()),
-                to_type_hint: Some("file".to_string()),
-                ..Default::default()
-            })
-            .unwrap();
-
-        assert!(builder.edges.iter().any(|e| {
-            e.edge_type == EdgeType::References && e.from == guide_id && e.to == adr_id
-        }));
-    }
-
-    #[test]
-    fn references_missing_file_target_skips_edge_and_stub() {
-        let mut builder = GraphBuilder::new();
-        let guide_id = builder.ensure_file_node(Path::new("docs/guide.md"));
-        builder.build_resolution_indexes();
-        builder
-            .add_relation(&Relation {
-                from: "docs/guide.md".to_string(),
-                to: "docs/missing.md".to_string(),
-                relation_type: RelationType::References,
-                location: SourceLocation {
-                    file: "docs/guide.md".to_string(),
-                    start_line: 1,
-                    end_line: 1,
-                    start_column: 0,
-                    end_column: 1,
-                },
-                metadata: serde_json::json!({ "kind": "markdown_link" }),
-                to_qualified_hint: Some("docs/missing.md".to_string()),
-                to_type_hint: Some("file".to_string()),
-                ..Default::default()
-            })
-            .unwrap();
-
-        assert!(
-            !builder
-                .edges
-                .iter()
-                .any(|e| e.edge_type == EdgeType::References),
-            "missing file href must not create an edge"
-        );
-        assert_eq!(builder.node_count(), 1, "only guide file node");
-        assert!(
-            !builder.nodes().iter().any(|n| n
-                .properties
-                .get("is_external_stub")
-                .map(String::as_str)
-                == Some("true")),
-            "missing file href must not stub"
-        );
-        let _ = guide_id;
-    }
-
-    #[test]
-    fn references_file_target_resolves_with_absolute_discover_paths() {
-        let mut builder = GraphBuilder::new();
-        let guide_abs = "/tmp/fixture/./docs/guide.md";
-        let java_abs = "/tmp/fixture/src/CheckoutService.java";
-        let guide_id = builder.ensure_file_node(Path::new(guide_abs));
-        let java_id = builder.ensure_file_node(Path::new(java_abs));
-        let checkout = Symbol {
-            name: "Checkout Flow".to_string(),
-            symbol_type: SymbolType::Module,
-            qualified_name: Some(format!("{guide_abs}#checkout-flow")),
-            location: SourceLocation {
-                file: guide_abs.to_string(),
-                start_line: 1,
-                end_line: 1,
-                start_column: 0,
-                end_column: 1,
-            },
-            signature: None,
-            return_type: None,
-            parameters: vec![],
-            fields: vec![],
-            modifiers: vec![],
-            documentation: None,
-            metadata: serde_json::json!({ "kind": "heading", "level": 1 }),
-            ..Default::default()
-        };
-        let checkout_id = builder.add_symbol(&checkout, guide_id);
-        builder.build_resolution_indexes();
-        builder
-            .add_relation(&Relation {
-                from: format!("{guide_abs}#checkout-flow"),
-                to: "src/CheckoutService.java".to_string(),
-                relation_type: RelationType::References,
-                location: SourceLocation {
-                    file: guide_abs.to_string(),
-                    start_line: 1,
-                    end_line: 1,
-                    start_column: 0,
-                    end_column: 1,
-                },
-                metadata: serde_json::json!({ "kind": "markdown_link" }),
-                to_qualified_hint: Some("src/CheckoutService.java".to_string()),
-                to_type_hint: Some("file".to_string()),
-                ..Default::default()
-            })
-            .unwrap();
-
-        assert!(
-            builder.edges.iter().any(|e| {
-                e.edge_type == EdgeType::References && e.from == checkout_id && e.to == java_id
-            }),
-            "relative file href must resolve against absolute discover paths"
-        );
-    }
-
-    #[test]
-    fn references_unresolved_type_name_does_not_stub_class() {
-        // #125: bare field-like References (no type hint / type metadata) must not stub.
-        let mut builder = GraphBuilder::new();
-        let file_id = builder.ensure_file_node(Path::new("Demo.java"));
-        let method = Symbol {
-            name: "run".to_string(),
-            symbol_type: SymbolType::Function,
-            qualified_name: Some("Demo.run".to_string()),
-            location: SourceLocation {
-                file: "Demo.java".to_string(),
-                start_line: 2,
-                end_line: 4,
-                start_column: 0,
-                end_column: 1,
-            },
-            signature: None,
-            return_type: None,
-            parameters: vec![],
-            fields: vec![],
-            modifiers: vec![],
-            documentation: None,
-            metadata: serde_json::json!({ "language": "java" }),
-            ..Default::default()
-        };
-        builder.add_symbol(&method, file_id);
-        builder.build_resolution_indexes();
-        let before = builder.node_count();
-        builder
-            .add_relation(&Relation {
-                from: "Demo.run".to_string(),
-                to: "ArrayList".to_string(),
-                relation_type: RelationType::References,
-                location: SourceLocation {
-                    file: "Demo.java".to_string(),
-                    start_line: 3,
-                    end_line: 3,
-                    start_column: 0,
-                    end_column: 1,
-                },
-                metadata: serde_json::json!({ "language": "java" }),
-                to_qualified_hint: None,
-                to_type_hint: None,
-                ..Default::default()
-            })
-            .unwrap();
-        assert_eq!(builder.node_count(), before);
-        assert!(
-            !builder.nodes().iter().any(|n| {
-                n.name == "ArrayList"
-                    && n.node_type == NodeType::Class
-                    && n.properties.get("is_external_stub").map(String::as_str) == Some("true")
-            }),
-            "bare References must not invent Class stubs"
-        );
-    }
-
-    #[test]
-    fn references_throws_still_stubs_external_exception() {
-        let mut builder = GraphBuilder::new();
-        let file_id = builder.ensure_file_node(Path::new("Demo.java"));
-        builder.add_symbol(
-            &Symbol {
-                name: "run".to_string(),
-                symbol_type: SymbolType::Function,
-                qualified_name: Some("Demo.run".to_string()),
-                location: SourceLocation {
-                    file: "Demo.java".to_string(),
-                    start_line: 2,
-                    end_line: 4,
-                    start_column: 0,
-                    end_column: 1,
-                },
-                signature: None,
-                return_type: None,
-                parameters: vec![],
-                fields: vec![],
-                modifiers: vec![],
-                documentation: None,
-                metadata: serde_json::json!({ "language": "java" }),
-                ..Default::default()
-            },
-            file_id,
-        );
-        builder.build_resolution_indexes();
-        builder
-            .add_relation(&Relation {
-                from: "Demo.run".to_string(),
-                to: "IOException".to_string(),
-                relation_type: RelationType::References,
-                location: SourceLocation {
-                    file: "Demo.java".to_string(),
-                    start_line: 2,
-                    end_line: 2,
-                    start_column: 0,
-                    end_column: 1,
-                },
-                metadata: serde_json::json!({ "language": "java", "throws": true }),
-                to_qualified_hint: Some("java.io.IOException".to_string()),
-                to_type_hint: None,
-                ..Default::default()
-            })
-            .unwrap();
-        assert!(
-            builder.nodes().iter().any(|n| {
-                n.qualified_name.as_deref() == Some("java.io.IOException")
-                    && n.properties.get("is_external_stub").map(String::as_str) == Some("true")
-            }),
-            "throws References must still create external stubs"
-        );
-        assert!(
-            !builder.symbols_by_suffix.contains_key("IOException"),
-            "external stubs must not enter symbols_by_suffix"
-        );
-    }
-
-    #[test]
-    fn references_puppetresource_hint_still_stubs() {
-        let mut builder = GraphBuilder::new();
-        let file_id = builder.ensure_file_node(Path::new("site.pp"));
-        builder.add_symbol(
-            &Symbol {
-                name: "main".to_string(),
-                symbol_type: SymbolType::Function,
-                qualified_name: Some("main".to_string()),
-                location: SourceLocation {
-                    file: "site.pp".to_string(),
-                    start_line: 1,
-                    end_line: 5,
-                    start_column: 0,
-                    end_column: 1,
-                },
-                signature: None,
-                return_type: None,
-                parameters: vec![],
-                fields: vec![],
-                modifiers: vec![],
-                documentation: None,
-                metadata: serde_json::json!({ "language": "puppet" }),
-                ..Default::default()
-            },
-            file_id,
-        );
-        builder.build_resolution_indexes();
-        builder
-            .add_relation(&Relation {
-                from: "main".to_string(),
-                to: "nginx".to_string(),
-                relation_type: RelationType::References,
-                location: SourceLocation {
-                    file: "site.pp".to_string(),
-                    start_line: 2,
-                    end_line: 2,
-                    start_column: 0,
-                    end_column: 1,
-                },
-                metadata: serde_json::json!({ "language": "puppet" }),
-                to_qualified_hint: Some("Package[nginx]".to_string()),
-                to_type_hint: Some("puppetresource".to_string()),
-                ..Default::default()
-            })
-            .unwrap();
-        assert!(
-            builder.nodes().iter().any(|n| {
-                n.node_type == NodeType::PuppetResource
-                    && n.properties.get("is_external_stub").map(String::as_str) == Some("true")
-            }),
-            "PuppetResource References must still stub"
-        );
-    }
-
-    #[test]
-    fn external_stubs_with_distinct_qualified_hints_do_not_coalesce() {
-        let mut builder = GraphBuilder::new();
-        let a = builder.ensure_file_node(Path::new("FileA.java"));
-        let b = builder.ensure_file_node(Path::new("FileB.java"));
-        builder.add_symbol(&function_symbol("FileA.java", "a", "FileA.a"), a);
-        builder.add_symbol(&function_symbol("FileB.java", "b", "FileB.b"), b);
-        builder.build_resolution_indexes();
-        builder
-            .add_relation(&Relation {
-                from: "FileA.a".to_string(),
-                to: "Builder".to_string(),
-                relation_type: RelationType::Instantiates,
-                location: SourceLocation {
-                    file: "FileA.java".to_string(),
-                    start_line: 2,
-                    end_line: 2,
-                    start_column: 0,
-                    end_column: 1,
-                },
-                metadata: serde_json::json!({ "language": "java" }),
-                to_qualified_hint: Some("com.foo.Builder".to_string()),
-                to_type_hint: None,
-                ..Default::default()
-            })
-            .unwrap();
-        builder
-            .add_relation(&Relation {
-                from: "FileB.b".to_string(),
-                to: "Builder".to_string(),
-                relation_type: RelationType::Instantiates,
-                location: SourceLocation {
-                    file: "FileB.java".to_string(),
-                    start_line: 2,
-                    end_line: 2,
-                    start_column: 0,
-                    end_column: 1,
-                },
-                metadata: serde_json::json!({ "language": "java" }),
-                to_qualified_hint: Some("org.bar.Builder".to_string()),
-                to_type_hint: None,
-                ..Default::default()
-            })
-            .unwrap();
-        let stubs: Vec<_> = builder
-            .nodes()
-            .iter()
-            .filter(|n| {
-                n.name == "Builder"
-                    && n.properties.get("is_external_stub").map(String::as_str) == Some("true")
-            })
-            .map(|n| n.qualified_name.clone())
-            .collect();
-        assert_eq!(
-            stubs.len(),
-            2,
-            "expected distinct external Builders, got {stubs:?}"
-        );
-        assert!(
-            stubs
-                .iter()
-                .any(|q| q.as_deref() == Some("com.foo.Builder"))
-        );
-        assert!(
-            stubs
-                .iter()
-                .any(|q| q.as_deref() == Some("org.bar.Builder"))
-        );
-    }
-
-    #[test]
-    fn add_symbol_with_body_sets_token_bloom() {
-        let mut builder = GraphBuilder::new();
-        let file_id = builder.ensure_file_node(Path::new("src/main.rs"));
-        let symbol = sample_symbol();
-        builder.add_symbol_with_body(&symbol, file_id, Some("let port = ntohs(raw);"));
-        let node = builder
-            .nodes()
-            .iter()
-            .find(|n| n.name == symbol.name)
-            .unwrap();
-        let bloom = node.token_bloom.expect("token bloom");
-        assert!(rgctl_graph::keyword_in_bloom("ntohs", &bloom));
-    }
-
-    #[test]
-    fn test_add_symbol_creates_file_and_symbol_nodes() {
-        let mut builder = GraphBuilder::new();
-        let file_id = builder.ensure_file_node(Path::new("src/main.rs"));
-        builder.add_symbol(&sample_symbol(), file_id);
-
-        assert_eq!(builder.node_count(), 2);
-        assert_eq!(builder.edge_count(), 2);
-    }
-
-    #[test]
-    fn test_add_symbol_materializes_fields() {
-        let mut builder = GraphBuilder::new();
-        builder.set_materialize_fields(true);
-        let file_id = builder.ensure_file_node(Path::new("OrderDTO.java"));
-        let mut symbol = sample_symbol();
-        symbol.name = "OrderDTO".to_string();
-        symbol.symbol_type = SymbolType::Class;
-        symbol.location.file = "OrderDTO.java".to_string();
-        symbol.fields = vec![rgctl_plugin_api::Field {
-            source_span: None,
-            name: "status".to_string(),
-            field_type: Some("String".to_string()),
-            visibility: Some("private".to_string()),
-        }];
-        builder.add_symbol(&symbol, file_id);
-
-        let field = builder
-            .nodes()
-            .iter()
-            .find(|n| n.name == "status" && n.node_type == NodeType::Variable)
-            .expect("field variable node");
-        assert_eq!(
-            field.properties.get("member_of").map(String::as_str),
-            Some("OrderDTO")
-        );
-        assert_eq!(
-            field.properties.get("field_type").map(String::as_str),
-            Some("String")
-        );
-        let owner = builder
-            .nodes()
-            .iter()
-            .find(|n| n.name == "OrderDTO")
-            .unwrap();
-        assert!(builder.edges.iter().any(|e| {
-            e.from == owner.id && e.to == field.id && e.edge_type == EdgeType::Contains
-        }));
-    }
-
-    #[test]
-    fn materialized_field_does_not_drop_same_named_method() {
-        let mut builder = GraphBuilder::new();
-        builder.set_materialize_fields(true);
-        let file_id = builder.ensure_file_node(Path::new("Mod.java"));
-        let mut class_sym = sample_symbol();
-        class_sym.name = "Mod".to_string();
-        class_sym.symbol_type = SymbolType::Class;
-        class_sym.qualified_name = Some("Mod".to_string());
-        class_sym.location.file = "Mod.java".to_string();
-        class_sym.fields = vec![rgctl_plugin_api::Field {
-            name: "status".to_string(),
-            field_type: Some("int".to_string()),
-            visibility: Some("public".to_string()),
-            source_span: None,
-        }];
-        builder.add_symbol(&class_sym, file_id);
-
-        let mut method = sample_symbol();
-        method.name = "status".to_string();
-        method.symbol_type = SymbolType::Method;
-        method.qualified_name = Some("Mod.status".to_string());
-        method.location.file = "Mod.java".to_string();
-        builder.add_symbol(&method, file_id);
-
-        assert!(
-            builder
-                .nodes()
-                .iter()
-                .any(|n| n.node_type == NodeType::Variable && n.name == "status"),
-            "field variable"
-        );
-        assert!(
-            builder
-                .nodes()
-                .iter()
-                .any(|n| n.node_type == NodeType::Function && n.name == "status"),
-            "same-named method must survive field materialization"
-        );
-    }
-
-    #[test]
-    fn same_qualified_name_overloads_both_survive() {
-        let mut builder = GraphBuilder::new();
-        let file_id = builder.ensure_file_node(Path::new("Service.java"));
-        let mut int_serve = sample_symbol();
-        int_serve.name = "serve".to_string();
-        int_serve.symbol_type = SymbolType::Function;
-        int_serve.qualified_name = Some("svc.Service.serve".to_string());
-        int_serve.location.file = "Service.java".to_string();
-        int_serve.signature = Some("int serve(int x)".to_string());
-        int_serve.parameters = vec![rgctl_plugin_api::Parameter {
-            name: "x".to_string(),
-            param_type: Some("int".to_string()),
-            default_value: None,
-        }];
-        let mut str_serve = int_serve.clone();
-        str_serve.signature = Some("String serve(String s)".to_string());
-        str_serve.parameters = vec![rgctl_plugin_api::Parameter {
-            name: "s".to_string(),
-            param_type: Some("String".to_string()),
-            default_value: None,
-        }];
-        builder.add_symbol(&int_serve, file_id);
-        builder.add_symbol(&str_serve, file_id);
-        builder.add_symbol(&str_serve, file_id);
-
-        let serves: Vec<_> = builder
-            .nodes()
-            .iter()
-            .filter(|n| n.node_type == NodeType::Function && n.name == "serve")
-            .collect();
-        assert_eq!(serves.len(), 2, "overload was dropped");
-        let qns: Vec<_> = serves
-            .iter()
-            .map(|n| n.qualified_name.as_deref().unwrap_or(""))
-            .collect();
-        assert!(qns.contains(&"svc.Service.serve"), "{qns:?}");
-        assert!(qns.iter().any(|qn| qn.contains("String")), "{qns:?}");
-    }
-
-    #[test]
-    fn overloaded_methods_attribute_outbound_calls_by_line_span() {
-        let mut builder = GraphBuilder::new();
-        let file_id = builder.ensure_file_node(Path::new("Service.java"));
-        let loc = |s: usize, e: usize| SourceLocation {
-            file: "Service.java".to_string(),
-            start_line: s,
-            end_line: e,
-            start_column: 0,
-            end_column: 0,
-        };
-
-        let mut helper_int = sample_symbol();
-        helper_int.name = "helperInt".to_string();
-        helper_int.symbol_type = SymbolType::Function;
-        helper_int.qualified_name = Some("svc.Service.helperInt".to_string());
-        helper_int.location = loc(2, 2);
-
-        let mut helper_str = helper_int.clone();
-        helper_str.name = "helperStr".to_string();
-        helper_str.qualified_name = Some("svc.Service.helperStr".to_string());
-        helper_str.location = loc(3, 3);
-
-        let mut int_serve = helper_int.clone();
-        int_serve.name = "serve".to_string();
-        int_serve.qualified_name = Some("svc.Service.serve".to_string());
-        int_serve.location = loc(5, 7);
-        int_serve.signature = Some("int serve(int x)".to_string());
-        int_serve.parameters = vec![rgctl_plugin_api::Parameter {
-            name: "x".to_string(),
-            param_type: Some("int".to_string()),
-            default_value: None,
-        }];
-
-        let mut str_serve = int_serve.clone();
-        str_serve.location = loc(9, 11);
-        str_serve.signature = Some("int serve(String s)".to_string());
-        str_serve.parameters = vec![rgctl_plugin_api::Parameter {
-            name: "s".to_string(),
-            param_type: Some("String".to_string()),
-            default_value: None,
-        }];
-
-        let id_helper_int = builder.add_symbol(&helper_int, file_id);
-        let id_helper_str = builder.add_symbol(&helper_str, file_id);
-        let id_int_serve = builder.add_symbol(&int_serve, file_id);
-        let id_str_serve = builder.add_symbol(&str_serve, file_id);
-        builder.build_resolution_indexes();
-
-        builder
-            .add_relation(&Relation {
-                from: "svc.Service.serve".to_string(),
-                to: "svc.Service.helperInt".to_string(),
-                relation_type: RelationType::Calls,
-                location: loc(6, 6),
-                ..Default::default()
-            })
-            .unwrap();
-        builder
-            .add_relation(&Relation {
-                from: "svc.Service.serve".to_string(),
-                to: "svc.Service.helperStr".to_string(),
-                relation_type: RelationType::Calls,
-                location: loc(10, 10),
-                ..Default::default()
-            })
-            .unwrap();
-
-        let int_callees: Vec<Uuid> = builder
-            .edges
-            .iter()
-            .filter(|e| e.edge_type == EdgeType::Calls && e.from == id_int_serve)
-            .map(|e| e.to)
-            .collect();
-        let str_callees: Vec<Uuid> = builder
-            .edges
-            .iter()
-            .filter(|e| e.edge_type == EdgeType::Calls && e.from == id_str_serve)
-            .map(|e| e.to)
-            .collect();
-        assert_eq!(int_callees, vec![id_helper_int]);
-        assert_eq!(str_callees, vec![id_helper_str]);
-    }
-
-    #[test]
-    fn standalone_field_and_method_coexist_in_both_orders_and_calls_resolve() {
-        for field_first in [true, false] {
-            let mut builder = GraphBuilder::new();
-            let src = b"// Mod.java\nclass Mod { int status; int status() { return 1; } int caller() { return status(); } }\n";
-            let file_id = builder.ensure_file_node_with_source(Path::new("Mod.java"), Some(src));
-            let file_node = builder
-                .nodes()
-                .iter()
-                .find(|n| n.node_type == NodeType::File)
-                .unwrap();
-            assert_eq!(file_node.start_byte, Some(0));
-            assert_eq!(file_node.end_byte, Some(src.len() as u32));
-
-            let mut field_sym = sample_symbol();
-            field_sym.name = "status".to_string();
-            field_sym.symbol_type = SymbolType::Variable;
-            field_sym.qualified_name = Some("pkg.Mod.status".to_string());
-            field_sym.location.file = "Mod.java".to_string();
-
-            let mut method_sym = sample_symbol();
-            method_sym.name = "status".to_string();
-            method_sym.symbol_type = SymbolType::Method;
-            method_sym.qualified_name = Some("pkg.Mod.status".to_string());
-            method_sym.location.file = "Mod.java".to_string();
-
-            let mut caller_sym = sample_symbol();
-            caller_sym.name = "caller".to_string();
-            caller_sym.symbol_type = SymbolType::Method;
-            caller_sym.qualified_name = Some("pkg.Mod.caller".to_string());
-            caller_sym.location.file = "Mod.java".to_string();
-
-            let (field_id, method_id) = if field_first {
-                let f = builder.add_symbol(&field_sym, file_id);
-                let m = builder.add_symbol(&method_sym, file_id);
-                (f, m)
-            } else {
-                let m = builder.add_symbol(&method_sym, file_id);
-                let f = builder.add_symbol(&field_sym, file_id);
-                (f, m)
-            };
-            let caller_id = builder.add_symbol(&caller_sym, file_id);
-            assert_ne!(field_id, method_id, "field_first={field_first}");
-
-            builder.build_resolution_indexes();
-            builder
-                .add_relation(&Relation {
-                    from: "pkg.Mod.caller".to_string(),
-                    to: "status".to_string(),
-                    relation_type: RelationType::Calls,
-                    location: SourceLocation {
-                        file: "Mod.java".to_string(),
-                        start_line: 2,
-                        end_line: 2,
-                        start_column: 0,
-                        end_column: 0,
-                    },
-                    metadata: serde_json::json!({}),
-                    to_qualified_hint: Some("pkg.Mod.status".to_string()),
-                    to_type_hint: Some("Mod".to_string()),
-                    ..Default::default()
-                })
-                .unwrap();
-
-            assert!(
-                builder.edges.iter().any(|e| {
-                    e.edge_type == EdgeType::Calls && e.from == caller_id && e.to == method_id
-                }),
-                "Calls must resolve to method even when same-named field exists (field_first={field_first})"
-            );
-        }
-    }
-
-    #[test]
-    fn unresolved_markdown_anchor_link_uses_portable_url_not_host_temp_path() {
-        let mut builder = GraphBuilder::new();
-        let file_id = builder.ensure_file_node(Path::new("README.md"));
-        let mut heading = sample_symbol();
-        heading.name = "Overview".to_string();
-        heading.symbol_type = SymbolType::Module;
-        heading.qualified_name = Some("README.md#overview".to_string());
-        heading.location.file = "README.md".to_string();
-        heading.metadata = serde_json::json!({ "kind": "heading" });
-        builder.add_symbol(&heading, file_id);
-        builder.build_resolution_indexes();
-
-        builder
-            .add_relation(&Relation {
-                from: "README.md#overview".to_string(),
-                to: "/private/var/folders/xx/tmp.12345/README.md#missing-anchor".to_string(),
-                relation_type: RelationType::References,
-                location: SourceLocation {
-                    file: "README.md".to_string(),
-                    start_line: 3,
-                    end_line: 3,
-                    start_column: 0,
-                    end_column: 0,
-                },
-                metadata: serde_json::json!({
-                    "kind": "markdown_link",
-                    "url": "../README.md#missing-anchor",
-                }),
-                to_qualified_hint: Some(
-                    "/private/var/folders/xx/tmp.12345/README.md#missing-anchor".to_string(),
-                ),
-                to_type_hint: Some("module".to_string()),
-                ..Default::default()
-            })
-            .unwrap();
-
-        let stub = builder
-            .nodes()
-            .iter()
-            .find(|n| n.properties.get("is_external_stub").map(String::as_str) == Some("true"))
-            .expect("portable markdown stub");
-        assert_eq!(stub.name.as_str(), "../README.md#missing-anchor");
-        assert_eq!(
-            stub.qualified_name.as_deref(),
-            Some("../README.md#missing-anchor")
-        );
-        assert!(!stub.name.contains("tmp.12345"));
-    }
-
-    #[test]
-    fn test_add_config_key() {
-        let mut builder = GraphBuilder::new();
-        let file_id = builder.ensure_file_node(Path::new("config.yaml"));
-        let key = ConfigKey {
-            key_path: "database.host".to_string(),
-            value: "localhost".to_string(),
-            value_type: ConfigValueType::String,
-            location: SourceLocation {
-                file: "config.yaml".to_string(),
-                start_line: 1,
-                end_line: 1,
-                start_column: 0,
-                end_column: 0,
-            },
-        };
-
-        builder.add_config_key(&key, file_id);
-        assert_eq!(builder.node_count(), 2);
-    }
-
-    #[test]
-    fn test_link_config_usage_env_var() {
-        let mut builder = GraphBuilder::new();
-        let file_id = builder.ensure_file_node(Path::new("src/main.rs"));
-        builder.add_symbol(&sample_symbol(), file_id);
-
-        builder.link_config_usage("src/main.rs", 1, "DB_HOST", ConfigUsageKind::EnvVar);
-
-        assert!(builder.node_count() >= 3);
-        assert!(
-            builder
-                .edges
-                .iter()
-                .any(|e| e.edge_type == EdgeType::UsesConfig)
-        );
-    }
-
-    fn function_symbol(file: &str, name: &str, qualified: &str) -> Symbol {
-        Symbol {
-            name: name.to_string(),
-            symbol_type: SymbolType::Function,
-            qualified_name: Some(qualified.to_string()),
-            location: SourceLocation {
-                file: file.to_string(),
-                start_line: 1,
-                end_line: 3,
-                start_column: 0,
-                end_column: 1,
-            },
-            signature: None,
-            return_type: None,
-            parameters: vec![],
-            fields: vec![],
-            modifiers: vec![],
-            documentation: None,
-            metadata: serde_json::json!({}),
-            ..Default::default()
-        }
-    }
-
-    /// Ambiguous FQN must not resolve as a single definitive UUID (#27).
-    #[test]
-    fn qe_duplicate_qualified_name_must_not_collapse_index() {
-        let mut builder = GraphBuilder::new();
-        let a = builder.ensure_file_node(Path::new("a.rs"));
-        let b = builder.ensure_file_node(Path::new("b.rs"));
-        builder.add_symbol(&function_symbol("a.rs", "transform", "Helper.transform"), a);
-        builder.add_symbol(&function_symbol("b.rs", "transform", "Helper.transform"), b);
-        builder.build_resolution_indexes();
-
-        let nodes_with_fqn = builder
-            .nodes()
-            .iter()
-            .filter(|n| n.qualified_name.as_deref() == Some("Helper.transform"))
-            .count();
-        assert_eq!(nodes_with_fqn, 2, "both nodes must survive ingest");
-
-        let suffix_n = builder
-            .symbols_by_suffix
-            .get("Helper.transform")
-            .map(|v| v.len())
-            .unwrap_or(0);
-        assert!(
-            suffix_n >= 2,
-            "suffix index should retain both UUIDs (got {suffix_n})"
-        );
-
-        let qn_n = builder
-            .symbols_by_qualified
-            .get("Helper.transform")
-            .map(|v| v.len())
-            .unwrap_or(0);
-        assert!(
-            qn_n >= 2,
-            "qualified index should retain both UUIDs (got {qn_n})"
-        );
-
-        let resolved = builder.resolve_symbol_tracked(
-            "transform",
-            "caller.rs",
-            Some("Helper.transform"),
-            None,
-        );
-        assert!(
-            resolved.is_none(),
-            "QE: duplicate FQN must not resolve to a single UUID via qualified hint \
-             (got {resolved:?}); see rgctl-tests/correctness/QE.md"
-        );
-    }
-
-    /// Suffix multi-match must not silently pick `.first()` (#27).
-    #[test]
-    fn qe_suffix_multimatch_must_not_pick_first_silently() {
-        let mut builder = GraphBuilder::new();
-        let a = builder.ensure_file_node(Path::new("pkg/a.rs"));
-        let b = builder.ensure_file_node(Path::new("pkg/b.rs"));
-        builder.add_symbol(&function_symbol("pkg/a.rs", "twin", "alpha::twin"), a);
-        builder.add_symbol(&function_symbol("pkg/b.rs", "twin", "beta::twin"), b);
-        builder.build_resolution_indexes();
-
-        let candidates = builder
-            .symbols_by_suffix
-            .get("twin")
-            .map(|v| v.len())
-            .unwrap_or(0);
-        assert!(
-            candidates >= 2,
-            "expected ≥2 suffix candidates for twin, got {candidates}"
-        );
-
-        let resolved = builder.resolve_symbol_tracked("twin", "other.rs", None, None);
-        assert!(
-            resolved.is_none(),
-            "QE: fuzzy suffix multi-match must not return Some(uuid) without signaling ambiguity \
-             (got {resolved:?}); see rgctl-tests/correctness/QE.md"
-        );
-    }
-
-    #[test]
-    fn test_c_struct_fields_not_materialized_by_default() {
-        let mut builder = GraphBuilder::new();
-        let file_id = builder.ensure_file_node(Path::new("cart.c"));
-        let symbol = Symbol {
-            name: "Cart".to_string(),
-            symbol_type: SymbolType::Class,
-            location: SourceLocation {
-                file: "cart.c".to_string(),
-                start_line: 1,
-                end_line: 5,
-                start_column: 0,
-                end_column: 0,
-            },
-            qualified_name: None,
-            signature: None,
-            return_type: None,
-            parameters: vec![],
-            fields: vec![rgctl_plugin_api::Field {
-                source_span: None,
-                name: "total".to_string(),
-                field_type: Some("int".to_string()),
-                visibility: None,
-            }],
-            modifiers: vec![],
-            documentation: None,
-            metadata: serde_json::json!({}),
-            ..Default::default()
-        };
-        builder.add_symbol(&symbol, file_id);
-        assert!(
-            !builder
-                .nodes()
-                .iter()
-                .any(|n| n.name == "total" && n.node_type == NodeType::Variable),
-            "default discover must not emit field Variable nodes"
-        );
-    }
-
-    #[test]
-    fn test_field_suffix_not_indexed_for_c_struct_field() {
-        let mut builder = GraphBuilder::new();
-        builder.set_materialize_fields(true);
-        let file_id = builder.ensure_file_node(Path::new("cart.c"));
-        let symbol = Symbol {
-            name: "Cart".to_string(),
-            symbol_type: SymbolType::Class,
-            location: SourceLocation {
-                file: "cart.c".to_string(),
-                start_line: 1,
-                end_line: 5,
-                start_column: 0,
-                end_column: 0,
-            },
-            qualified_name: None,
-            signature: None,
-            return_type: None,
-            parameters: vec![],
-            fields: vec![rgctl_plugin_api::Field {
-                source_span: None,
-                name: "total".to_string(),
-                field_type: Some("int".to_string()),
-                visibility: None,
-            }],
-            modifiers: vec![],
-            documentation: None,
-            metadata: serde_json::json!({}),
-            ..Default::default()
-        };
-        builder.add_symbol(&symbol, file_id);
-        builder.build_resolution_indexes();
-        let bare = builder.symbols_by_suffix.get("total");
-        assert!(
-            bare.is_none() || bare.is_some_and(|v| v.is_empty()),
-            "bare field suffix must not be indexed for C struct fields"
-        );
-    }
-
-    #[test]
-    fn test_file_lookup_suffix_keys_are_bounded() {
-        let mut index = FxHashMap::default();
-        let id = Uuid::new_v4();
-        let deep = "a/b/c/d/e/f/g/h/i/j/k/l/m.rs";
-        register_file_lookup_keys(&mut index, deep, id);
-
-        assert_eq!(index.get(deep), Some(&id));
-        assert_eq!(
-            index.get("m.rs"),
-            Some(&id),
-            "shortest suffix should still resolve"
-        );
-        assert_eq!(
-            index.get("l/m.rs"),
-            Some(&id),
-            "near-tail multi-segment suffix should resolve"
-        );
-        assert!(
-            !index.contains_key("b/c/d/e/f/g/h/i/j/k/l/m.rs"),
-            "far-prefix suffix should be skipped when depth exceeds bound"
-        );
-    }
-
-    fn type_symbol(file: &str, name: &str, st: SymbolType) -> Symbol {
-        Symbol {
-            name: name.to_string(),
-            symbol_type: st,
-            location: SourceLocation {
-                file: file.to_string(),
-                start_line: 1,
-                end_line: 1,
-                start_column: 0,
-                end_column: 1,
-            },
-            qualified_name: Some(name.to_string()),
-            signature: None,
-            return_type: None,
-            parameters: vec![],
-            fields: vec![],
-            modifiers: vec![],
-            documentation: None,
-            metadata: serde_json::json!({}),
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn mro_resolves_inherited_call_and_emits_overrides() {
-        let mut builder = GraphBuilder::new();
-        let base_file = builder.ensure_file_node(Path::new("base.py"));
-        let child_file = builder.ensure_file_node(Path::new("child.py"));
-        builder.add_symbol(
-            &type_symbol("base.py", "Base", SymbolType::Class),
-            base_file,
-        );
-        builder.add_symbol(&function_symbol("base.py", "run", "Base.run"), base_file);
-        builder.add_symbol(
-            &type_symbol("child.py", "Child", SymbolType::Class),
-            child_file,
-        );
-        // Child overrides run — should emit Overrides → Base.run
-        let child_run =
-            builder.add_symbol(&function_symbol("child.py", "run", "Child.run"), child_file);
-        let caller = builder.add_symbol(&function_symbol("child.py", "main", "main"), child_file);
-        builder.build_resolution_indexes();
-        builder
-            .add_relation(&Relation {
-                from: "Child".to_string(),
-                to: "Base".to_string(),
-                relation_type: RelationType::Extends,
-                location: SourceLocation {
-                    file: "child.py".to_string(),
-                    start_line: 1,
-                    end_line: 1,
-                    start_column: 0,
-                    end_column: 1,
-                },
-                metadata: serde_json::json!({ "language": "python" }),
-                to_qualified_hint: Some("Base".to_string()),
-                to_type_hint: Some("class".to_string()),
-                ..Default::default()
-            })
-            .unwrap();
-        builder.emit_mro_overrides();
-        let (_, edges) = builder.into_graph();
-        assert!(
-            edges
-                .iter()
-                .any(|e| { e.edge_type == EdgeType::Overrides && e.from == child_run }),
-            "expected Overrides from Child.run, edges={edges:?}"
-        );
-        let _ = caller;
-    }
-
-    #[test]
-    fn mro_inherited_call_targets_ancestor_when_child_has_no_method() {
-        let mut builder = GraphBuilder::new();
-        let base_file = builder.ensure_file_node(Path::new("base.py"));
-        let child_file = builder.ensure_file_node(Path::new("child.py"));
-        builder.add_symbol(
-            &type_symbol("base.py", "Base", SymbolType::Class),
-            base_file,
-        );
-        let base_run =
-            builder.add_symbol(&function_symbol("base.py", "run", "Base.run"), base_file);
-        builder.add_symbol(
-            &type_symbol("child.py", "Child", SymbolType::Class),
-            child_file,
-        );
-        builder.add_symbol(
-            &function_symbol("child.py", "entry", "Child.entry"),
-            child_file,
-        );
-        builder.build_resolution_indexes();
-        // Inheritance before Calls (mirrors populate_pass2 ordering).
-        builder
-            .add_relation(&Relation {
-                from: "Child".to_string(),
-                to: "Base".to_string(),
-                relation_type: RelationType::Extends,
-                location: SourceLocation {
-                    file: "child.py".to_string(),
-                    start_line: 1,
-                    end_line: 1,
-                    start_column: 0,
-                    end_column: 1,
-                },
-                metadata: serde_json::json!({ "language": "python" }),
-                to_qualified_hint: Some("Base".to_string()),
-                to_type_hint: Some("class".to_string()),
-                ..Default::default()
-            })
-            .unwrap();
-        builder
-            .add_relation(&Relation {
-                from: "Child.entry".to_string(),
-                to: "Child.run".to_string(),
-                relation_type: RelationType::Calls,
-                location: SourceLocation {
-                    file: "child.py".to_string(),
-                    start_line: 5,
-                    end_line: 5,
-                    start_column: 0,
-                    end_column: 1,
-                },
-                metadata: serde_json::json!({ "language": "python" }),
-                to_qualified_hint: Some("Child.run".to_string()),
-                to_type_hint: Some("Child".to_string()),
-                ..Default::default()
-            })
-            .unwrap();
-        let (_, edges) = builder.into_graph();
-        assert!(
-            edges
-                .iter()
-                .any(|e| { e.edge_type == EdgeType::Calls && e.to == base_run }),
-            "inherited Child.run call must resolve to Base.run, edges={edges:?}"
-        );
-    }
-
-    #[test]
-    fn mro_ruby_hash_qn_resolves_via_include() {
-        let mut builder = GraphBuilder::new();
-        let mod_file = builder.ensure_file_node(Path::new("walkable.rb"));
-        let dog_file = builder.ensure_file_node(Path::new("dog.rb"));
-        builder.add_symbol(
-            &type_symbol("walkable.rb", "Walkable", SymbolType::Module),
-            mod_file,
-        );
-        let bark = builder.add_symbol(
-            &Symbol {
-                name: "bark".to_string(),
-                symbol_type: SymbolType::Method,
-                location: SourceLocation {
-                    file: "walkable.rb".to_string(),
-                    start_line: 2,
-                    end_line: 2,
-                    start_column: 0,
-                    end_column: 1,
-                },
-                qualified_name: Some("Walkable#bark".to_string()),
-                signature: None,
-                return_type: None,
-                parameters: vec![],
-                fields: vec![],
-                modifiers: vec![],
-                documentation: None,
-                metadata: serde_json::json!({}),
-                ..Default::default()
-            },
-            mod_file,
-        );
-        builder.add_symbol(&type_symbol("dog.rb", "Dog", SymbolType::Class), dog_file);
-        builder.add_symbol(&function_symbol("dog.rb", "speak", "Dog#speak"), dog_file);
-        builder.build_resolution_indexes();
-        builder
-            .add_relation(&Relation {
-                from: "Dog".to_string(),
-                to: "Walkable".to_string(),
-                relation_type: RelationType::IncludesClass,
-                location: SourceLocation {
-                    file: "dog.rb".to_string(),
-                    start_line: 1,
-                    end_line: 1,
-                    start_column: 0,
-                    end_column: 1,
-                },
-                metadata: serde_json::json!({ "language": "ruby" }),
-                to_qualified_hint: Some("Walkable".to_string()),
-                to_type_hint: Some("module".to_string()),
-                ..Default::default()
-            })
-            .unwrap();
-        builder
-            .add_relation(&Relation {
-                from: "Dog#speak".to_string(),
-                to: "Dog#bark".to_string(),
-                relation_type: RelationType::Calls,
-                location: SourceLocation {
-                    file: "dog.rb".to_string(),
-                    start_line: 4,
-                    end_line: 4,
-                    start_column: 0,
-                    end_column: 1,
-                },
-                metadata: serde_json::json!({ "language": "ruby" }),
-                to_qualified_hint: Some("Dog#bark".to_string()),
-                to_type_hint: Some("Dog".to_string()),
-                ..Default::default()
-            })
-            .unwrap();
-        let (_, edges) = builder.into_graph();
-        assert!(
-            edges
-                .iter()
-                .any(|e| e.edge_type == EdgeType::Calls && e.to == bark),
-            "Dog#bark via include must resolve to Walkable#bark, edges={edges:?}"
-        );
-    }
-
-    #[test]
-    fn exposes_route_preserves_full_route_name_not_brace_segment() {
-        let mut builder = GraphBuilder::new();
-        let file_id = builder.ensure_file_node(Path::new("users.py"));
-        let handler = Symbol {
-            name: "get_user".to_string(),
-            symbol_type: SymbolType::Function,
-            qualified_name: Some("get_user".to_string()),
-            location: SourceLocation {
-                file: "users.py".to_string(),
-                start_line: 1,
-                end_line: 5,
-                start_column: 0,
-                end_column: 1,
-            },
-            signature: None,
-            return_type: None,
-            parameters: vec![],
-            fields: vec![],
-            modifiers: vec![],
-            documentation: None,
-            metadata: serde_json::json!({ "language": "python" }),
-            ..Default::default()
-        };
-        builder.add_symbol(&handler, file_id);
-        builder.build_resolution_indexes();
-        builder
-            .add_relation(&Relation {
-                from: "get_user".to_string(),
-                to: "GET /api/users/{id}".to_string(),
-                relation_type: RelationType::ExposesRoute,
-                location: SourceLocation {
-                    file: "users.py".to_string(),
-                    start_line: 1,
-                    end_line: 1,
-                    start_column: 0,
-                    end_column: 1,
-                },
-                metadata: serde_json::json!({
-                    "http_method": "GET",
-                    "route_path": "/api/users/{id}",
-                    "framework": "fastapi",
-                    "rule_id": "fastapi.flask.route_decorator"
-                }),
-                to_qualified_hint: Some("route::GET /api/users/{id}".to_string()),
-                to_type_hint: Some("route".to_string()),
-                ..Default::default()
-            })
-            .unwrap();
-
-        let route = builder
-            .nodes()
-            .iter()
-            .find(|n| n.name == "GET /api/users/{id}")
-            .expect("route node must keep full METHOD /path name, not {id}");
-        assert_ne!(route.name, "{id}");
-        assert!(
-            builder
-                .edges
-                .iter()
-                .any(|e| { e.edge_type == EdgeType::ExposesRoute && e.to == route.id }),
-            "ExposesRoute edge missing"
-        );
-    }
-
-    #[test]
-    fn injects_links_to_in_repo_class_and_appends_target_vocab() {
-        let mut builder = GraphBuilder::new();
-        let file_id = builder.ensure_file_node(Path::new("OrderController.java"));
-        let controller = Symbol {
-            name: "OrderController".to_string(),
-            symbol_type: SymbolType::Class,
-            qualified_name: Some("OrderController".to_string()),
-            location: SourceLocation {
-                file: "OrderController.java".to_string(),
-                start_line: 1,
-                end_line: 20,
-                start_column: 0,
-                end_column: 1,
-            },
-            signature: None,
-            return_type: None,
-            parameters: vec![],
-            fields: vec![],
-            modifiers: vec![],
-            documentation: None,
-            metadata: serde_json::json!({ "language": "java" }),
-            ..Default::default()
-        };
-        let service = Symbol {
-            name: "OrderService".to_string(),
-            symbol_type: SymbolType::Class,
-            qualified_name: Some("OrderService".to_string()),
-            location: SourceLocation {
-                file: "OrderController.java".to_string(),
-                start_line: 22,
-                end_line: 40,
-                start_column: 0,
-                end_column: 1,
-            },
-            signature: None,
-            return_type: None,
-            parameters: vec![],
-            fields: vec![],
-            modifiers: vec![],
-            documentation: None,
-            metadata: serde_json::json!({ "language": "java" }),
-            ..Default::default()
-        };
-        builder.add_symbol(&controller, file_id);
-        builder.add_symbol(&service, file_id);
-        builder.build_resolution_indexes();
-        builder
-            .add_relation(&Relation {
-                from: "OrderController".to_string(),
-                to: "OrderService".to_string(),
-                relation_type: RelationType::Injects,
-                location: SourceLocation {
-                    file: "OrderController.java".to_string(),
-                    start_line: 5,
-                    end_line: 5,
-                    start_column: 0,
-                    end_column: 1,
-                },
-                metadata: serde_json::json!({
-                    "rule_id": "spring.jakarta.field_di",
-                    "target_vocab": "dependency injection provider service"
-                }),
-                to_qualified_hint: None,
-                to_type_hint: Some("class".to_string()),
-                ..Default::default()
-            })
-            .unwrap();
-
-        assert!(
-            builder
-                .edges
-                .iter()
-                .any(|e| e.edge_type == EdgeType::Injects),
-            "Injects edge missing"
-        );
-        let svc = builder
-            .nodes()
-            .iter()
-            .find(|n| n.name == "OrderService")
-            .expect("OrderService");
-        assert!(svc.properties.get("is_external_stub").map(String::as_str) != Some("true"));
-        let tags = svc
-            .properties
-            .get("semantic_tags")
-            .map(String::as_str)
-            .unwrap_or("");
-        assert!(
-            tags.contains("dependency") && tags.contains("service"),
-            "target_vocab should land on in-repo Injects target, got {tags:?}"
-        );
-    }
-    #[test]
-    fn materialized_fields_keep_qualified_types_and_byte_spans() {
-        let mut builder = GraphBuilder::new();
-        builder.set_materialize_fields(true);
-        let file = builder.ensure_file_node(Path::new("Order.java"));
-        let mut symbol = sample_symbol();
-        symbol.name = "Order".into();
-        symbol.symbol_type = SymbolType::Class;
-        symbol.fields = vec![rgctl_plugin_api::Field {
-            source_span: None,
-            name: "status".into(),
-            field_type: Some("Status".into()),
-            visibility: None,
-        }];
-        symbol.fields[0].source_span = Some(rgctl_plugin_api::FieldSourceSpan {
-            start_byte: 100,
-            end_byte: 120,
-            name_rel_offset: Some(4),
-            name_token_len: Some(6),
-            name_span_overflow: None,
-            start_line: 10,
-            end_line: 10,
-        });
-        symbol.metadata = serde_json::json!({"field_type_fqns":{"status":"demo.Status"}});
-        builder.add_symbol(&symbol, file);
-        let field = builder
-            .nodes()
-            .iter()
-            .find(|n| n.name == "status")
-            .expect("field");
-        assert_eq!(field.get_property("field_type_fqn"), Some("demo.Status"));
-        assert_eq!(field.start_line, Some(10));
-        assert_eq!(field.start_byte, Some(100));
-        assert_eq!(field.end_byte, Some(120));
-        assert_eq!(field.name_rel_offset, Some(4));
-        assert_eq!(field.name_token_len, Some(6));
-    }
-
-    #[test]
-    fn parked_relation_import_module_hint_binds_php_dart_and_c_headers() {
-        let mut builder = GraphBuilder::new();
-        for (file, imp_name, _call_target) in [
-            ("app.php", r"Vendor\Vuln\Client", r"Client::deserialize"),
-            ("app.dart", "package:vuln_pub/client.dart", "client.parse"),
-            ("app.c", "openssl/ssl.h", "ssl.read"),
-        ] {
-            let fid = builder.ensure_file_node(Path::new(file));
-            let mut fn_sym = sample_symbol();
-            fn_sym.name = "entry".into();
-            fn_sym.qualified_name = Some(format!("{file}::entry"));
-            fn_sym.location.file = file.into();
-            builder.add_symbol(&fn_sym, fid);
-
-            let mut imp_sym = sample_symbol();
-            imp_sym.name = imp_name.into();
-            imp_sym.qualified_name = Some(imp_name.into());
-            imp_sym.symbol_type = SymbolType::Import;
-            imp_sym.location.file = file.into();
-            imp_sym.signature = None;
-            builder.add_symbol(&imp_sym, fid);
-        }
-        builder.build_resolution_indexes();
-        for (file, _, call_target) in [
-            ("app.php", r"Vendor\Vuln\Client", r"Client::deserialize"),
-            ("app.dart", "package:vuln_pub/client.dart", "client.parse"),
-            ("app.c", "openssl/ssl.h", "ssl.read"),
-        ] {
-            builder
-                .add_relation(&Relation {
-                    from: format!("{file}::entry"),
-                    to: call_target.into(),
-                    relation_type: RelationType::Calls,
-                    location: SourceLocation {
-                        file: file.into(),
-                        start_line: 4,
-                        end_line: 4,
-                        start_column: 0,
-                        end_column: 10,
-                    },
-                    ..Default::default()
-                })
-                .unwrap();
-        }
-        let parked = builder.take_parked_relations();
-        assert_eq!(parked.len(), 3);
-        assert_eq!(
-            parked[0].import_module_hint.as_deref(),
-            Some(r"Vendor\Vuln\Client")
-        );
-        assert_eq!(
-            parked[1].import_module_hint.as_deref(),
-            Some("package:vuln_pub/client.dart")
-        );
-        assert_eq!(
-            parked[2].import_module_hint.as_deref(),
-            Some("openssl/ssl.h")
-        );
-    }
-
-    #[test]
-    fn tier1_c_extraction_avoids_json_metadata_and_resolves_header_impl_calls() {
-        let registry = std::sync::Arc::new(rgctl_languages::default_registry());
-        let extractor = crate::Extractor::new(registry);
-        let hdr = extractor
-            .extract_file_with_source(
-                Path::new("include/helper.h"),
-                b"int helper_calc(int x);\n".to_vec(),
-            )
-            .unwrap();
-        let impl_c = extractor
-            .extract_file_with_source(
-                Path::new("src/helper.c"),
-                b"int helper_calc(int x) { if (x > 0) { return x + 1; } return 0; }\n".to_vec(),
-            )
-            .unwrap();
-        let caller_c = extractor
-            .extract_file_with_source(
-                Path::new("src/main.c"),
-                b"int run_main(void) { return helper_calc(42); }\n".to_vec(),
-            )
-            .unwrap();
-
-        for ext in [&hdr, &impl_c, &caller_c] {
-            for sym in &ext.symbols {
-                if sym.symbol_type == SymbolType::Function {
-                    assert!(
-                        sym.metadata.is_null(),
-                        "C function symbol should keep metadata == Null (got {:?})",
-                        sym.metadata
-                    );
-                }
-            }
-            for rel in &ext.relations {
-                if rel.relation_type == RelationType::Calls {
-                    assert!(
-                        rel.metadata.is_null(),
-                        "static C call relation should keep metadata == Null (got {:?})",
-                        rel.metadata
-                    );
-                    assert_eq!(rel.language_str(), Some("c"));
-                }
-            }
-        }
-
-        let mut builder = GraphBuilder::new();
-        extractor
-            .populate_graph(&[hdr, impl_c, caller_c], &mut builder)
-            .unwrap();
-        let hot = builder.take_hot_functions();
-        let (nodes, edges) = builder.into_graph();
-
-        let impl_node = nodes
-            .iter()
-            .find(|n| n.name == "helper_calc" && n.file_path.as_deref() == Some("src/helper.c"))
-            .expect("impl node");
-        let caller_node = nodes
-            .iter()
-            .find(|n| n.name == "run_main")
-            .expect("caller node");
-        assert!(
-            edges.iter().any(|e| {
-                e.edge_type == EdgeType::Calls && e.from == caller_node.id && e.to == impl_node.id
-            }),
-            "cross-file C call with paired .h prototype must bind to .c implementation"
-        );
-        let impl_hot = hot
-            .iter()
-            .find(|h| h.id == impl_node.id)
-            .expect("hot summary for impl");
-        assert!(impl_hot.cyclomatic >= 2);
-    }
-
-    #[test]
-    fn parallel_pass2_matches_single_thread_snapshot_digest_bit_for_bit() {
-        let dir = tempfile::tempdir().unwrap();
-        let src_dir = dir.path().join("src");
-        std::fs::create_dir_all(&src_dir).unwrap();
-        // Generate > 1,024 relations across multiple files including cross-file calls & external stubs
-        std::fs::write(
-            src_dir.join("Base.java"),
-            "package demo;\npublic class Base { public int compute(int v) { return v + 1; } }\n",
-        )
-        .unwrap();
-        for f_idx in 0..16 {
-            let mut body =
-                String::from("package demo;\nimport ext.ExternalClient;\npublic class Worker");
-            body.push_str(&format!("{f_idx} extends Base {{\n"));
-            body.push_str(
-                "  public void run(int x) {\n    ExternalClient c = new ExternalClient();\n",
-            );
-            for c_idx in 0..80 {
-                body.push_str(&format!("    compute({c_idx});\n"));
-            }
-            body.push_str("  }\n}\n");
-            std::fs::write(src_dir.join(format!("Worker{f_idx}.java")), body).unwrap();
-        }
-
-        let run_with_threads = |threads: usize| -> String {
-            let out_dir = tempfile::tempdir().unwrap();
-            let snap = out_dir.path().join("graph.snapshot.bin");
-            let mut cfg = rgctl_pipeline::PipelineConfig::default();
-            cfg.show_progress = false;
-            cfg.thread_count = Some(threads);
-            let pipeline = rgctl_pipeline::ProcessingPipeline::with_config(
-                std::sync::Arc::new(rgctl_languages::default_registry()),
-                cfg,
-            );
-            let (_stats, digest) = pipeline
-                .process_repository_to_snapshot(&src_dir, &snap, Some(out_dir.path()))
-                .unwrap();
-            digest
-        };
-
-        let single_digest = run_with_threads(1);
-        let multi_digest = run_with_threads(4);
-        assert_eq!(
-            single_digest, multi_digest,
-            "1-thread and 4-thread Pass-2 snapshot digests must match bit-for-bit"
-        );
-    }
-}
+#[path = "tests/graph_builder_tests.rs"]
+mod tests;

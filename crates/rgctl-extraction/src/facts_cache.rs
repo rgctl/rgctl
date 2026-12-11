@@ -1,6 +1,8 @@
 //! Content-addressed FileFacts cache (`.rgctl/cache/facts.bin`).
 //!
 //! Keys are `(blake3(file_bytes), grammar_abi_version, ast_handler_manifest_hash)`.
+//! Languages with path-dependent native facts additionally scope the manifest
+//! fingerprint to the physical input path; other languages retain content reuse.
 //! Values are stored as pre-encoded JSON bytes (`Arc<[u8]>`) so:
 //! - `load` does **zero** `serde_json` work (lazy decode only on `get` hit)
 //! - `put` encodes **only** the new file
@@ -20,7 +22,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 pub const FACTS_CACHE_REL: &str = "cache/facts.bin";
 
 const MAGIC: &[u8; 8] = b"RGCTLFCT";
-const FORMAT_VERSION: u32 = 16;
+const FORMAT_VERSION: u32 = 30;
 
 /// Content-addressed key for one cached extraction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -29,7 +31,7 @@ pub struct FactsKey {
     pub content_hash: [u8; 32],
     /// Tree-sitter grammar ABI version (0 when no grammar).
     pub grammar_version: u64,
-    /// Fingerprint of language id + declared AST handler table.
+    /// Fingerprint of plugin semantics/handlers and optional source-path scope.
     pub manifest_hash: [u8; 32],
 }
 
@@ -266,6 +268,30 @@ pub fn facts_key_for_hash(plugin: &dyn LanguagePlugin, content_hash: [u8; 32]) -
     }
 }
 
+/// Scope a content key to its source path only when language semantics require it.
+/// The existing key layout and byte hash stay unchanged. Exact OS path bytes
+/// avoid conflating paths through lossy UTF-8 conversion or basename matching.
+pub fn facts_key_for_path_hash(
+    plugin: &dyn LanguagePlugin,
+    content_hash: [u8; 32],
+    path: &Path,
+) -> FactsKey {
+    let mut key = facts_key_for_hash(plugin, content_hash);
+    if plugin
+        .semantics()
+        .is_some_and(|rules| rules.path_sensitive_facts)
+    {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"rgctl-path-sensitive-facts-v1");
+        hasher.update(&key.manifest_hash);
+        let path_bytes = path.as_os_str().as_encoded_bytes();
+        hasher.update(&(path_bytes.len() as u64).to_le_bytes());
+        hasher.update(path_bytes);
+        key.manifest_hash = *hasher.finalize().as_bytes();
+    }
+    key
+}
+
 /// Process-wide memo of `(grammar_abi, manifest_hash)` per language id.
 fn plugin_cache_version(plugin: &dyn LanguagePlugin) -> (u64, [u8; 32]) {
     #[allow(clippy::type_complexity)]
@@ -304,12 +330,15 @@ fn manifest_fingerprint(plugin: &dyn LanguagePlugin) -> [u8; 32] {
             hasher.update(&[mask]);
         }
     }
+    if let Some(rules) = plugin.semantics() {
+        hasher.update(b"language-semantics");
+        hasher.update(&rules.version.to_le_bytes());
+    }
     if let Some(fp) = plugin.cache_fingerprint() {
         hasher.update(fp);
     }
     *hasher.finalize().as_bytes()
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -38,13 +38,23 @@ Disk space: the `.rgctl/` artifacts directory typically uses 50-500 MB depending
 
 ## Install rgctl
 
-### Option A -- One-line installer (macOS / Linux, recommended)
+### Option A -- One-line installer (recommended)
+
+#### macOS / Linux
 
 ```bash
 curl -fsSL https://rgctl.io/install.sh | sh
 ```
 
-Downloads the latest GitHub Release tarball for your OS/arch into `${RGCTL_INSTALL_DIR:-$HOME/.local/bin}`. Source: [`scripts/install.sh`](../scripts/install.sh) (also served as `https://rgctl.io/install.sh`).
+Downloads the latest GitHub Release tarball for your OS/arch into `${RGCTL_INSTALL_DIR:-$HOME/.local/bin}`. On a GNU/Linux host whose glibc cannot run the GNU asset, it automatically installs the matching musl asset instead. Source: [`scripts/install.sh`](../scripts/install.sh) (also served as `https://rgctl.io/install.sh`).
+
+#### Windows PowerShell
+
+```powershell
+irm https://rgctl.io/install.ps1 | iex
+```
+
+Downloads the matching ZIP release into `${env:LOCALAPPDATA}\rgctl\bin` (override with `RGCTL_INSTALL_DIR`) and installs `rgctl.exe` with its required DLLs. Source: [`scripts/install.ps1`](../scripts/install.ps1) (also served as `https://rgctl.io/install.ps1`).
 
 ### Option B -- GitHub release (manual)
 

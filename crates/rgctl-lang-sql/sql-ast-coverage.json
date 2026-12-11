@@ -1,5 +1,5 @@
 {
-  "grammar": "tree-sitter-sql@0.0.2",
+  "grammar": "tree-sitter-sql@0.3.11+rgctl.1",
   "handlers": {
     "add_column": "AstSkeleton",
     "add_constraint": "AstSkeleton",

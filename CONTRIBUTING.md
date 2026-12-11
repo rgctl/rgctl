@@ -96,19 +96,22 @@ Without `ci` (or `ci:lint` / `ci:test`), the Checks tab shows a single green **a
 > **Note (`rgctl gql` is deprecated):** Do **not** write new tests or correctness harnesses against `rgctl gql`. Always assert against canonical structured JSON verbs (`rgctl -f json find`, `callers`, `callees`, `relations`, `inventory`, `blast-radius`, `inspect`, `slice`, `cpg`, `security`, `clones`, `semantic`, `review`) or typed Rust graph/snapshot APIs.
 
 ```bash
-# Unit / integration (workspace)
-cargo test
+# Unit / consolidated suites (workspace)
+cargo test --workspace --lib
+cargo test -p rgctl-test-suite --test conformance
+cargo test -p rgctl-test-suite --test algorithms
+cargo test -p rgctl-test-suite --test metamorphic
 
 # Release-mode CLI golden paths (slower)
-cargo test --release --test subprocess_golden_path
-cargo test --release --test all_commands_sanity
+cargo test --release --test cli_contracts subprocess_golden_path::
+cargo test --release --test cli_contracts all_commands_sanity::
 
 # Dashboard bundle assertions
-cargo test dashboard_harness
+cargo test --test cli_contracts dashboard_bundle::
 
 # Golden repos (optional, long)
 ./scripts/validate-golden-repos.sh
-# Discover timing baselines (manual): cargo test --release --test discover_perf_baselines -- --ignored --nocapture
+# Discover timing baselines (manual): cargo test --release --test scale_perf discover_perf_baselines:: -- --ignored --nocapture
 ```
 
 ### Dashboard Playwright scripts
@@ -170,6 +173,7 @@ Tier 1 depth (Layers A–F): [docs/tier-1-language-support.md](docs/tier-1-langu
 2. Keep commits focused; match existing Rust style and `cargo fmt` / `clippy` expectations.
 3. **Sign every commit** with **DCO sign-off** (`git commit -s`). See [Developer Certificate of Origin](https://developercertificate.org/) and [contributor checklist §6](docs/contributor-checklist.md#6-documentation--pr).
 4. Run `./scripts/preflight-pr.sh` (or `--quick` + targeted tests from the [standard test workflow](docs/contributor-checklist.md#5-standard-test-workflow)) and list the commands you ran in the PR template.
+5. Self-review before requesting review: the author checklist in [REVIEW.md](REVIEW.md) §8, against the blocking rules in [PRACTICES.md](PRACTICES.md).
 
 ### AI coding tools and authorship
 

@@ -490,6 +490,10 @@ if [[ "$RUN_LINT" -eq 1 ]]; then
     cargo fmt --all
   fi
 
+  step "Tier 1 (ci-lint): Checking test layout hygiene (scripts/check-test-hygiene.py)"
+  python3 scripts/check-test-hygiene.py
+  pass "Test layout hygiene check passed"
+
   step "Tier 1 (ci-lint): cargo fmt --all -- --check"
   cargo fmt --all -- --check
   pass "Formatting check passed"
@@ -514,18 +518,16 @@ if [[ "$RUN_TEST" -eq 1 ]]; then
     cleanup_preflight_artifacts
   fi
 
-  step "Tier 2 (ci): Core integration contracts (single compile pass + parallel execution)"
-  run_cargo_tests_parallel debug --features "${FEATURES}" \
-    --workspace \
-    --test cli_output \
-    --test all_commands_sanity \
-    --test single_pass_complexity_parity \
-    --test slicing \
-    --test taint_analysis \
-    --test community_audit \
-    --test centrality_audit \
-    --test incremental_performance_integration \
-    --test metamorphic_correctness_qe
+  step "Tier 2 (ci): Core integration contracts (consolidated binaries)"
+  cargo test --features "${FEATURES}" -p rgctl-extraction --test single_pass_complexity_parity
+  cargo test --features "${FEATURES}" -p rgctl-test-suite --test algorithms -- \
+    taint_analysis:: community_audit:: centrality_audit:: incremental_performance_integration::
+  cargo test --features "${FEATURES}" -p rgctl-test-suite --test metamorphic -- \
+    metamorphic_correctness_qe::
+  cargo test --features "${FEATURES}" -p rgctl-test-suite --test conformance -- \
+    expect_conformance::
+  cargo test --features "${FEATURES}" --test cli_contracts -- \
+    cli_output:: all_commands_sanity:: slicing::
   pass "Tier 2 unit & core integration tests passed"
 fi
 
@@ -536,7 +538,7 @@ if [[ "$RUN_QE" -eq 1 ]]; then
   step "Tier 3 (ci-qe): Scrubbing gitignored .rgctl caches in test fixtures"
   find rgctl-tests tests/fixtures -name ".rgctl" -type d -prune -exec rm -rf {} + 2>/dev/null || true
 
-  step "Tier 3 (ci-qe): Running QE & E2E suites + AST Handler Runtime Coverage Gate (single compile pass + parallel execution)"
+  step "Tier 3 (ci-qe): Running QE & E2E suites + AST Handler Runtime Coverage Gate"
   if [[ "$RUN_TEST" -eq 0 ]]; then
     # If Tier 2 was skipped (--qe standalone), also run unit tests of coverage & language crates
     RGCTL_AST_COVERAGE_TRACK=1 cargo test --features "${FEATURES}" --workspace --exclude rgctl-macros --lib --no-fail-fast
@@ -544,29 +546,17 @@ if [[ "$RUN_QE" -eq 1 ]]; then
       cleanup_preflight_artifacts
     fi
   fi
+  RGCTL_AST_COVERAGE_TRACK=1 cargo test --features "${FEATURES}" -p rgctl-test-suite \
+    --test conformance --test metamorphic
+  RGCTL_AST_COVERAGE_TRACK=1 cargo test --features "${FEATURES}" --test graph_correctness
+  RGCTL_AST_COVERAGE_TRACK=1 cargo test --features "${FEATURES}" --test cli_contracts -- \
+    map_collision_qe:: semantic_search_qe:: cross_feature_qe:: writeback_roundtrip_tier1:: \
+    e2e_workflow_equivalence:: e2e_feature_contracts:: inheritance_edges:: cross_language_mro_and_di:: \
+    groovy_cfg_analysis:: kotlin_cfg_analysis:: ruby_cfg_analysis::
+  RGCTL_AST_COVERAGE_TRACK=1 cargo test --features "${FEATURES}" --test scale_perf -- \
+    columnar_zero_cold_touch_gate::
   RGCTL_AST_COVERAGE_TRACK=1 run_cargo_tests_parallel debug --features "${FEATURES}" \
     --workspace \
-    --test map_collision_qe \
-    --test graph_correctness \
-    --test semantic_search_qe \
-    --test cross_feature_qe \
-    --test graph_determinism_qe \
-    --test stable_key_invariance_qe \
-    --test writeback_roundtrip_tier1 \
-    --test columnar_zero_cold_touch_gate \
-    --test e2e_workflow_equivalence \
-    --test e2e_feature_contracts \
-    --test inheritance_edges \
-    --test cross_language_mro_and_di \
-    --test mainframe_plugins_correctness \
-    --test tier2_query_plugins_correctness \
-    --test groovy_cfg_analysis \
-    --test kotlin_cfg_analysis \
-    --test ruby_cfg_analysis \
-    --test groovy_taint \
-    --test kotlin_taint \
-    --test ruby_taint \
-    --test puppet_taint \
     --test c_depth_extraction \
     --test cpp_depth_extraction \
     --test csharp_depth_extraction \
@@ -597,16 +587,13 @@ if [[ "$RUN_PERF" -eq 1 ]]; then
   export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
   export CARGO_PROFILE_BENCH_CODEGEN_UNITS=16
 
-  step "Tier 4 (ci-perf): Release CLI golden paths & scale/perf gates (single compile pass + parallel execution)"
-  run_cargo_tests_parallel release --release --features "${FEATURES}" \
-    --workspace \
-    --test subprocess_golden_path \
-    --test all_commands_sanity \
-    --test blast_radius_perf \
-    --test scale_perf_ci_gate \
-    --test community_audit \
-    --test centrality_audit \
-    --test centrality_approx_scale
+  step "Tier 4 (ci-perf): Release CLI golden paths & scale/perf gates"
+  cargo test --release --features "${FEATURES}" --test cli_contracts -- \
+    subprocess_golden_path:: all_commands_sanity::
+  cargo test --release --features "${FEATURES}" --test scale_perf -- \
+    blast_radius_perf:: scale_perf_ci_gate:: centrality_approx_scale::
+  cargo test --release --features "${FEATURES}" -p rgctl-test-suite --test algorithms -- \
+    community_audit:: centrality_audit::
 
   step "Tier 4 (ci-perf): Benchmark compilation smoke check (cargo check --release --workspace --benches)"
   cargo check --release --features "${FEATURES}" --workspace --benches

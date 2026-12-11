@@ -6,7 +6,13 @@
  * file's *name is its path*, and sorting by name put those paths first — and each one is pinned here.
  */
 import { describe, expect, it } from "vitest";
-import { compareMembers, isFunctionKind, nonFunctionReason, shortKind } from "../rooms/memberKind";
+import {
+  compareMembers,
+  isFunctionKind,
+  memberDisplayName,
+  nonFunctionReason,
+  shortKind,
+} from "../rooms/memberKind";
 import { KIND_LEGEND, OTHER_COLOUR, colourForKind, colourHexForKind } from "../universe/memberColours";
 
 /** HSL saturation and lightness of a `#rrggbb`, for the "no greys, nothing dark" assertions. */
@@ -74,8 +80,18 @@ describe("nonFunctionReason", () => {
     expect(nonFunctionReason("Function", "handleAuth")).toBeNull();
   });
 
-  it("names an unknown kind rather than calling it empty", () => {
-    expect(nonFunctionReason("", "x")).toContain("is a node node");
+  it("returns null when the kind is absent rather than making a negative claim", () => {
+    expect(nonFunctionReason("", "x")).toBeNull();
+    expect(nonFunctionReason(null, "x")).toBeNull();
+    expect(nonFunctionReason(undefined, "x")).toBeNull();
+  });
+});
+
+describe("memberDisplayName", () => {
+  it("shows the basename for File nodes and keeps other kinds verbatim", () => {
+    expect(memberDisplayName("File", "/repo/tests/analysis_perf.rs")).toBe("analysis_perf.rs");
+    expect(memberDisplayName("file", "C:\\repo\\src\\main.rs")).toBe("main.rs");
+    expect(memberDisplayName("Function", "run_full_analysis")).toBe("run_full_analysis");
   });
 });
 
@@ -141,7 +157,7 @@ describe("colourForKind", () => {
     expect(colours.size).toBe(1);
   });
 
-  it("gives an unnamed kind a colour of its own rather than a grey", () => {
+  it("gives an unnamed kind the visible pink accent rather than a grey", () => {
     // Not grey and not black: on a near-black canvas those are not "quiet", they are invisible — which is what the
     // file/import greys were, and they were the same grey as each other as well.
     expect(colourForKind("SomethingNew")).toBe(OTHER_COLOUR);

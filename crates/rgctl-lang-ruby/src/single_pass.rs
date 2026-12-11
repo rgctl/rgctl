@@ -109,6 +109,8 @@ enum Visit<'a> {
     LeaveGuard,
     /// Pop a name from the Ruby namespace path (`Shop::Order`).
     LeaveNameScope,
+    /// Restore Ruby instance/class-side ownership independently of namespace names.
+    LeaveMethodOwner,
 }
 
 /// Single iterative DFS: symbols + deferred calls + mixin edges + complexity.
@@ -127,10 +129,12 @@ pub fn extract_all_single_pass(
     let dispatch = ruby_dispatch();
 
     let mut ctx = SinglePassCtx::new(dispatch);
-    let mut lexical_targets = rgctl_plugin_api::LexicalCallTargets::new("ruby");
+    let mut lexical_targets =
+        rgctl_plugin_api::LexicalCallTargets::with_semantics(&crate::semantics::SEMANTICS);
     let mut relations = Vec::new();
     let mut pending_calls: Vec<PendingCall<'_>> = Vec::new();
     let mut name_scope: Vec<String> = Vec::new();
+    let mut method_owners: Vec<(String, bool)> = Vec::new();
     let mut depth_warned = false;
 
     let mut stack = vec![Visit::Pre(root, 0)];
@@ -148,6 +152,9 @@ pub fn extract_all_single_pass(
             }
             Visit::LeaveNameScope => {
                 name_scope.pop();
+            }
+            Visit::LeaveMethodOwner => {
+                method_owners.pop();
             }
             Visit::Pre(node, depth) => {
                 if depth > AST_MAX_DEPTH {
@@ -175,11 +182,12 @@ pub fn extract_all_single_pass(
                 let kind = node.kind();
                 let mut pushed_scope = false;
                 let mut pushed_name = false;
+                let mut pushed_owner = false;
 
-                let owner_type_qn = ctx
-                    .scopes
-                    .current_type()
-                    .map(|t| t.qualified_prefix.clone());
+                let owner_type_qn = method_owners.last().map(|(owner, _)| owner.clone());
+                let singleton_body = method_owners
+                    .last()
+                    .is_some_and(|(_, singleton)| *singleton);
 
                 match kind {
                     "alias" => {
@@ -192,7 +200,9 @@ pub fn extract_all_single_pass(
                                 RubyPlugin::constant_text(old_n, source),
                             ) {
                                 let from = match owner_type_qn.as_deref() {
-                                    Some(o) => format!("{o}#{new_name}"),
+                                    Some(o) => {
+                                        crate::semantics::method_name(o, &new_name, singleton_body)
+                                    }
                                     None => new_name.clone(),
                                 };
                                 relations.push(Relation {
@@ -246,6 +256,8 @@ pub fn extract_all_single_pass(
                         ctx.symbols.push(sym);
                         name_scope.push(name.clone());
                         pushed_name = true;
+                        method_owners.push((type_qn.clone(), false));
+                        pushed_owner = true;
                         ctx.enter_scope(
                             ScopeKind::Class,
                             Some(name),
@@ -268,6 +280,8 @@ pub fn extract_all_single_pass(
                         ctx.symbols.push(sym);
                         name_scope.push(name.clone());
                         pushed_name = true;
+                        method_owners.push((type_qn.clone(), false));
+                        pushed_owner = true;
                         ctx.enter_scope(
                             ScopeKind::Module,
                             Some(name),
@@ -282,6 +296,8 @@ pub fn extract_all_single_pass(
                         let outer = owner_type_qn
                             .clone()
                             .unwrap_or_else(|| RubyPlugin::join_qn(&name_scope, "Object"));
+                        method_owners.push((outer.clone(), true));
+                        pushed_owner = true;
                         ctx.enter_scope(
                             ScopeKind::Impl,
                             None,
@@ -293,7 +309,7 @@ pub fn extract_all_single_pass(
                         pushed_scope = true;
                     }
                     "method" | "singleton_method" => {
-                        let singleton = kind == "singleton_method";
+                        let singleton = crate::semantics::singleton_method(node, singleton_body);
                         let sym = plugin.extract_method(
                             node,
                             source,
@@ -438,33 +454,40 @@ pub fn extract_all_single_pass(
                     }
                 }
 
+                if pushed_owner {
+                    stack.push(Visit::LeaveMethodOwner);
+                }
                 if pushed_name {
                     stack.push(Visit::LeaveNameScope);
                 }
                 if pushed_scope {
                     stack.push(Visit::LeaveScope);
                 }
-                for i in (0..node.child_count()).rev() {
-                    if let Some(child) = node.child(i) {
-                        stack.push(Visit::Pre(child, depth + 1));
-                    }
+                let child_start = stack.len();
+                let mut cursor = node.walk();
+                for child in node.children(&mut cursor) {
+                    stack.push(Visit::Pre(child, depth + 1));
                 }
+                stack[child_start..].reverse();
             }
         }
     }
 
+    let call_index = CallFileIndex::new(file_path, &ctx.symbols);
+    let receivers = crate::semantics::ReceiverBindings::new(root, source, &ctx.symbols);
     for pending in pending_calls {
         let identity_relation_start = relations.len();
         let Some(from_fn) = ctx.symbols.get(pending.from_symbol_idx) else {
             continue;
         };
-        push_call_relation_from(
+        crate::semantics::emit_call(
             pending.node,
             source,
             file_path,
             &ctx.symbols,
+            &call_index,
             from_fn,
-            "ruby",
+            &receivers,
             &mut relations,
         );
         rgctl_plugin_helpers::callable_identity::call(

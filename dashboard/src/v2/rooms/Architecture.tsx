@@ -24,7 +24,7 @@ import { loadMemberIndices } from "../metagraphMembers";
 import { loadFunctions, type FunctionEntry } from "../data";
 import { STALE_CHUNK_MESSAGE, isStaleChunkError } from "../staleChunk";
 import { shouldRestoreLevel } from "./levelRestore";
-import { compareMembers, nonFunctionReason, shortKind } from "./memberKind";
+import { compareMembers, memberDisplayName, nonFunctionReason, shortKind } from "./memberKind";
 import { KIND_LEGEND, colourForKind } from "../universe/memberColours";
 import { SymbolReader } from "./SymbolReader";
 import type { ArchitectureState, ArchitectureView, Metagraph, PackageNode } from "../architectureTypes";
@@ -33,7 +33,7 @@ import type { HoverEntry, MemberEntry, UniverseLayer, UniverseScene } from "../u
 type Loaded = { kind: "loading" } | ArchitectureState;
 
 /** One member as the level carries it: the engine's own fields, and nothing invented. */
-interface MemberNode {
+export interface MemberNode {
   index: number;
   name: string;
   kind: string;
@@ -60,6 +60,7 @@ export function ArchitectureRoom({
   onOpenFocus,
   explode = null,
   onExplodeChange,
+  initialExpanded = null,
 }: {
   /**
    * Carry a symbol to another room.
@@ -79,6 +80,8 @@ export function ArchitectureRoom({
    */
   explode?: number | null;
   onExplodeChange?: (id: number | null) => void;
+  /** Optional seam for wiring tests to render the room with a fabricated open level without WASM/WebGL. */
+  initialExpanded?: (LevelStats & { id: number; nodes: MemberNode[] }) | null;
 } = {}) {
   const [state, setState] = useState<Loaded>({ kind: "loading" });
   const [layer, setLayer] = useState<UniverseLayer>("packages");
@@ -123,7 +126,7 @@ export function ArchitectureRoom({
      * 1 500 names, and finding one by sweeping a pointer across a 3D field is not a way to find it.
      */
     nodes: MemberNode[];
-  } | null>(null);
+  } | null>(initialExpanded);
   const [expandState, setExpandState] = useState<
     | { kind: "idle" }
     | {
@@ -939,7 +942,26 @@ function Coverage({ view }: { view: ArchitectureView }) {
           The exported structure accounts for <b className="text-zinc-100">{coverage.covered.toLocaleString()}</b> of{" "}
           <b className="text-zinc-100">{coverage.declared.toLocaleString()}</b> nodes —{" "}
           {(coverage.covered / Math.max(1, coverage.declared) * 100).toFixed(1)}%. The remaining{" "}
-          {coverage.uncovered.toLocaleString()} are not in it and are not drawn. Evidence:{" "}
+          {coverage.uncovered.toLocaleString()} are not in it and are not drawn, and the bundle says why:{" "}
+          {/*
+            Two exclusions, named. They are different decisions — "this repository ships compiled bundles, and we do
+            not draw build output" vs "an import is not a place in the architecture" — and one total hid both. A
+            bundle written before the producer counted them says so instead of implying zero.
+          */}
+          {coverage.excludedGenerated !== null && coverage.excludedKind !== null ? (
+            <>
+              <b className="text-zinc-100">{coverage.excludedGenerated.toLocaleString()}</b> sit in generated bundle
+              paths (<code className="text-zinc-400">dist/</code>, <code className="text-zinc-400">node_modules/</code>
+              , <code className="text-zinc-400">target/</code>), and{" "}
+              <b className="text-zinc-100">{coverage.excludedKind.toLocaleString()}</b> are not structure kinds —
+              imports, variables, config keys and dependencies are in the graph but are not part of this map;{" "}
+            </>
+          ) : (
+            <span className="text-amber-200/80">
+              the two reasons for that are not in this bundle (it predates them being counted);{" "}
+            </span>
+          )}
+          Evidence:{" "}
           <code className="text-zinc-400">{coverage.source}</code>
           {coverage.source === "member_count"
             ? " (per-node membership is elided above 50,000 nodes, so the summary's counts are the only accounting in the bundle)"
@@ -996,9 +1018,9 @@ export function LevelReadout({ stats }: { stats: LevelStats }) {
     >
       <span className="text-[11px] font-medium leading-none text-sky-100">{stats.title}</span>
       <span className="text-[10px] leading-relaxed text-sky-200/80">
-        {stats.drawn.toLocaleString()} of {stats.members.toLocaleString()} members drawn
+        {stats.drawn.toLocaleString("en-US")} of {stats.members.toLocaleString("en-US")} members drawn
         {stats.truncated ? " (largest by member count; the rest are not drawn)" : ""} ·{" "}
-        {stats.edges.toLocaleString()} member edges ({MEMBER_EDGE_KINDS})
+        {stats.edges.toLocaleString("en-US")} member edges ({MEMBER_EDGE_KINDS})
         {stats.boundary > 0 ? ` · ${stats.boundary} outgoing coupling edges fading outward` : ""} ·{" "}
         {(stats.ms / 1000).toFixed(1)} s
       </span>
@@ -1156,13 +1178,15 @@ function Members({
       <ul className="max-h-[46vh] overflow-y-auto">
         {rows.map((node) => {
           const selected = node.index === selectedIndex;
+          const displayName = memberDisplayName(node.kind, node.name);
+          const fileBase = node.filePath?.split(/[\\/]/).pop();
           return (
             <li key={node.index}>
               <button
                 type="button"
                 onClick={() => onPick(node)}
                 onDoubleClick={() => onOpen(node)}
-                title={`${node.kind}${node.filePath ? ` · ${node.filePath}` : ""} — click to mark it in the level, double-click to open its code`}
+                title={`${node.kind || "node"}${node.filePath ? ` · ${node.filePath}` : ""} — click to mark it in the level, double-click to open its code`}
                 className={`flex w-full items-baseline gap-2 rounded px-1.5 py-0.5 text-left ${
                   selected ? "bg-amber-400/12 text-amber-100" : "text-zinc-300 hover:bg-white/[0.05]"
                 }`}
@@ -1177,14 +1201,14 @@ function Members({
                 >
                   {shortKind(node.kind)}
                 </span>
-                <span className="truncate font-mono text-[11px]">{node.name}</span>
+                <span className="truncate font-mono text-[11px]">{displayName}</span>
                 {/*
-                  The file only where it adds something: a file node's name *is* its path, so repeating the basename
+                  The file only where it adds something: a file row already displays its basename, so repeating it
                   would give the row two spellings of the same thing and no room for the name itself.
                 */}
-                {node.filePath && node.filePath.split("/").pop() !== node.name && (
+                {fileBase && fileBase !== displayName && (
                   <span className="ml-auto shrink-0 truncate text-[9.5px] text-zinc-500">
-                    {node.filePath.split("/").pop()}
+                    {fileBase}
                   </span>
                 )}
               </button>

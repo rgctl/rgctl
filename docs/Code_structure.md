@@ -275,7 +275,7 @@ Alphabetical list of workspace crates **excluding** individual `rgctl-lang-*` pl
 | **rgctl-analysis** | `crates/rgctl-analysis` | Graph algorithms: blast radius, FastPageRank / SampledBetweenness / HyperBall, Fast-Leiden, CFG/PDG, slicing, taint, clones, MRO, SCIP, git churn, policies, caches, `PetGraphView`. |
 | **rgctl-ast-coverage** | `crates/rgctl-ast-coverage` | Grammar ↔ coverage-manifest drift (`RGCTL_AST_COVERAGE_STRICT` / `_TRACK`). |
 | **rgctl-dashboard** | `crates/rgctl-dashboard` | Static dashboard bundle generation. |
-| **rgctl-gql** | `crates/rgctl-gql` | Internal graph query parser/evaluator crate (not exposed as a CLI command; CLI uses `find`/`callers`/`callees`/`relations`/`inventory`). |
+| **rgctl-gql** | `crates/rgctl-gql` | Graph query language parser/evaluator behind the **deprecated** `rgctl gql` command (removal pending). New code and tests use `find`/`callers`/`callees`/`relations`/`inventory` or typed snapshot APIs. |
 | **rgctl-languages** | `crates/rgctl-languages` | Registers language plugins from the workspace catalog (`languages.toml`). |
 | **rgctl-config-formats** | `crates/rgctl-config-formats` | Config file plugins (YAML, JSON, TOML, properties). |
 | **rgctl-lang-markdown** | `crates/rgctl-lang-markdown` | Markdown context graph (headings, links, frontmatter). |
@@ -317,7 +317,7 @@ When adding or fixing language support:
 | Add a graph algorithm (impact, metrics, flow) | `rgctl-analysis` |
 | Add a CLI flag or subcommand | `src/cli/` + call into library crate |
 | Add `--depth` or query-tier behavior | `graph_utils` filter + `blast_radius.rs` paths (cache, lite, full) |
-| Add CLI JSON schema / field | `src/cli/<command>_output.rs` + `tests/cli_output/` (Layer 1) |
+| Add CLI JSON schema / field | `src/cli/<command>_output.rs` + `tests/cli_contracts/cli_output/` (Layer 1) |
 | Add subprocess regression for CLI | `subprocess_golden_path.rs` (narrow) or `all_commands_sanity.rs` (full audit) + `tests/fixtures/` |
 | Add a structured query filter or verb | `rgctl-graph` + `src/cli/structured_query.rs` |
 | Add HTML/Mermaid/GraphML output | `rgctl-export` |

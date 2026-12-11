@@ -17,3 +17,5 @@ pub use plugin::PuppetPlugin;
 pub fn register(registry: &mut LanguageRegistry) {
     registry.register_language_plugin(Arc::new(PuppetPlugin::new().expect("init PuppetPlugin")));
 }
+
+mod semantics;

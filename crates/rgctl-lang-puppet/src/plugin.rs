@@ -2,11 +2,12 @@
 
 use crate::single_pass::{extract_all_single_pass, puppet_ast_handlers};
 use rgctl_plugin_api::{
-    AstHandlerTable, ComplexityMetrics, Error, ExtractAllResult, Field, LanguagePlugin, Parameter,
-    Relation, RelationType, Result, SourceLocation, Symbol, SymbolType, complexity_from_metadata,
-    parse_with_pool,
+    AstHandlerTable, CallBinding, ComplexityMetrics, Error, ExtractAllResult, Field,
+    LanguagePlugin, Parameter, Relation, RelationType, Result, SourceLocation, Symbol, SymbolType,
+    complexity_from_metadata, parse_with_pool,
 };
 use rgctl_plugin_helpers::{ComplexityCalculator, record_symbol_spans};
+use std::borrow::Cow;
 use std::path::Path;
 use tree_sitter::{Node, Parser, Tree};
 
@@ -72,8 +73,9 @@ impl PuppetPlugin {
         source: &[u8],
         file_path: &str,
         relations: &mut Vec<Relation>,
+        owner: Option<&str>,
     ) {
-        self.walk_relations_node_only(node, source, file_path, relations);
+        self.walk_relations_node_only(node, source, file_path, relations, owner);
     }
 
     fn loc(node: Node, file_path: &str) -> SourceLocation {
@@ -133,19 +135,49 @@ impl PuppetPlugin {
         None
     }
 
-    fn extract_parameters(params: Node, source: &[u8]) -> Vec<Parameter> {
-        let mut out = Vec::new();
+    fn parameter_field_span(
+        param_node: Node,
+        var_node: Node,
+        raw_var: &str,
+        clean_name: &str,
+    ) -> Option<rgctl_plugin_api::FieldSourceSpan> {
+        let start = u32::try_from(param_node.start_byte()).ok()?;
+        let end = u32::try_from(param_node.end_byte()).ok()?;
+        let offset = raw_var.find(clean_name)?;
+        let relative = u32::try_from(var_node.start_byte().checked_add(offset)?)
+            .ok()?
+            .checked_sub(start)?;
+        let length = u32::try_from(clean_name.len()).ok()?;
+        let overflow = relative >= u32::from(u16::MAX) || length >= u32::from(u16::MAX);
+        Some(rgctl_plugin_api::FieldSourceSpan {
+            start_byte: start,
+            end_byte: end,
+            name_rel_offset: (!overflow).then_some(relative as u16),
+            name_token_len: u16::try_from(length).ok(),
+            name_span_overflow: overflow.then_some((relative, length)),
+            start_line: u32::try_from(param_node.start_position().row + 1).ok()?,
+            end_line: u32::try_from(param_node.end_position().row + 1).ok()?,
+        })
+    }
+
+    fn extract_parameters_and_fields(params: Node, source: &[u8]) -> (Vec<Parameter>, Vec<Field>) {
+        let mut out_params = Vec::new();
+        let mut out_fields = Vec::new();
         let mut c = params.walk();
         for child in params.children(&mut c) {
             if child.kind() != "parameter" {
                 continue;
             }
-            let mut name = None;
+            let mut var_node = None;
+            let mut raw_name = None;
             let mut param_type = None;
             let mut pc = child.walk();
             for part in child.children(&mut pc) {
                 match part.kind() {
-                    "variable" => name = Self::text(part, source),
+                    "variable" => {
+                        var_node = Some(part);
+                        raw_name = Self::text(part, source);
+                    }
                     "type" | "builtin_type" | "array_type" | "composite_type"
                     | "attribute_type"
                         if param_type.is_none() =>
@@ -155,28 +187,27 @@ impl PuppetPlugin {
                     _ => {}
                 }
             }
-            if let Some(n) = name {
-                let clean = n.trim_start_matches('$').to_string();
-                out.push(Parameter {
+            if let (Some(vnode), Some(raw)) = (var_node, raw_name) {
+                let clean = raw.trim_start_matches('$').to_string();
+                let source_span = Self::parameter_field_span(child, vnode, &raw, &clean);
+                out_fields.push(Field {
+                    source_span,
+                    name: clean.clone(),
+                    field_type: param_type.clone(),
+                    visibility: None,
+                });
+                out_params.push(Parameter {
                     name: clean,
                     param_type,
                     default_value: None,
                 });
             }
         }
-        out
+        (out_params, out_fields)
     }
 
-    fn params_as_fields(params: &[Parameter], node: Node, source: &[u8]) -> Vec<Field> {
-        params
-            .iter()
-            .map(|p| Field {
-                source_span: rgctl_plugin_helpers::field_source_span(node, source, &p.name),
-                name: p.name.clone(),
-                field_type: p.param_type.clone(),
-                visibility: None,
-            })
-            .collect()
+    fn extract_parameters(params: Node, source: &[u8]) -> Vec<Parameter> {
+        Self::extract_parameters_and_fields(params, source).0
     }
 
     fn enclosing_host_name(node: Node, source: &[u8]) -> Option<String> {
@@ -221,8 +252,8 @@ impl PuppetPlugin {
             fields: vec![],
             modifiers: vec![],
             documentation: None,
+            language: Some(Cow::Borrowed("puppet")),
             metadata: serde_json::json!({
-                "language": "puppet",
                 "cfg_host": true,
                 "puppet_kind": puppet_kind
             }),
@@ -238,14 +269,6 @@ impl PuppetPlugin {
         symbols.push(sym);
     }
 
-    fn walk_symbols(&self, node: Node, source: &[u8], file_path: &str, symbols: &mut Vec<Symbol>) {
-        self.walk_symbols_node_only(node, source, file_path, symbols);
-        let mut c = node.walk();
-        for child in node.children(&mut c).collect::<Vec<_>>() {
-            self.walk_symbols(child, source, file_path, symbols);
-        }
-    }
-
     pub(crate) fn walk_symbols_node_only(
         &self,
         node: Node,
@@ -256,12 +279,11 @@ impl PuppetPlugin {
         match node.kind() {
             "class_definition" => {
                 if let Some(name) = Self::first_child_ident(node, source) {
-                    let params = node
+                    let (params, fields) = node
                         .children(&mut node.walk())
                         .find(|c| c.kind() == "parameter_list")
-                        .map(|p| Self::extract_parameters(p, source))
+                        .map(|p| Self::extract_parameters_and_fields(p, source))
                         .unwrap_or_default();
-                    let fields = Self::params_as_fields(&params, node, source);
                     let mut sym = Symbol {
                         name: name.clone(),
                         symbol_type: SymbolType::PuppetClass,
@@ -274,7 +296,8 @@ impl PuppetPlugin {
                         fields,
                         modifiers: vec![],
                         documentation: None,
-                        metadata: serde_json::json!({ "language": "puppet" }),
+                        language: Some(Cow::Borrowed("puppet")),
+                        metadata: serde_json::Value::Null,
                         ..Default::default()
                     };
                     record_symbol_spans(&mut sym, node, Self::first_child_ident_node(node));
@@ -294,12 +317,11 @@ impl PuppetPlugin {
             }
             "defined_resource_type" => {
                 if let Some(name) = Self::first_child_ident(node, source) {
-                    let params = node
+                    let (params, fields) = node
                         .children(&mut node.walk())
                         .find(|c| c.kind() == "parameter_list")
-                        .map(|p| Self::extract_parameters(p, source))
+                        .map(|p| Self::extract_parameters_and_fields(p, source))
                         .unwrap_or_default();
-                    let fields = Self::params_as_fields(&params, node, source);
                     let mut sym = Symbol {
                         name: name.clone(),
                         symbol_type: SymbolType::PuppetDefinedType,
@@ -312,7 +334,8 @@ impl PuppetPlugin {
                         fields,
                         modifiers: vec![],
                         documentation: None,
-                        metadata: serde_json::json!({ "language": "puppet" }),
+                        language: Some(Cow::Borrowed("puppet")),
+                        metadata: serde_json::Value::Null,
                         ..Default::default()
                     };
                     record_symbol_spans(&mut sym, node, Self::first_child_ident_node(node));
@@ -352,7 +375,8 @@ impl PuppetPlugin {
                         fields: vec![],
                         modifiers: vec![],
                         documentation: None,
-                        metadata: serde_json::json!({ "language": "puppet", "kind": "node" }),
+                        language: Some(Cow::Borrowed("puppet")),
+                        metadata: serde_json::json!({ "kind": "node" }),
                         ..Default::default()
                     };
                     record_symbol_spans(&mut sym, node, Some(name_node));
@@ -398,7 +422,8 @@ impl PuppetPlugin {
                         fields: vec![],
                         modifiers: vec![],
                         documentation: None,
-                        metadata: serde_json::json!({ "language": "puppet" }),
+                        language: Some(Cow::Borrowed("puppet")),
+                        metadata: serde_json::Value::Null,
                         ..Default::default()
                     };
                     record_symbol_spans(&mut sym, node, Self::first_child_ident_node(node));
@@ -425,8 +450,8 @@ impl PuppetPlugin {
                         fields: vec![],
                         modifiers: vec![],
                         documentation: None,
+                        language: Some(Cow::Borrowed("puppet")),
                         metadata: serde_json::json!({
-                            "language": "puppet",
                             "kind": "type_alias"
                         }),
                         ..Default::default()
@@ -439,30 +464,63 @@ impl PuppetPlugin {
                 let type_name = node
                     .child_by_field_name("type")
                     .and_then(|n| Self::ident_text(n, source));
-                let title_node = node.child_by_field_name("title");
-                let title = title_node.and_then(|n| Self::ident_text(n, source));
-                if let (Some(ty), Some(title)) = (type_name, title) {
-                    let name = format!("{ty}[{title}]");
-                    let mut sym = Symbol {
-                        name: name.clone(),
-                        symbol_type: SymbolType::PuppetResource,
-                        qualified_name: Some(name),
-                        location: Self::loc(node, file_path),
-                        signature: Some(format!("{ty} {{ '{title}': ... }}")),
-                        return_type: None,
-                        parameters: vec![],
-                        fields: vec![],
-                        modifiers: vec![],
-                        documentation: None,
-                        metadata: serde_json::json!({
-                            "language": "puppet",
-                            "resource_type": ty,
-                            "title": title
-                        }),
-                        ..Default::default()
+                if let Some(ty) = type_name {
+                    let mut cursor = node.walk();
+                    let mut titles = node.children_by_field_name("title", &mut cursor).peekable();
+                    let multiple = titles.size_hint().0 > 1 || {
+                        let mut c = node.walk();
+                        node.children_by_field_name("title", &mut c)
+                            .nth(1)
+                            .is_some()
                     };
-                    record_symbol_spans(&mut sym, node, title_node);
-                    symbols.push(sym);
+                    while let Some(title_node) = titles.next() {
+                        let literal = crate::semantics::literal_title(title_node, source);
+                        let proven = literal.is_some();
+                        let Some(title) = literal.or_else(|| Self::ident_text(title_node, source))
+                        else {
+                            continue;
+                        };
+                        let mut name = crate::semantics::resource_name(&ty, &title);
+                        if !proven {
+                            // Expression-derived declaration names are not literal
+                            // catalog titles. Keep their identity domain disjoint.
+                            name.insert_str(0, "$dynamic$");
+                        }
+                        let mut sym = Symbol {
+                            name: name.clone(),
+                            symbol_type: SymbolType::PuppetResource,
+                            qualified_name: Some(name),
+                            location: Self::loc(node, file_path),
+                            signature: Some(format!("{ty} {{ '{title}': ... }}")),
+                            language: Some(Cow::Borrowed("puppet")),
+                            // PRACTICES P1: waived (queried via rgctl-graph query `resource:<type>` -> find_node_ids_by_property("resource_type"))
+                            metadata: serde_json::json!({
+                                "resource_type": ty,
+                                "title": title
+                            }),
+                            ..Default::default()
+                        };
+                        record_symbol_spans(&mut sym, node, Some(title_node));
+                        if multiple {
+                            // Hidden resource-block grammar nodes expose titles as
+                            // siblings. Each source occurrence owns its attributes.
+                            sym.start_byte = u32::try_from(title_node.start_byte()).ok();
+                            sym.end_byte = u32::try_from(
+                                titles
+                                    .peek()
+                                    .map_or(node.end_byte(), |next| next.start_byte()),
+                            )
+                            .ok();
+                            sym.name_rel_offset = Some(0);
+                            sym.location.start_line = title_node.start_position().row + 1;
+                            sym.location.start_column = title_node.start_position().column;
+                            if let Some(next) = titles.peek() {
+                                sym.location.end_line = next.start_position().row + 1;
+                                sym.location.end_column = next.start_position().column;
+                            }
+                        }
+                        symbols.push(sym);
+                    }
                 }
             }
             "assignment" => {
@@ -483,7 +541,8 @@ impl PuppetPlugin {
                         fields: vec![],
                         modifiers: vec![],
                         documentation: None,
-                        metadata: serde_json::json!({ "language": "puppet" }),
+                        language: Some(Cow::Borrowed("puppet")),
+                        metadata: serde_json::Value::Null,
                         ..Default::default()
                     };
                     record_symbol_spans(&mut sym, node, Some(var));
@@ -505,8 +564,8 @@ impl PuppetPlugin {
                     fields: vec![],
                     modifiers: vec![],
                     documentation: None,
+                    language: Some(Cow::Borrowed("puppet")),
                     metadata: serde_json::json!({
-                        "language": "puppet",
                         "is_lambda": true
                     }),
                     ..Default::default()
@@ -530,8 +589,11 @@ impl PuppetPlugin {
         source: &[u8],
         file_path: &str,
         relations: &mut Vec<Relation>,
+        owner: Option<&str>,
     ) {
-        let from = Self::enclosing_host_name(node, source)
+        let from = owner
+            .map(str::to_owned)
+            .or_else(|| Self::enclosing_host_name(node, source))
             .unwrap_or_else(|| Path::new(file_path).display().to_string());
 
         match node.kind() {
@@ -659,16 +721,9 @@ impl PuppetPlugin {
                 let _ = stmts;
             }
             "function_call" => {
-                // First identifier-like child is callee
-                let mut callee = None;
-                let mut c = node.walk();
-                for child in node.children(&mut c) {
-                    if matches!(child.kind(), "identifier" | "class_identifier") {
-                        callee = Self::ident_text(child, source);
-                        break;
-                    }
-                }
-                if let Some(to) = callee {
+                // A chained Puppet call is a named function invocation whose
+                // first argument is the expression before the dot.
+                if let Some(to) = crate::semantics::function_name(node, source) {
                     let mut meta = serde_json::json!({ "language": "puppet" });
                     if to == "lookup" || to == "hiera" || to == "hiera_hash" {
                         meta["unresolved"] = serde_json::Value::Bool(true);
@@ -679,6 +734,12 @@ impl PuppetPlugin {
                         relation_type: RelationType::Calls,
                         location: Self::loc(node, file_path),
                         metadata: meta,
+                        call_binding: if to.contains("::") {
+                            CallBinding::Qualified
+                        } else {
+                            CallBinding::Named
+                        },
+                        language: Some("puppet".into()),
                         to_qualified_hint: Some(to.clone()),
                         to_type_hint: Some("function".to_string()),
                         ..Default::default()
@@ -703,18 +764,18 @@ impl PuppetPlugin {
                 }
             }
             "resource_reference" => {
-                if let Some(to) = Self::text(node, source) {
+                crate::semantics::resource_references(node, source, |to| {
                     relations.push(Relation {
                         from: from.clone(),
-                        to: to.replace(' ', ""),
+                        to_qualified_hint: Some(to.clone()),
+                        to,
                         relation_type: RelationType::References,
                         location: Self::loc(node, file_path),
-                        metadata: serde_json::json!({ "language": "puppet" }),
-                        to_qualified_hint: None,
+                        language: Some("puppet".into()),
                         to_type_hint: Some("puppetresource".to_string()),
                         ..Default::default()
                     });
-                }
+                });
             }
             "resource_collector" => {
                 // `File <| title == 'x' |>` — relate host to collected resource type.
@@ -872,6 +933,9 @@ impl PuppetPlugin {
 }
 
 impl LanguagePlugin for PuppetPlugin {
+    fn semantics(&self) -> Option<&'static rgctl_plugin_api::LanguageSemantics> {
+        Some(&crate::semantics::SEMANTICS)
+    }
     fn language_id(&self) -> &str {
         "puppet"
     }
@@ -885,13 +949,7 @@ impl LanguagePlugin for PuppetPlugin {
     }
 
     fn extract_symbols(&self, file_path: &Path, source: &[u8]) -> Result<Vec<Symbol>> {
-        let tree = self.parse(file_path, source)?;
-        let path_str = file_path.to_string_lossy();
-        let mut symbols = Vec::new();
-        self.walk_symbols(tree.root_node(), source, &path_str, &mut symbols);
-        let mut _rels = Vec::new();
-        self.maybe_module_from_metadata(file_path, &mut symbols, &mut _rels);
-        Ok(symbols)
+        Ok(extract_all_single_pass(self, file_path, source)?.symbols)
     }
 
     fn extract_relations(
@@ -1079,5 +1137,59 @@ node 'web01' {
         assert_eq!(p.language_id(), "puppet");
         assert!(p.file_extensions().contains(&"pp"));
         assert!(p.grammar().is_some());
+    }
+
+    #[test]
+    fn parameter_fields_have_direct_spans_and_linear_scaling() {
+        let p = plugin();
+        let src = b"class box($value = 1, String $label = 'ok') { }";
+        let res = p
+            .extract_all(Path::new("manifests/box.pp"), src)
+            .expect("extract");
+        let cls = res
+            .symbols
+            .iter()
+            .find(|s| s.symbol_type == SymbolType::PuppetClass && s.name == "box")
+            .expect("class box");
+        assert_eq!(cls.language_str(), Some("puppet"));
+        assert!(
+            cls.metadata.is_null(),
+            "PuppetClass should not allocate metadata JSON for language alone"
+        );
+        assert_eq!(cls.fields.len(), 2);
+        for field in &cls.fields {
+            let span = field.source_span.expect("parameter field span");
+            let name_start =
+                span.start_byte as usize + span.name_rel_offset.expect("offset") as usize;
+            let name_end = name_start + span.name_token_len.expect("len") as usize;
+            assert_eq!(&src[name_start..name_end], field.name.as_bytes());
+        }
+
+        // Large multi-parameter defined resource type (regression guard for O(params * AST_size)).
+        let mut big = String::from("define apache::vhost(\n");
+        for i in 0..250 {
+            big.push_str(&format!("  Optional[String] $param_{i} = undef,\n"));
+        }
+        big.push_str(") {\n");
+        for i in 0..250 {
+            big.push_str(&format!("  $v_{i} = $param_{i}\n"));
+        }
+        big.push_str("}\n");
+        let start = std::time::Instant::now();
+        let big_res = p
+            .extract_all(Path::new("manifests/vhost.pp"), big.as_bytes())
+            .expect("big extract");
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "250-param define took {:?}",
+            start.elapsed()
+        );
+        let def = big_res
+            .symbols
+            .iter()
+            .find(|s| s.symbol_type == SymbolType::PuppetDefinedType)
+            .expect("defined type");
+        assert_eq!(def.fields.len(), 250);
+        assert!(def.fields.iter().all(|f| f.source_span.is_some()));
     }
 }

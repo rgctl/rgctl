@@ -52,8 +52,20 @@ export function compareMembers(
  */
 export function nonFunctionReason(kind: string | null | undefined, name: string): string | null {
   if (isFunctionKind(kind)) return null;
-  const label = (kind ?? "").trim() || "node";
+  const label = (kind ?? "").trim();
+  // An absent kind is not a negative claim about the node — let the index answer honestly.
+  if (label === "") return null;
   return `${name} is a ${label} node, not a function — there is no function body to open. The level draws every node the package contains; the source and CFG views are for functions.`;
+}
+
+/**
+ * Display label for a member row: basename-first for `File` nodes (whose `name` is an absolute path),
+ * verbatim `name` for everything else.
+ */
+export function memberDisplayName(kind: string | null | undefined, name: string): string {
+  if ((kind ?? "").trim().toLowerCase() !== "file") return name;
+  const base = name.split(/[\\/]/).filter(Boolean).pop();
+  return base || name;
 }
 
 /**

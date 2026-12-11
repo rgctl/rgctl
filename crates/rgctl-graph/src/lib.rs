@@ -31,8 +31,12 @@ pub mod lazy_collections;
 pub mod lossless_content;
 /// Snapshot version migration helpers.
 pub mod migration;
+/// Shared declaration-identity override and hierarchy resolution.
+pub mod override_resolution;
 /// On-disk `.rgctl/` artifact paths and `RGCTL_*` env helpers.
 pub mod paths;
+/// Stable identities for shared references with edge-based lifetimes.
+pub mod pooled_references;
 /// Mini query language over [`backend::MemoryBackend`].
 pub mod query;
 /// Node, edge, and graph schema types.
@@ -84,13 +88,15 @@ pub use snapshot::{
 };
 pub use snapshot_diff::{
     DiffSink, DiffStats, EdgeDeltaEvent, EdgeDeltaKind, NodeDeltaEvent, NodeDeltaKind,
-    NoopDiffSink, SnapshotPair, VecDiffSink, diff_snapshots,
+    NoopDiffSink, SnapshotPair, VecDiffSink, diff_snapshots, diff_snapshots_with_roots,
 };
 pub use stable_key::{
     MmapNodeKey, NAMESPACE_RGCTL, NodeRowRef, StableNodeKey, deterministic_node_id,
-    deterministic_node_id_with_discriminator, extension_digest, node_row_ref, node_scope_path_at,
-    stable_key_from_facets, stable_key_from_facets_with_discriminator, stable_key_from_node,
-    stable_key_from_row, stable_key_to_uuid,
+    deterministic_node_id_with_discriminator, extension_digest, infer_pair_root_prefixes,
+    infer_snapshot_root_against_dir, infer_snapshot_root_from_hints, node_row_ref,
+    node_scope_path_at, stable_key_from_facets, stable_key_from_facets_with_discriminator,
+    stable_key_from_node, stable_key_from_row, stable_key_from_row_with_roots, stable_key_to_uuid,
+    strip_any_root_prefix, strip_root_prefix,
 };
 pub use structural_sketch::{
     MIN_TOKEN_LEN, TOKEN_BLOOM_BITS, TOKEN_BLOOM_WORDS, TokenBloom, bloom_jaccard, bloom_popcount,
@@ -109,6 +115,10 @@ pub use writeback::{
     apply_span_edits, blake3_hex, open_lossless_sidecars, reconstruct_file, rename_edit,
     sort_edits, validate_syntax_unchanged, verify_file_bytes,
 };
+
+#[cfg(test)]
+#[path = "tests/stable_key_worktree_tests.rs"]
+mod stable_key_worktree_tests;
 
 /// Normalize path separators for consistent comparison.
 ///

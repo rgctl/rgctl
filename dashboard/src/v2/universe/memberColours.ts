@@ -65,10 +65,11 @@ export function colourForKind(kind: string | null | undefined): string {
 }
 
 /**
- * The legend, as the room states it: one entry per family, in the order they appear in a level's list.
+ * The legend, as the room states it: one entry per primary family, in the order they appear in a level's list.
  *
- * Six families, not fifteen kinds: the list carries each row's exact kind, and the legend's job is only to say what
- * the colours on the boxes mean.
+ * Six primary families are listed here (`func`, `type`, `module`, `file`, `var`, `import`); the seventh accent
+ * — pink (`OTHER_COLOUR`, shared by `macro`, `job`, `buildstep`, and any unnamed kind) — is omitted to keep the
+ * legend compact, since each row carries its own exact kind caption.
  *
  * Named by family rather than by kind because fifteen entries do not fit beside a drawing, and "violet = a type
  * declaration" is the fact a reader needs; the list itself carries the exact kind of each row.

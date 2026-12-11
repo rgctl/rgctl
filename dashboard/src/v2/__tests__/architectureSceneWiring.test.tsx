@@ -184,6 +184,44 @@ describe("the scene's callbacks reach the room", () => {
     await waitFor(() => expect(screen.getByRole("button", { name: /drift on/i })).toBeTruthy());
   });
 
+  it("renders LevelReadout and basename-first File rows when a level is expanded", async () => {
+    stubBundle();
+    render(
+      <QueryClientProvider
+        client={new QueryClient({ defaultOptions: { queries: { staleTime: Infinity, retry: false } } })}
+      >
+        <ArchitectureRoom
+          initialExpanded={{
+            id: 0,
+            title: "rgctl-analysis",
+            members: 1940,
+            drawn: 1500,
+            edges: 1311,
+            truncated: true,
+            ms: 120,
+            measuredHeight: false,
+            boundary: 72,
+            nodes: [
+              { index: 1, name: "run_full_analysis", kind: "Function", filePath: "/repo/src/lib.rs" },
+              {
+                index: 2,
+                name: "/repo/tests/analysis_perf.rs",
+                kind: "File",
+                filePath: "/repo/tests/analysis_perf.rs",
+              },
+            ],
+          }}
+        />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => expect(screen.getByTestId("level-readout")).toBeTruthy(), { timeout: 5000 });
+    expect(screen.getByTestId("level-readout").textContent).toContain("1,500 of 1,940 members drawn");
+    // File rows display their basename rather than clipping an absolute path.
+    expect(screen.getByText("analysis_perf.rs")).toBeTruthy();
+    expect(screen.queryByText("/repo/tests/analysis_perf.rs")).toBeNull();
+  });
+
   /**
    * **Not tested here: the member double-click.** It is the same class of wiring, but its observable end is the
    * drawer, and reaching it needs a member from an open level — which needs the WASM engine and a WebGL scene
