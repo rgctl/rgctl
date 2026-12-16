@@ -135,10 +135,16 @@ fn is_false_positive(value: &str) -> bool {
 }
 
 fn redact(value: &str) -> String {
-    if value.len() <= 8 {
+    // Count and slice by *characters*, not bytes: a fixed byte slice panics on
+    // multi-byte values, and a byte-based length guard would let a short CJK
+    // secret fall through and be revealed in full by the head/tail split below.
+    let chars: Vec<char> = value.chars().collect();
+    if chars.len() <= 8 {
         "***".to_string()
     } else {
-        format!("{}...{}", &value[..4], &value[value.len() - 4..])
+        let head: String = chars[..4].iter().collect();
+        let tail: String = chars[chars.len() - 4..].iter().collect();
+        format!("{head}...{tail}")
     }
 }
 
@@ -178,27 +184,5 @@ fn shannon_entropy(s: &str) -> f64 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_secret_detection() {
-        let config = r#"
-api_key: "sk_live_1234567890abcdef"
-password: "mysecretpassword123"
-debug: true
-"#;
-        let detector = SecretDetector::new();
-        let secrets = detector.scan(config);
-        assert!(secrets.len() >= 2);
-        assert!(secrets.iter().any(|s| s.severity == Severity::Critical));
-    }
-
-    #[test]
-    fn test_false_positive_filtering() {
-        let config = "password: changeme\napi_key: your_api_key_here\n";
-        let detector = SecretDetector::new();
-        let secrets = detector.scan(config);
-        assert!(secrets.is_empty());
-    }
-}
+#[path = "tests/secret_detector_tests.rs"]
+mod secret_detector_tests;

@@ -268,10 +268,10 @@ impl<'a> Parser<'a> {
             while let Some(c) = self.peek_char() {
                 if c == '`' {
                     let property = self.input[start..self.pos].to_string();
-                    self.pos += 1;
+                    self.pos += c.len_utf8();
                     return Ok(property);
                 }
-                self.pos += 1;
+                self.pos += c.len_utf8();
             }
             return Err(Error::InvalidQuery(format!(
                 "unterminated backtick property at position {}",
@@ -310,19 +310,19 @@ impl<'a> Parser<'a> {
         let mut value = String::new();
         while let Some(ch) = self.peek_char() {
             if ch == quote {
-                self.pos += 1;
+                self.pos += ch.len_utf8();
                 return Ok(value);
             }
             if ch == '\\' {
-                self.pos += 1;
+                self.pos += ch.len_utf8();
                 let escaped = self
                     .peek_char()
                     .ok_or_else(|| Error::InvalidQuery("bad escape".into()))?;
                 value.push(escaped);
-                self.pos += 1;
+                self.pos += escaped.len_utf8();
             } else {
                 value.push(ch);
-                self.pos += 1;
+                self.pos += ch.len_utf8();
             }
         }
         Err(Error::InvalidQuery("unterminated string".into()))
@@ -368,7 +368,7 @@ impl<'a> Parser<'a> {
     fn expect_char(&mut self, ch: char) -> Result<()> {
         self.skip_whitespace();
         if self.peek_char() == Some(ch) {
-            self.pos += 1;
+            self.pos += ch.len_utf8();
             Ok(())
         } else {
             Err(Error::InvalidQuery(format!("expected '{ch}'")))
@@ -378,7 +378,7 @@ impl<'a> Parser<'a> {
     fn consume(&mut self, ch: char) -> bool {
         self.skip_whitespace();
         if self.peek_char() == Some(ch) {
-            self.pos += 1;
+            self.pos += ch.len_utf8();
             true
         } else {
             false
@@ -386,8 +386,11 @@ impl<'a> Parser<'a> {
     }
 
     fn skip_whitespace(&mut self) {
-        while matches!(self.peek_char(), Some(c) if c.is_whitespace()) {
-            self.pos += 1;
+        while let Some(c) = self.peek_char() {
+            if !c.is_whitespace() {
+                break;
+            }
+            self.pos += c.len_utf8();
         }
     }
 
@@ -468,50 +471,5 @@ fn parse_edge_type_name(name: &str) -> Result<EdgeType> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_parse_simple_match() {
-        let q = parse("MATCH (f:Function) WHERE f.name = 'main' RETURN f").unwrap();
-        assert_eq!(q.patterns.len(), 1);
-        assert_eq!(q.patterns[0].node.variable, "f");
-        assert_eq!(q.patterns[0].node.node_type, Some(NodeType::Function));
-        assert_eq!(q.return_clause.variables, vec!["f"]);
-    }
-
-    #[test]
-    fn test_parse_multi_hop() {
-        let q = parse("MATCH (a:Function)-[:CALLS*1..2]->(b:Function) RETURN a,b").unwrap();
-        assert_eq!(q.patterns[0].hops.len(), 1);
-        let (edge, node) = &q.patterns[0].hops[0];
-        assert_eq!(edge.edge_type, EdgeType::Calls);
-        assert_eq!(edge.min_hops, 1);
-        assert_eq!(edge.max_hops, Some(2));
-        assert_eq!(node.variable, "b");
-    }
-
-    #[test]
-    fn test_parse_limit() {
-        let q = parse("MATCH (n:Function) WHERE n.name = 'foo' RETURN n LIMIT 10").unwrap();
-        assert_eq!(q.limit, Some(10));
-    }
-
-    #[test]
-    fn test_parse_backtick_property_name() {
-        let q = parse("MATCH (f:Function) WHERE f.`some.dotted.prop` = 'value' RETURN f").unwrap();
-        assert_eq!(q.where_clause.as_ref().unwrap().predicates.len(), 1);
-        match &q.where_clause.as_ref().unwrap().predicates[0] {
-            Predicate::Equals {
-                variable,
-                property,
-                value,
-            } => {
-                assert_eq!(variable, "f");
-                assert_eq!(property, "some.dotted.prop");
-                assert_eq!(value, "value");
-            }
-            other => panic!("unexpected predicate: {other:?}"),
-        }
-    }
-}
+#[path = "tests/parser_tests.rs"]
+mod parser_tests;

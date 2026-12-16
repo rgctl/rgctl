@@ -66,13 +66,25 @@ fn print_hotspot_rows(title: &str, rows: &[serde_json::Value], score_key: &str) 
     }
 }
 
+/// Display-only column truncation.
+///
+/// Never slices at a fixed byte index: `&s[..n]` panics when `n` lands inside a
+/// multi-byte character (e.g. CJK symbol names), so the cut backs off to the
+/// previous character boundary.
 fn truncate(s: &str, max: usize) -> String {
     if s.len() <= max {
-        s.to_string()
-    } else {
-        format!("{}…", &s[..max.saturating_sub(1)])
+        return s.to_string();
     }
+    let mut end = max.saturating_sub(1).min(s.len());
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &s[..end])
 }
+
+#[cfg(test)]
+#[path = "../tests/metrics_tests.rs"]
+mod metrics_tests;
 
 fn git_churn_json_exists(repo: &Path) -> bool {
     repo.join(".rgctl")

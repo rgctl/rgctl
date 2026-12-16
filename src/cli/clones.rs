@@ -201,7 +201,7 @@ pub fn run(ctx: &CliContext, args: ClonesArgs) -> Result<()> {
             report.mode,
             report.schema_version,
             report.group_count,
-            &report.graph_digest[..report.graph_digest.len().min(12)]
+            hash_prefix(&report.graph_digest)
         ))?;
         if let Some(ref seed) = report.seed {
             let fn_name = seed.enclosing_function.as_deref().unwrap_or("?");
@@ -211,7 +211,7 @@ pub fn run(ctx: &CliContext, args: ClonesArgs) -> Result<()> {
                 seed.file,
                 seed.start_line,
                 seed.end_line,
-                &seed.structural_hash[..seed.structural_hash.len().min(12)]
+                hash_prefix(&seed.structural_hash)
             ))?;
         }
         for g in &report.groups {
@@ -220,7 +220,7 @@ pub fn run(ctx: &CliContext, args: ClonesArgs) -> Result<()> {
                 report.mode,
                 g.size,
                 g.score,
-                &g.structural_hash[..g.structural_hash.len().min(12)]
+                hash_prefix(&g.structural_hash)
             ))?;
             for m in &g.members {
                 ctx.stdout_line(&format!(
@@ -332,7 +332,7 @@ pub fn run(ctx: &CliContext, args: ClonesArgs) -> Result<()> {
         let hash = g
             .hash
             .as_deref()
-            .map(|h| format!(" hash={}…", &h[..h.len().min(12)]))
+            .map(|h| format!(" hash={}…", hash_prefix(h)))
             .unwrap_or_default();
         ctx.stdout_line(&format!("\n[{}] size={}{score}{hash}", g.mode, g.size))?;
         for m in &g.members {
@@ -349,3 +349,19 @@ pub fn run(ctx: &CliContext, args: ClonesArgs) -> Result<()> {
     }
     Ok(())
 }
+
+/// Display-only hash prefix.
+///
+/// Hashes are ASCII today, but the cut stays on a character boundary so a
+/// future non-ASCII digest can never panic on a fixed byte index.
+fn hash_prefix(hash: &str) -> &str {
+    let mut end = hash.len().min(12);
+    while end > 0 && !hash.is_char_boundary(end) {
+        end -= 1;
+    }
+    &hash[..end]
+}
+
+#[cfg(test)]
+#[path = "../tests/clones_tests.rs"]
+mod clones_tests;
