@@ -652,20 +652,28 @@ fn incremental_imported_call_preserves_module_binding() {
     rgctl_lang_go::register(&mut registry);
     let updater = IncrementalUpdater::new(std::sync::Arc::new(registry));
     let scratch = TempDir::new().unwrap();
-    let synthesized = scratch.path().join("synthesized.bin");
-    updater
-        .apply_change_set_to_snapshot(
-            &snap,
-            &synthesized,
-            scratch.path(),
-            root,
-            ChangeSet {
-                changed: vec!["app.go".into()],
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    let synthesized = View::load(&synthesized);
+    let other_root = scratch.path().join("checkout");
+    fs::create_dir_all(other_root.join("dep")).unwrap();
+    for relative in ["go.mod", "app.go", "dep/dep.go"] {
+        fs::copy(root.join(relative), other_root.join(relative)).unwrap();
+    }
+    let synthesized_roots = [root, other_root.as_path()].map(|source_root| {
+        let work_root = TempDir::new_in(scratch.path()).unwrap();
+        let synthesized = work_root.path().join("synthesized.bin");
+        updater
+            .apply_change_set_to_snapshot(
+                &snap,
+                &synthesized,
+                work_root.path(),
+                source_root,
+                ChangeSet {
+                    changed: vec!["app.go".into()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        View::load(&synthesized)
+    });
     let result = updater
         .update_repo_files(root, &["app.go".to_owned()])
         .unwrap();
@@ -681,7 +689,10 @@ fn incremental_imported_call_preserves_module_binding() {
         .process_files_to_snapshot(root, &files, &outside, Some(scratch.path()))
         .unwrap();
     let alternate_store = View::load(&outside);
-    for view in [&updated, &synthesized, &alternate_store, &fresh] {
+    for view in [&updated, &alternate_store, &fresh]
+        .into_iter()
+        .chain(synthesized_roots.iter())
+    {
         let from = id(view, "Entry");
         let target = id(view, "New");
         assert!(
@@ -689,7 +700,10 @@ fn incremental_imported_call_preserves_module_binding() {
             "updated caller must reach new implementation"
         );
     }
-    for view in [&updated, &synthesized, &alternate_store] {
+    for view in [&updated, &alternate_store]
+        .into_iter()
+        .chain(synthesized_roots.iter())
+    {
         assert_eq!(view.candidates.nodes, fresh.candidates.nodes);
         assert_eq!(view.candidates.edges, fresh.candidates.edges);
     }

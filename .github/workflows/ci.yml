@@ -100,6 +100,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           lfs: true
+          path: rgctl
           persist-credentials: false
 
       - uses: actions/checkout@v4
@@ -116,12 +117,13 @@ jobs:
           go-version: '1.24'
 
       - name: Build rgctl
+        working-directory: rgctl
         run: cargo build --locked --release --bin rgctl
 
       - name: Evaluate the public CLI
         working-directory: external-ckg-correctness
         env:
-          RGCTL_BIN: ${{ github.workspace }}/target/release/rgctl
+          RGCTL_BIN: ${{ github.workspace }}/rgctl/target/release/rgctl
           CONFORMANCE_REVISION: 132af77e42010e45834208adc7a0874494532c17
         run: |
           cargo build --locked --release --bin rgctl-adapter --bin ckg-conformance

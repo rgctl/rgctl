@@ -64,6 +64,15 @@ pub enum ExportFormat {
     Okf,
 }
 
+/// File serialization format for `rgctl cpg export` (not the global `-f` output format).
+#[derive(ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CpgExportFormatArg {
+    #[default]
+    #[value(alias = "json")]
+    Graphson,
+    Graphml,
+}
+
 /// Shared `--file` / `--class` / `--line` disambiguation for symbol commands.
 #[derive(clap::Args, Clone, Debug, Default)]
 pub struct SymbolTargetArgs {

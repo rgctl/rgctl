@@ -8,7 +8,7 @@ use rgctl_graph::normalize_path_str;
 use rgctl_graph::schema::NodeType;
 use rgctl_graph::snapshot::MmappedGraphSnapshot;
 use rgctl_graph::stable_key::{
-    StableNodeKey, node_row_ref, node_scope_path_at, stable_key_from_row,
+    StableNodeKey, node_row_ref, node_scope_path_at, stable_key_from_row_with_roots,
 };
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -176,6 +176,15 @@ impl<'a> EntityScope<'a> {
 
     /// Stable keys for head entities overlapping the scoped diff.
     pub fn changed_entities(&self) -> Result<Vec<StableNodeKey>> {
+        self.changed_entities_with_roots(&[])
+    }
+
+    /// Stable keys for head entities overlapping the scoped diff, stripping any matching
+    /// checkout/worktree root prefix before hashing [`StableNodeKey`].
+    pub fn changed_entities_with_roots(
+        &self,
+        root_prefixes: &[&str],
+    ) -> Result<Vec<StableNodeKey>> {
         let col = self
             .head
             .columnar()
@@ -201,7 +210,7 @@ impl<'a> EntityScope<'a> {
                     }
                 }
             }
-            keys.push(stable_key_from_row(col, idx)?);
+            keys.push(stable_key_from_row_with_roots(col, idx, root_prefixes)?);
         }
         Ok(keys)
     }

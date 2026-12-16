@@ -2415,6 +2415,122 @@ fn mro_ruby_hash_qn_resolves_via_include() {
     );
 }
 
+/// Regression for #270: Puppet `include` / `inherits` target a `PuppetClass` node,
+/// while non-Puppet inheritance edges in polyglot repos must not bind to `PuppetClass`.
+#[test]
+fn puppet_include_and_inherits_keep_puppet_class_targets() {
+    let mut builder = GraphBuilder::new();
+    let file = builder.ensure_file_node(Path::new("site.pp"));
+    let base = builder.add_symbol(
+        &type_symbol("site.pp", "profile::base", SymbolType::PuppetClass),
+        file,
+    );
+    let web = builder.add_symbol(
+        &type_symbol("site.pp", "profile::web", SymbolType::PuppetClass),
+        file,
+    );
+    let role = builder.add_symbol(
+        &type_symbol("site.pp", "role::web", SymbolType::PuppetClass),
+        file,
+    );
+    let rb_file = builder.ensure_file_node(Path::new("app.rb"));
+    let ruby_child =
+        builder.add_symbol(&type_symbol("app.rb", "Child", SymbolType::Class), rb_file);
+    builder.build_resolution_indexes();
+
+    let puppet_relation = |from: &str, to: &str, relation_type: RelationType| Relation {
+        from: from.to_string(),
+        to: to.to_string(),
+        relation_type,
+        location: SourceLocation {
+            file: "site.pp".to_string(),
+            start_line: 1,
+            end_line: 1,
+            start_column: 0,
+            end_column: 1,
+        },
+        // PRACTICES P1: n/a — test fixture only.
+        metadata: serde_json::json!({ "language": "puppet" }),
+        to_qualified_hint: None,
+        to_type_hint: Some("puppetclass".to_string()),
+        ..Default::default()
+    };
+    builder
+        .add_relation(&puppet_relation(
+            "role::web",
+            "profile::web",
+            RelationType::IncludesClass,
+        ))
+        .unwrap();
+    builder
+        .add_relation(&puppet_relation(
+            "profile::web",
+            "profile::base",
+            RelationType::InheritsClass,
+        ))
+        .unwrap();
+    builder
+        .add_relation(&Relation {
+            from: "Child".to_string(),
+            to: "profile::base".to_string(),
+            relation_type: RelationType::Extends,
+            location: SourceLocation {
+                file: "app.rb".to_string(),
+                start_line: 1,
+                end_line: 1,
+                start_column: 0,
+                end_column: 1,
+            },
+            // PRACTICES P1: n/a — test fixture only.
+            metadata: serde_json::json!({ "language": "ruby" }),
+            ..Default::default()
+        })
+        .unwrap();
+    builder
+        .add_relation(&Relation {
+            from: "Child".to_string(),
+            to: "profile::web".to_string(),
+            relation_type: RelationType::IncludesClass,
+            location: SourceLocation {
+                file: "app.rb".to_string(),
+                start_line: 2,
+                end_line: 2,
+                start_column: 0,
+                end_column: 1,
+            },
+            // PRACTICES P1: n/a — test fixture only.
+            metadata: serde_json::json!({ "language": "ruby" }),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let (_, edges) = builder.into_graph();
+    assert!(
+        edges
+            .iter()
+            .any(|e| e.edge_type == EdgeType::IncludesClass && e.from == role && e.to == web),
+        "role::web include must target profile::web PuppetClass, edges={edges:?}"
+    );
+    assert!(
+        edges
+            .iter()
+            .any(|e| e.edge_type == EdgeType::InheritsClass && e.from == web && e.to == base),
+        "profile::web inherits must target profile::base PuppetClass, edges={edges:?}"
+    );
+    assert!(
+        !edges
+            .iter()
+            .any(|e| e.edge_type == EdgeType::Extends && e.from == ruby_child && e.to == base),
+        "non-Puppet Extends must not bind to a PuppetClass node, edges={edges:?}"
+    );
+    assert!(
+        !edges
+            .iter()
+            .any(|e| e.edge_type == EdgeType::IncludesClass && e.from == ruby_child && e.to == web),
+        "non-Puppet IncludesClass must not bind to a PuppetClass node, edges={edges:?}"
+    );
+}
+
 #[test]
 fn exposes_route_preserves_full_route_name_not_brace_segment() {
     let mut builder = GraphBuilder::new();

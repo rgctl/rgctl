@@ -12,12 +12,12 @@ use crate::analysis::{
     BlastRadiusEngine, PolicyDelta, PolicyRegistry, TemporalClass, ViolationLedger,
     apply_ledger_regression, build_pr_check_centrality, collect_upstream_call_closure,
     evaluate_calendar_for_deltas, evaluate_temporal, hydrate_subset, record_deltas_to_ledger,
-    scope_entity_ids, system_today_days, system_unix_secs,
+    scope_entity_ids_with_roots, system_today_days, system_unix_secs,
 };
 use anyhow::{Context, Result};
 use rgctl_graph::code_graph::GRAPH_DIR;
-use rgctl_graph::snapshot_diff::{SnapshotPair, VecDiffSink, diff_snapshots};
-use rgctl_graph::stable_key::StableNodeKey;
+use rgctl_graph::snapshot_diff::{SnapshotPair, VecDiffSink, diff_snapshots_with_roots};
+use rgctl_graph::stable_key::{StableNodeKey, infer_pair_root_prefixes};
 use rgctl_incremental::{EntityScope, HunkIndex, git_rev_list_reverse};
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -244,8 +244,21 @@ fn evaluate_pr_check(
     let pair = SnapshotPair::open(&artifacts.base_snapshot, &artifacts.head_snapshot)
         .with_context(|| "open snapshot pair")?;
 
+    let (base_roots, head_roots) = match (pair.base.columnar(), pair.head.columnar()) {
+        (Some(base_col), Some(head_col)) => infer_pair_root_prefixes(base_col, head_col)?,
+        _ => (Vec::new(), Vec::new()),
+    };
+    let base_root_refs: Vec<&str> = base_roots.iter().map(String::as_str).collect();
+    let head_root_refs: Vec<&str> = head_roots.iter().map(String::as_str).collect();
+
     let mut sink = VecDiffSink::default();
-    let graph_diff = diff_snapshots(&pair.base, &pair.head, &mut sink)?;
+    let graph_diff = diff_snapshots_with_roots(
+        &pair.base,
+        &pair.head,
+        &base_root_refs,
+        &head_root_refs,
+        &mut sink,
+    )?;
 
     let paths = resolve_scope_paths(ctx, &temporal, synthetic_head)?;
     if args.strict && paths.is_empty() {
@@ -264,7 +277,7 @@ fn evaluate_pr_check(
     let unified = resolve_unified_diff(ctx, &temporal, synthetic_head)?;
     let hunk_index = HunkIndex::from_unified_diff(&unified);
     let scope = EntityScope::new(&pair.head, &paths, Some(&hunk_index));
-    let scope_keys = scope.changed_entities()?;
+    let scope_keys = scope.changed_entities_with_roots(&head_root_refs)?;
     if let Some(max) = max_scoped_entities
         && scope_keys.len() > max
     {
@@ -275,8 +288,8 @@ fn evaluate_pr_check(
         );
     }
 
-    let head_seed_ids = scope_entity_ids(&pair.head, &scope_keys)?;
-    let base_seed_ids = scope_entity_ids(&pair.base, &scope_keys)?;
+    let head_seed_ids = scope_entity_ids_with_roots(&pair.head, &scope_keys, &head_root_refs)?;
+    let base_seed_ids = scope_entity_ids_with_roots(&pair.base, &scope_keys, &base_root_refs)?;
 
     let head_engine = BlastRadiusEngine::build_scoped(&pair.head, &head_seed_ids)?;
     let base_engine = BlastRadiusEngine::build_scoped(&pair.base, &base_seed_ids)?;

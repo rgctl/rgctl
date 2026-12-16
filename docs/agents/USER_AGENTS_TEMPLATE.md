@@ -83,7 +83,7 @@ Upgrading from an old daemon install: copy `~/.rgctl/cache/{name}/.rgctl/` into 
 | Data flows / slice (CPG) | `rgctl -f json cpg flows FILE --line N --variable V --function F [--direction forward\|backward] [--with-alias]` |
 | Loop-carried DFG tags | `rgctl discover . --with-cfg --with-dfg-loops` |
 | AST skeleton | `rgctl discover --with-ast-skeleton` then `rgctl -f json cpg ast <Symbol>` |
-| CPG export | `rgctl cpg export --format graphson --output cpg.json [--path-contains src/]` |
+| CPG export | `rgctl cpg export --export-format graphson --export-output cpg.json [--path-contains src/]` |
 | Lossless writeback | `rgctl discover . --lossless` then `rgctl -f json writeback verify`, `writeback export --output ./out`, `writeback patch --rename old=new --dry-run` |
 | OSV / CVE reachability | `rgctl -f json vuln triage --osv advisory.json` → `deps check --osv advisory.json` → `vuln analyze --osv advisory.json` |
 | Migration plan | `rgctl -f json discover . --with-cfg --with-security --with-taint --with-universe --with-harmonic --export-migration-hints` (stdout = migration plan JSON; also writes `.rgctl/migration_plan.json`) |

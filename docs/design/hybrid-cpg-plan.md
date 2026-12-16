@@ -117,7 +117,7 @@ rgctl cpg slice src/OrderProcessor.java --line 114 --variable order -f json
 rgctl cpg ast OrderProcessor::process -f json
 
 # 7. Export scoped CPG (L_repo + optional L_proc / field writes) to GraphML or GraphSON
-rgctl cpg export --format graphml --output /tmp/order_cpg.graphml --path-contains order --include-l-proc --include-field-writes
+rgctl cpg export --export-format graphml --export-output /tmp/order_cpg.graphml --path-contains order --include-l-proc --include-field-writes
 ```
 
 ### 4.2 JSON Schema (`rgctl cpg mutations <TYPE> --exclude-ctors -f json`)

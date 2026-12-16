@@ -4,6 +4,8 @@ use crate::columnar_snapshot::{ColumnarGraphMmap, optional_string_at, string_at}
 use crate::normalize_path_str;
 use crate::schema::NodeType;
 use rgctl_error::Result;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
 use uuid::{Uuid, uuid};
 
 /// UUID v5 namespace for deterministic graph node IDs (`rgctl:stable-node-key`).
@@ -161,6 +163,38 @@ pub fn stable_key_from_node(node: &crate::schema::Node) -> StableNodeKey {
 
 /// Read stable key facets from a columnar node row without allocating strings.
 pub fn stable_key_from_row(col: &ColumnarGraphMmap, idx: usize) -> Result<StableNodeKey> {
+    stable_key_from_row_with_roots(col, idx, &[])
+}
+
+/// Strip a single normalized directory prefix (`root_prefix` without trailing `/`) from a
+/// normalized forward-slash path, returning the relative remainder when matched on a `/` boundary.
+pub fn strip_root_prefix<'a>(norm_path: &'a str, root_prefix: &str) -> Option<&'a str> {
+    let root = root_prefix.trim_end_matches('/');
+    if root.is_empty() {
+        return None;
+    }
+    let rest = norm_path.strip_prefix(root)?;
+    let rel = rest.strip_prefix('/')?;
+    (!rel.is_empty()).then_some(rel)
+}
+
+/// Strip the first matching checkout/worktree root prefix from a normalized path.
+pub fn strip_any_root_prefix<'a>(norm_path: &'a str, root_prefixes: &[&str]) -> &'a str {
+    for root in root_prefixes {
+        if let Some(rel) = strip_root_prefix(norm_path, root) {
+            return rel;
+        }
+    }
+    norm_path
+}
+
+/// Read stable key facets from a columnar node row, stripping any matching checkout/worktree
+/// root prefix before hashing so snapshots built in different worktrees produce matching keys.
+pub fn stable_key_from_row_with_roots(
+    col: &ColumnarGraphMmap,
+    idx: usize,
+    root_prefixes: &[&str],
+) -> Result<StableNodeKey> {
     let row = col.node_row_at(idx)?;
     let (str_base, str_len) = col.string_pool_bounds();
     let mmap = col.mmap_bytes();
@@ -176,13 +210,348 @@ pub fn stable_key_from_row(col: &ColumnarGraphMmap, idx: usize) -> Result<Stable
         row.node_type & crate::columnar_snapshot::NODE_TYPE_MASK,
     )?;
     let qn = col.node_qualified_name_str(idx)?;
+    let disc = col.node_identity_discriminator_str(idx)?;
+    if root_prefixes.is_empty() {
+        return Ok(stable_key_from_facets_with_discriminator(
+            file_path, name, node_type, qn, disc,
+        ));
+    }
+
+    let norm_fp = file_path.map(normalize_path_str);
+    let stripped_fp = norm_fp
+        .as_deref()
+        .map(|p| strip_any_root_prefix(p, root_prefixes));
+    let norm_name = (node_type == NodeType::File).then(|| normalize_path_str(name));
+    let stripped_name = norm_name
+        .as_deref()
+        .map(|n| strip_any_root_prefix(n, root_prefixes))
+        .unwrap_or(name);
+
     Ok(stable_key_from_facets_with_discriminator(
-        file_path,
-        name,
+        stripped_fp,
+        stripped_name,
         node_type,
         qn,
-        col.node_identity_discriminator_str(idx)?,
+        disc,
     ))
+}
+
+fn is_abs_normalized_path(s: &str) -> bool {
+    s.starts_with('/')
+        || (s.len() >= 3
+            && s.as_bytes()[0].is_ascii_alphabetic()
+            && s.as_bytes()[1] == b':'
+            && s.as_bytes()[2] == b'/')
+}
+
+fn collect_snapshot_file_paths(col: &ColumnarGraphMmap) -> Result<Vec<String>> {
+    let (str_base, str_len) = col.string_pool_bounds();
+    let mmap = col.mmap_bytes();
+    let file_type_code = NodeType::File as u16;
+    let mut paths = Vec::new();
+    for idx in 0..col.node_count() {
+        let row = col.node_row_at(idx)?;
+        if (row.node_type & crate::columnar_snapshot::NODE_TYPE_MASK) != file_type_code {
+            continue;
+        }
+        let raw = optional_string_at(
+            mmap,
+            str_base,
+            str_len,
+            row.file_path_off,
+            row.file_path_len,
+        )?
+        .or_else(|| string_at(mmap, str_base, str_len, row.name_off, row.name_len).ok());
+        if let Some(p) = raw
+            && !p.is_empty()
+            && p != "<external>"
+        {
+            paths.push(normalize_path_str(p).into_owned());
+        }
+    }
+    if paths.is_empty() {
+        // Synthetic test snapshots may omit `NodeType::File` nodes; sample distinct `file_path`s.
+        let mut seen = HashSet::new();
+        for idx in 0..col.node_count() {
+            let row = col.node_row_at(idx)?;
+            let Some(p) = optional_string_at(
+                mmap,
+                str_base,
+                str_len,
+                row.file_path_off,
+                row.file_path_len,
+            )?
+            else {
+                continue;
+            };
+            if p.is_empty() || p == "<external>" {
+                continue;
+            }
+            let norm = normalize_path_str(p).into_owned();
+            if seen.insert(norm.clone()) {
+                paths.push(norm);
+                if paths.len() >= 4096 {
+                    break;
+                }
+            }
+        }
+    }
+    paths.sort_unstable();
+    paths.dedup();
+    Ok(paths)
+}
+
+fn longest_common_dir_prefix<'a>(paths: impl Iterator<Item = &'a str>) -> Option<String> {
+    let mut prefix: Option<&'a str> = None;
+    for p in paths {
+        let (dir, _) = p.rsplit_once('/')?;
+        prefix = Some(match prefix {
+            None => dir,
+            Some(cur) => common_dir_prefix(cur, dir),
+        });
+        if prefix == Some("") {
+            return None;
+        }
+    }
+    prefix.filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+fn common_dir_prefix<'a>(a: &'a str, b: &str) -> &'a str {
+    let mut last_sep = 0usize;
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let limit = ab.len().min(bb.len());
+    for i in 0..limit {
+        if ab[i] != bb[i] {
+            return &a[..last_sep];
+        }
+        if ab[i] == b'/' {
+            last_sep = i;
+        }
+    }
+    if ab.len() == bb.len() {
+        return a;
+    }
+    if ab.len() > bb.len() && ab[limit] == b'/' {
+        return &a[..limit];
+    }
+    if bb.len() > ab.len() && bb[limit] == b'/' {
+        return a;
+    }
+    &a[..last_sep]
+}
+
+fn aligned_root_pair<'a>(base_path: &'a str, head_path: &'a str) -> (String, String) {
+    let b_segs: Vec<&str> = base_path.split('/').collect();
+    let h_segs: Vec<&str> = head_path.split('/').collect();
+    let mut shared = 0usize;
+    while shared < b_segs.len()
+        && shared < h_segs.len()
+        && b_segs[b_segs.len() - 1 - shared] == h_segs[h_segs.len() - 1 - shared]
+    {
+        shared += 1;
+    }
+    let b_root = b_segs[..b_segs.len() - shared].join("/");
+    let h_root = h_segs[..h_segs.len() - shared].join("/");
+    (b_root, h_root)
+}
+
+fn path_covered_by(path: &str, roots: &[&str]) -> bool {
+    if !is_abs_normalized_path(path) {
+        return true;
+    }
+    roots
+        .iter()
+        .any(|root| !root.is_empty() && strip_root_prefix(path, root).is_some())
+}
+
+/// Infer a snapshot's checkout/worktree root prefix by matching stored absolute file paths
+/// against known repo-relative paths (e.g. from `git diff`).
+pub fn infer_snapshot_root_from_hints(
+    col: &ColumnarGraphMmap,
+    rel_paths: &[&str],
+) -> Result<Option<String>> {
+    if rel_paths.is_empty() {
+        return Ok(None);
+    }
+    let norm_rels: Vec<String> = rel_paths
+        .iter()
+        .map(|r| {
+            normalize_path_str(r)
+                .trim_start_matches("./")
+                .trim_start_matches('/')
+                .to_owned()
+        })
+        .filter(|r| !r.is_empty())
+        .collect();
+    if norm_rels.is_empty() {
+        return Ok(None);
+    }
+    let files = collect_snapshot_file_paths(col)?;
+    for p in &files {
+        if !is_abs_normalized_path(p) {
+            continue;
+        }
+        for rel in &norm_rels {
+            if p.len() > rel.len() + 1
+                && p.ends_with(rel.as_str())
+                && p.as_bytes()[p.len() - rel.len() - 1] == b'/'
+            {
+                let prefix = &p[..p.len() - rel.len() - 1];
+                if !prefix.is_empty() {
+                    return Ok(Some(prefix.to_owned()));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Infer a snapshot's checkout/worktree root prefix by matching stored absolute file paths
+/// against files that exist on disk under `repo_root`.
+pub fn infer_snapshot_root_against_dir(
+    col: &ColumnarGraphMmap,
+    repo_root: &Path,
+) -> Result<Option<String>> {
+    let files = collect_snapshot_file_paths(col)?;
+    let mut checked = 0usize;
+    for p in &files {
+        if !is_abs_normalized_path(p) {
+            continue;
+        }
+        checked += 1;
+        for (pos, byte) in p.bytes().enumerate() {
+            if byte != b'/' || pos == 0 || pos + 1 >= p.len() {
+                continue;
+            }
+            let rel = &p[pos + 1..];
+            if repo_root.join(rel).exists() {
+                return Ok(Some(p[..pos].to_owned()));
+            }
+        }
+        if checked >= 16 {
+            break;
+        }
+    }
+    Ok(None)
+}
+
+/// Detect mismatched checkout/worktree root prefixes between a `(base, head)` snapshot pair.
+///
+/// Returns `(base_roots, head_roots)` to strip when computing cross-snapshot `StableNodeKey`s.
+/// Both vectors are empty on the fast path when `base` and `head` already share the same root
+/// or both use repo-relative paths.
+pub fn infer_pair_root_prefixes(
+    base: &ColumnarGraphMmap,
+    head: &ColumnarGraphMmap,
+) -> Result<(Vec<String>, Vec<String>)> {
+    let base_files = collect_snapshot_file_paths(base)?;
+    let head_files = collect_snapshot_file_paths(head)?;
+
+    let base_abs_count = base_files
+        .iter()
+        .filter(|p| is_abs_normalized_path(p))
+        .count();
+    let head_abs_count = head_files
+        .iter()
+        .filter(|p| is_abs_normalized_path(p))
+        .count();
+    if base_abs_count == 0 && head_abs_count == 0 {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let base_lcp = longest_common_dir_prefix(
+        base_files
+            .iter()
+            .map(String::as_str)
+            .filter(|p| is_abs_normalized_path(p)),
+    );
+    let head_lcp = longest_common_dir_prefix(
+        head_files
+            .iter()
+            .map(String::as_str)
+            .filter(|p| is_abs_normalized_path(p)),
+    );
+    if base_abs_count == base_files.len()
+        && head_abs_count == head_files.len()
+        && base_lcp.is_some()
+        && base_lcp == head_lcp
+    {
+        return Ok((Vec::new(), Vec::new()));
+    }
+
+    let mut base_by_name: HashMap<&str, Vec<&str>> = HashMap::new();
+    for p in &base_files {
+        let basename = p.rsplit_once('/').map_or(p.as_str(), |(_, b)| b);
+        let bucket = base_by_name.entry(basename).or_default();
+        if bucket.len() < 16 {
+            bucket.push(p.as_str());
+        }
+    }
+
+    let mut votes: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for hp in &head_files {
+        let basename = hp.rsplit_once('/').map_or(hp.as_str(), |(_, b)| b);
+        let Some(cands) = base_by_name.get(basename) else {
+            continue;
+        };
+        for &bp in cands {
+            if bp == hp.as_str() {
+                continue;
+            }
+            let pair = aligned_root_pair(bp, hp.as_str());
+            if pair.0 != pair.1 {
+                *votes.entry(pair).or_default() += 1;
+            }
+        }
+    }
+
+    let mut ranked: Vec<((String, String), usize)> = votes.into_iter().collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    for ((b_root, h_root), _count) in ranked {
+        let base_ok = if b_root.is_empty() {
+            base_abs_count == 0
+        } else {
+            base_files
+                .iter()
+                .all(|p| path_covered_by(p, &[b_root.as_str()]))
+        };
+        if !base_ok {
+            continue;
+        }
+        let head_ok = if h_root.is_empty() && b_root.is_empty() {
+            head_abs_count == 0
+        } else {
+            head_files
+                .iter()
+                .all(|p| path_covered_by(p, &[h_root.as_str(), b_root.as_str()]))
+        };
+        if !head_ok {
+            continue;
+        }
+
+        let mut base_roots = Vec::new();
+        if !b_root.is_empty() {
+            base_roots.push(b_root.clone());
+        }
+        let mut head_roots = Vec::new();
+        if !h_root.is_empty() {
+            head_roots.push(h_root.clone());
+        }
+        if !b_root.is_empty()
+            && head_files
+                .iter()
+                .any(|p| strip_root_prefix(p, &b_root).is_some())
+        {
+            head_roots.push(b_root);
+        }
+        head_roots.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        head_roots.dedup();
+        return Ok((base_roots, head_roots));
+    }
+
+    Ok((Vec::new(), Vec::new()))
 }
 
 /// Repo-relative path used for PR scope filtering (file path or file-node name).

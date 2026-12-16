@@ -196,8 +196,8 @@ fn stale_and_missing_archives_do_not_prove_runtime_paths() {
     let view = View::load(&root.join(".rgctl").join(rgctl_graph::SNAPSHOT_FILE));
     let from = view.endpoint("entry", true).unwrap().to_string();
     let to = view.endpoint("leaf", true).unwrap().to_string();
-    let check_pair = |expected: &str| {
-        let args = ["cpg", "reachability", "--from", &from, "--to", &to];
+    let check_pair = |from: &str, to: &str, expected: &str| {
+        let args = ["cpg", "reachability", "--from", from, "--to", to];
         let human = command_output(
             Command::new(env!("CARGO_BIN_EXE_rgctl"))
                 .current_dir(root)
@@ -217,13 +217,14 @@ fn stale_and_missing_archives_do_not_prove_runtime_paths() {
             })
         );
     };
-    check_pair("candidate");
+    check_pair(&from, &to, "candidate");
+    check_pair(&to, &from, "unknown");
 
     let archive_path = rgctl_analysis::CfgPdgArchive::default_path(root);
     let old_archive = fs::read(&archive_path).unwrap();
     fs::write(&file, format!("{source}pub fn added() {{}}\n")).unwrap();
     discover();
-    check_pair("candidate");
+    check_pair(&from, &to, "candidate");
 
     fs::write(&archive_path, old_archive).unwrap();
     let archive = rgctl_analysis::CfgPdgArchiveMmap::open(&archive_path).unwrap();
@@ -233,7 +234,7 @@ fn stale_and_missing_archives_do_not_prove_runtime_paths() {
         Some(snapshot.content_digest().unwrap())
     );
 
-    check_pair("unknown");
+    check_pair(&from, &to, "unknown");
     let at = source.rfind("leaf()").unwrap();
     let json = command_output(
         Command::new(env!("CARGO_BIN_EXE_rgctl"))
@@ -256,5 +257,5 @@ fn stale_and_missing_archives_do_not_prove_runtime_paths() {
         })
     );
     fs::remove_file(&archive_path).unwrap();
-    check_pair("unknown");
+    check_pair(&from, &to, "unknown");
 }

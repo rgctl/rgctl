@@ -1389,7 +1389,7 @@ type CpgMutationsResult = {
 | `cpg calls <Symbol>` | `edges[]` (`direction`, `name`, `id`), `function_id`, `function_name` (no `edges_sample` / `returned`) |
 | `cpg reachability --from <UUID> --to <UUID>` | `schema_version: 1`, `from`, `to`, `assessment` |
 | `cpg flows …` | `steps[]`, `lines[]`, `direction`, `variable`, `schema_version` |
-| `cpg export` | writes a **file** (`--format` / `--output`); not stdout JSON |
+| `cpg export` | writes a **file** (`--export-format` / `--export-output`); `-f json` emits `{"schema_version": 1, "output": ...}` |
 
 ```bash
 rgctl -r "$REPO" -f json cpg status | jq '{archive_present, function_count, field_write_count}'
@@ -1399,11 +1399,12 @@ rgctl -r "$REPO" -f json cpg calls priceShoppingCart | jq '.edges[:10]'
 ```
 
 `cpg reachability` uses symbol IDs returned by `find`. Run
-`discover --with-cfg` to supply the combined graph for the current revision.
-`candidate` indicates a possible invocation path. `excluded` means the query
-found no candidate path and established coverage for the selected source and
-target within the indexed boundary. `unknown` indicates incomplete coverage,
-an absent symbol, or a missing or stale CFG/PDG archive.
+`discover --with-cfg` to build the graph and CFG/PDG archive for the current
+revision. The CLI returns `candidate` when the indexed graph contains a possible
+invocation path. It returns `unknown` when the graph has no candidate path, an
+endpoint is absent, or the archive is missing or stale. An `excluded` assessment
+requires complete invocation coverage from a provider. The CLI currently uses
+indexed edges, which can establish candidates.
 
 ---
 

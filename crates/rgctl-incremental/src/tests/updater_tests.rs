@@ -425,7 +425,7 @@ impl CompactRelationIndex {
             need_member_methods: true,
             need_param_identity: true,
         };
-        let mut builder = CompactRelationIndexBuilder::new(Path::new(""), &req);
+        let mut builder = CompactRelationIndexBuilder::new(Path::new(""), None, &req);
         for n in nodes {
             builder.observe_node(n, true);
         }

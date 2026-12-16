@@ -276,6 +276,35 @@ fn spa_fallback_serves_the_shell_for_client_routes_only() {
         .send()
         .expect("GET missing asset");
     assert_eq!(missing.status(), 404, "a missing asset must stay a 404");
+    let missing_cache = missing
+        .headers()
+        .get(reqwest::header::CACHE_CONTROL)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert_eq!(
+        missing_cache, "no-store",
+        "404 under /assets/ must never be cached as immutable, got {missing_cache:?}"
+    );
+
+    // SPA fallback under `/assets/<no-dot>` serves index.html and must not inherit `/assets/` immutability
+    let asset_route = client
+        .get(format!("{base}/assets/foo"))
+        .send()
+        .expect("GET /assets/foo");
+    assert!(
+        asset_route.status().is_success(),
+        "GET /assets/foo should fall back to SPA shell, got {}",
+        asset_route.status()
+    );
+    let asset_route_cache = asset_route
+        .headers()
+        .get(reqwest::header::CACHE_CONTROL)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert_eq!(
+        asset_route_cache, "no-store",
+        "SPA fallback under /assets/ must not be stamped immutable, got {asset_route_cache:?}"
+    );
 
     // and the API answers for itself
     let api = client
@@ -285,6 +314,91 @@ fn spa_fallback_serves_the_shell_for_client_routes_only() {
     assert!(
         api.status().is_success(),
         "api/status should answer for itself"
+    );
+
+    // A bundle's data has fixed URLs and every repository serves the same names on the same origin, so a cached
+    // copy is another repository's numbers. `no-store` plus stripping conditional validators ensures even an
+    // older-indexed repo cannot reply `304 Not Modified` to a newer repo's `If-Modified-Since` timestamp.
+    for path in ["/manifest.json", "/metagraph.json"] {
+        let response = client
+            .get(format!("{base}{path}"))
+            .send()
+            .unwrap_or_else(|e| panic!("GET {path}: {e}"));
+        assert!(
+            response.status().is_success(),
+            "GET {path} must succeed, got {}",
+            response.status()
+        );
+        let cache = response
+            .headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert_eq!(
+            cache, "no-store",
+            "{path} must not be stored or heuristically cached"
+        );
+        assert!(
+            response
+                .headers()
+                .get(reqwest::header::LAST_MODIFIED)
+                .is_none(),
+            "{path} must not emit Last-Modified"
+        );
+
+        let conditional = client
+            .get(format!("{base}{path}"))
+            .header(
+                reqwest::header::IF_MODIFIED_SINCE,
+                "Wed, 01 Jan 2099 00:00:00 GMT",
+            )
+            .send()
+            .unwrap_or_else(|e| panic!("conditional GET {path}: {e}"));
+        assert_eq!(
+            conditional.status(),
+            200,
+            "conditional GET {path} with newer If-Modified-Since must not return 304"
+        );
+        let cond_cache = conditional
+            .headers()
+            .get(reqwest::header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert_eq!(cond_cache, "no-store");
+    }
+
+    // Content-hashed assets are the opposite case: their URL *is* their identity, so a year is correct.
+    let assets_dir = repo.join(".rgctl/dashboard/assets");
+    let script = std::fs::read_dir(&assets_dir)
+        .unwrap_or_else(|e| panic!("read {}: {e}", assets_dir.display()))
+        .flatten()
+        .find(|e| {
+            e.path()
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|ext| ext == "js")
+        })
+        .expect("dashboard bundle must contain at least one hashed .js asset");
+    let response = client
+        .get(format!(
+            "{base}/assets/{}",
+            script.file_name().to_string_lossy()
+        ))
+        .send()
+        .expect("GET hashed asset");
+    assert!(
+        response.status().is_success(),
+        "GET hashed asset must succeed, got {}",
+        response.status()
+    );
+    let cache = response
+        .headers()
+        .get(reqwest::header::CACHE_CONTROL)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    assert!(
+        cache.contains("immutable"),
+        "a content-hashed asset should be immutable-cacheable, got {cache:?}"
     );
 }
 

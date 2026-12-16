@@ -687,3 +687,318 @@ pub fn calculate_shipping() {
     assert!(repo.join(".rgctl/synth-head/graph.snapshot.bin").is_file());
     assert!(!repo.join(".rgctl-synth-head").exists());
 }
+
+#[test]
+fn review_paths_detached_worktree_preserves_single_stable_key_and_callers() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("main-checkout");
+    let wt = tmp.path().join("detached-base-wt");
+    fs::create_dir_all(repo.join("src/app")).unwrap();
+    init_git_repo(&repo);
+
+    fs::write(repo.join("src/app/__init__.py"), "").unwrap();
+    fs::write(
+        repo.join("src/app/entry.py"),
+        "from .caller import run_caller\n\ndef entry():\n    return run_caller()\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/app/caller.py"),
+        "from .client import get_docker_client\n\ndef run_caller():\n    return get_docker_client()\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("src/app/client.py"),
+        "def old_helper():\n    return 1\n\ndef new_helper():\n    return 2\n\ndef get_docker_client():\n    return old_helper()\n",
+    )
+    .unwrap();
+    git_commit_all(&repo, "base");
+
+    // Modify get_docker_client (shifting lines and retargeting callee).
+    fs::write(
+        repo.join("src/app/client.py"),
+        "# extra comment line\n# another line\ndef old_helper():\n    return 1\n\ndef new_helper():\n    return 2\n\ndef get_docker_client():\n    return new_helper()\n",
+    )
+    .unwrap();
+    git_commit_all(&repo, "head");
+
+    // Create a detached worktree at HEAD~1 in a completely separate directory.
+    let wt_out = Command::new("git")
+        .args([
+            "worktree",
+            "add",
+            "--detach",
+            wt.to_str().unwrap(),
+            "HEAD~1",
+        ])
+        .current_dir(&repo)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .expect("git worktree add");
+    assert!(
+        wt_out.status.success(),
+        "git worktree add failed: {}",
+        String::from_utf8_lossy(&wt_out.stderr)
+    );
+
+    // Discover base inside the detached worktree and head inside the main checkout.
+    for (dir, label) in [(&wt, "worktree base"), (&repo, "main head")] {
+        let d = Command::new(rgctl_bin())
+            .current_dir(dir)
+            .args(["discover", ".", "-l", "python"])
+            .output()
+            .expect("spawn rgctl discover");
+        assert!(
+            d.status.success(),
+            "discover ({label}) failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&d.stdout),
+            String::from_utf8_lossy(&d.stderr)
+        );
+    }
+
+    // Check BOTH default delta-head synthesis AND --full-snapshots across the two checkouts.
+    for (mode_label, extra_args) in [
+        ("delta-head", vec![]),
+        (
+            "full-snapshots",
+            vec![
+                "--full-snapshots",
+                "--head-artifact",
+                repo.to_str().unwrap(),
+            ],
+        ),
+    ] {
+        let mut cmd = Command::new(rgctl_bin());
+        cmd.current_dir(&repo).args([
+            "-f",
+            "json",
+            "review",
+            "paths",
+            "--base-artifact",
+            wt.to_str().unwrap(),
+            "--base-ref",
+            "HEAD~1",
+            "--head-ref",
+            "HEAD",
+            "--upstream-depth",
+            "2",
+            "--downstream-depth",
+            "1",
+            "--fanout",
+            "50",
+            "--max-symbols",
+            "100",
+        ]);
+        cmd.args(&extra_args);
+        let out = cmd.output().expect("spawn review paths");
+        assert!(
+            out.status.success(),
+            "review paths ({mode_label}) failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v: Value = serde_json::from_slice(&out.stdout).expect("valid review paths json");
+        let symbols = v["symbols"].as_array().expect("symbols array");
+        let client_entries: Vec<&Value> = symbols
+            .iter()
+            .filter(|s| s["name"] == "get_docker_client")
+            .collect();
+        assert_eq!(
+            client_entries.len(),
+            1,
+            "[{mode_label}] get_docker_client must not split across base/head worktrees: {client_entries:#?}"
+        );
+        let sym = client_entries[0];
+        assert!(
+            sym["base"].is_object() && sym["head"].is_object(),
+            "[{mode_label}] both base and head locations must be present: {sym:#?}"
+        );
+        assert_eq!(
+            sym["base"]["file"], "src/app/client.py",
+            "[{mode_label}] base file should be repo-relative"
+        );
+        assert_eq!(
+            sym["head"]["file"], "src/app/client.py",
+            "[{mode_label}] head file should be repo-relative"
+        );
+
+        let before: Vec<&str> = sym["path_before"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let after: Vec<&str> = sym["path_after"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            before.contains(&"run_caller")
+                && before.contains(&"get_docker_client")
+                && before.contains(&"old_helper"),
+            "[{mode_label}] expected base spine run_caller -> get_docker_client -> old_helper, got: {before:?}"
+        );
+        assert!(
+            after.contains(&"run_caller")
+                && after.contains(&"get_docker_client")
+                && after.contains(&"new_helper"),
+            "[{mode_label}] expected head spine run_caller -> get_docker_client -> new_helper, got: {after:?}"
+        );
+
+        // In delta-head mode, also verify that the untouched 2-hop caller `entry -> run_caller`
+        // survived GraphCompactor into `.rgctl/synth-head/graph.snapshot.bin` (proving rebased
+        // UUIDs match base).
+        if mode_label == "delta-head" {
+            let synth = rgctl_graph::SnapshotNodeStore::open(
+                &repo.join(".rgctl/synth-head/graph.snapshot.bin"),
+            )
+            .expect("open synth-head");
+            let mut entry_id = None;
+            let mut caller_id = None;
+            let col = synth.columnar().expect("columnar synth-head");
+            for idx in 0..col.node_count() {
+                let n = col.materialize_node_at(idx).unwrap();
+                if n.node_type == NodeType::Function {
+                    if n.name.as_str() == "entry" {
+                        entry_id = Some(n.id);
+                    } else if n.name.as_str() == "run_caller" {
+                        caller_id = Some(n.id);
+                    }
+                }
+            }
+            let (e_id, c_id) = (
+                entry_id.expect("entry in synth-head"),
+                caller_id.expect("run_caller in synth-head"),
+            );
+            let mut has_edge = false;
+            synth
+                .for_each_edge(|from, to, et| {
+                    if from == e_id && to == c_id && et == EdgeType::Calls {
+                        has_edge = true;
+                    }
+                    Ok(())
+                })
+                .unwrap();
+            assert!(
+                has_edge,
+                "untouched 2-hop edge entry -> run_caller must survive foreign-worktree compaction"
+            );
+        }
+
+        let delta = sym["path_delta"].as_array().unwrap();
+        assert!(
+            delta.iter().any(|d| {
+                d["kind"] == "retargeted"
+                    && d["to_before"] == "old_helper"
+                    && d["to_after"] == "new_helper"
+            }),
+            "[{mode_label}] expected retargeted delta old_helper -> new_helper, got: {delta:?}"
+        );
+
+        // Verify targeted --symbol <stable_key> lookup returns both sides on the single entry.
+        let key = sym["stable_key"].as_str().expect("stable_key");
+        let mut sym_cmd = Command::new(rgctl_bin());
+        sym_cmd.current_dir(&repo).args([
+            "-f",
+            "json",
+            "review",
+            "paths",
+            "--base-artifact",
+            wt.to_str().unwrap(),
+            "--base-ref",
+            "HEAD~1",
+            "--head-ref",
+            "HEAD",
+            "--symbol",
+            key,
+        ]);
+        sym_cmd.args(&extra_args);
+        let sym_out = sym_cmd.output().expect("spawn targeted review paths");
+        assert!(
+            sym_out.status.success(),
+            "targeted review paths ({mode_label}) failed: {}",
+            String::from_utf8_lossy(&sym_out.stderr)
+        );
+        let sv: Value = serde_json::from_slice(&sym_out.stdout).expect("targeted json");
+        let s_syms = sv["symbols"].as_array().unwrap();
+        assert_eq!(s_syms.len(), 1);
+        assert!(s_syms[0]["base"].is_object() && s_syms[0]["head"].is_object());
+    }
+
+    // Mirror rgctl-review Step 0b: copy the worktree snapshot to .rgctl-base/.rgctl/
+    // and delete the detached worktree before running review paths.
+    let copied_base_dir = repo.join(".rgctl-base/.rgctl");
+    std::fs::create_dir_all(&copied_base_dir).expect("create .rgctl-base/.rgctl");
+    std::fs::copy(
+        wt.join(".rgctl/graph.snapshot.bin"),
+        copied_base_dir.join("graph.snapshot.bin"),
+    )
+    .expect("copy base snapshot");
+    let rm_out = Command::new("git")
+        .current_dir(&repo)
+        .args(["worktree", "remove", "--force", wt.to_str().unwrap()])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .expect("git worktree remove");
+    assert!(
+        rm_out.status.success(),
+        "git worktree remove failed: {}",
+        String::from_utf8_lossy(&rm_out.stderr)
+    );
+    assert!(!wt.exists(), "detached worktree should be deleted");
+
+    let out = Command::new(rgctl_bin())
+        .current_dir(&repo)
+        .args([
+            "-f",
+            "json",
+            "review",
+            "paths",
+            "--base-artifact",
+            repo.join(".rgctl-base").to_str().unwrap(),
+            "--base-ref",
+            "HEAD~1",
+            "--head-ref",
+            "HEAD",
+            "--upstream-depth",
+            "2",
+            "--downstream-depth",
+            "1",
+        ])
+        .output()
+        .expect("spawn review paths after worktree removal");
+    assert!(
+        out.status.success(),
+        "review paths after worktree removal failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).expect("valid json after worktree removal");
+    let client_entries: Vec<&Value> = v["symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["name"] == "get_docker_client")
+        .collect();
+    assert_eq!(client_entries.len(), 1);
+    let sym = client_entries[0];
+    assert!(sym["base"].is_object() && sym["head"].is_object());
+    assert_eq!(sym["base"]["file"], "src/app/client.py");
+    assert_eq!(sym["head"]["file"], "src/app/client.py");
+    let after: Vec<&str> = sym["path_after"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(
+        after.contains(&"run_caller")
+            && after.contains(&"get_docker_client")
+            && after.contains(&"new_helper"),
+        "[deleted-worktree] expected head spine run_caller -> get_docker_client -> new_helper, got: {after:?}"
+    );
+}

@@ -644,7 +644,7 @@ rgctl -f json cpg ast '<Symbol>'
 ### cpg export
 
 ```bash
-rgctl cpg export --format graphson --output cpg.json [--path-contains src/] \
+rgctl cpg export --export-format graphson --export-output cpg.json [--path-contains src/] \
   [--include-l-proc] [--include-field-writes]
 ```
 
