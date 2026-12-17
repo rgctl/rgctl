@@ -166,9 +166,7 @@ impl LocalValueFlow {
             if occurrences[&usage.value].len() > 1 {
                 emit_diagnostic(LocalFlowDiagnostic::AmbiguousOccurrence(usage.value));
             }
-            let key = cfg
-                .operands
-                .operand_name(cfg.operands.local_slots[usage.slot.0 as usize]);
+            let key = cfg.operands.local_slot_name(usage.slot);
             let Some(var) = key.and_then(|key| reaching.catalog.var_id_of(key)) else {
                 emit_diagnostic(LocalFlowDiagnostic::UnboundRead(usage.value));
                 continue;

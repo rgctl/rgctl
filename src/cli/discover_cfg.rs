@@ -303,7 +303,22 @@ fn run_cfg_analysis_batch_impl(
     file_sources: Option<&FileSourceCache>,
     registry: Option<&rgctl_registry::LanguageRegistry>,
 ) -> CfgAnalysisBatchResult {
-    let cache = load_incremental_cache(storage, repo_root);
+    let mut cache = load_incremental_cache(storage, repo_root);
+    let mut current_archive = true;
+    if !cache.index.is_empty()
+        && let Some((path, digest)) = &options.archive_output
+    {
+        // A pack hit alone cannot preserve an absent record in the CFG archive.
+        if let Ok(archive) = crate::analysis::CfgPdgArchiveMmap::open(path) {
+            current_archive = archive.graph_digest() == Some(digest.as_str());
+            cache
+                .index
+                .retain(|_, entry| archive.contains(entry.function_id));
+        } else {
+            current_archive = false;
+            cache.index.clear();
+        }
+    }
     let columnar = if functions.is_empty() {
         node_store.and_then(|s| s.columnar())
     } else {
@@ -311,6 +326,7 @@ fn run_cfg_analysis_batch_impl(
     };
 
     if columnar.is_none()
+        && current_archive
         && let Some(shortcut) = try_full_incremental_shortcut(functions, &cache)
     {
         let active_keys = active_stable_keys(functions, None);
@@ -379,7 +395,7 @@ fn run_cfg_analysis_batch_impl(
                     }
                 }
             }
-            if all_cached && matched > 0 {
+            if current_archive && all_cached && matched > 0 {
                 let mut shortcut = CfgAnalysisBatchResult {
                     success_count: matched,
                     skip_bodiless_declaration: skipped_decls,
@@ -647,8 +663,9 @@ fn run_cfg_analysis_batch_impl(
     result.orphans_removed = storage
         .purge_stale_by_stable_keys(&active_keys)
         .unwrap_or(0);
-    result.archive_unchanged =
-        result.skipped_unchanged == result.success_count && result.recomputed == 0;
+    result.archive_unchanged = current_archive
+        && result.skipped_unchanged == result.success_count
+        && result.recomputed == 0;
     result.stage_profile = stage_profile;
     result
 }
@@ -726,7 +743,10 @@ fn group_work_items_from_columnar(
         let Ok(nt) = col.node_type_at(idx) else {
             continue;
         };
-        if nt != NodeType::Function {
+        if nt != NodeType::Function
+            && !(nt == NodeType::Variable
+                && col.node_is_package_initializer_at(idx).unwrap_or(false))
+        {
             continue;
         }
         let Ok(Some(file_path)) = col.node_file_path_str(idx) else {
@@ -1440,164 +1460,5 @@ fn try_full_incremental_shortcut(
     })
 }
 #[cfg(test)]
-mod overload_cache_tests {
-    use super::*;
-    use crate::analysis::FunctionAnalysis;
-
-    #[test]
-    fn relocated_or_unknown_source_cannot_reuse_absolute_operand_spans() {
-        let mut original = Node::new(rgctl_graph::schema::NodeType::Function, "example")
-            .with_file_path("example.js")
-            .with_code_hash("same")
-            .with_byte_spans(Some(0), Some(40), None, None, None);
-        original.start_line = Some(1);
-        let key = analysis_cache_key(original.id, "same");
-        let cache = CfgIncrementalCache {
-            index: HashMap::from([(
-                key.clone(),
-                AnalysisIndexEntry {
-                    stable_key: key,
-                    function_id: original.id,
-                    code_hash: "same".into(),
-                    source_location: crate::analysis::storage::AnalysisSourceLocation::from_node(
-                        &original,
-                    ),
-                    flow_count: 0,
-                    vulnerable_count: 0,
-                },
-            )]),
-        };
-        assert!(try_fast_cache_hit(&original, "same", &cache).is_some());
-        assert!(try_full_incremental_shortcut(std::slice::from_ref(&original), &cache).is_some());
-        let mut moved = original.clone();
-        moved.start_byte = Some(20);
-        moved.end_byte = Some(60);
-        moved.start_line = Some(3);
-        assert!(try_fast_cache_hit(&moved, "same", &cache).is_none());
-        assert!(try_full_incremental_shortcut(std::slice::from_ref(&moved), &cache).is_none());
-        let mut unknown = original;
-        unknown.start_byte = None;
-        assert!(try_fast_cache_hit(&unknown, "same", &cache).is_none());
-    }
-
-    #[test]
-    fn identical_name_and_body_cache_cannot_remap_another_overload() {
-        let mut first = Node::new(rgctl_graph::schema::NodeType::Function, "quote")
-            .with_file_path("Library.java")
-            .with_identity_discriminator("(int)")
-            .with_code_hash("same")
-            .with_byte_spans(Some(0), Some(10), None, None, None);
-        let mut second = Node::new(rgctl_graph::schema::NodeType::Function, "quote")
-            .with_file_path("Library.java")
-            .with_identity_discriminator("(String)")
-            .with_code_hash("same")
-            .with_byte_spans(Some(0), Some(10), None, None, None);
-        first.start_line = Some(1);
-        second.start_line = Some(1);
-        let key = analysis_cache_key(first.id, "same");
-        let cache = CfgIncrementalCache {
-            index: std::collections::HashMap::from([(
-                key.clone(),
-                AnalysisIndexEntry {
-                    stable_key: key,
-                    function_id: first.id,
-                    code_hash: "same".into(),
-                    source_location: crate::analysis::storage::AnalysisSourceLocation::from_node(
-                        &first,
-                    ),
-                    flow_count: 0,
-                    vulnerable_count: 0,
-                },
-            )]),
-        };
-        assert!(try_fast_cache_hit(&first, "same", &cache).is_some());
-        assert!(try_fast_cache_hit(&second, "same", &cache).is_none());
-        assert!(try_full_incremental_shortcut(&[first, second], &cache).is_none());
-    }
-
-    #[test]
-    fn single_encode_matches_bincode_struct_serialization_byte_for_byte() {
-        let src = "fn compute(x: i32) -> i32 { if x > 0 { x + 1 } else { x - 1 } }";
-        let cfg = build_cfg_for_function("rust", src, "compute").expect("cfg");
-        let pdg = ProgramDependenceGraph::build(&cfg, src.as_bytes()).expect("pdg");
-        let fn_id = Uuid::new_v4();
-        let cfg_arc = Arc::new(cfg.clone());
-        let pdg_arc = Arc::new(pdg.clone());
-
-        let expected_analysis = FunctionAnalysis {
-            function_id: fn_id,
-            function_name: "compute".to_string(),
-            file_path: "src/lib.rs".to_string(),
-            code_hash: Some("hash123".to_string()),
-            cfg: Some(Arc::clone(&cfg_arc)),
-            pdg: Some(Arc::clone(&pdg_arc)),
-            dominance: None,
-            taint: None,
-        };
-        let expected_archive = CfgPdgRecord {
-            function_id: fn_id,
-            code_hash: "hash123".to_string(),
-            function_name: "compute".to_string(),
-            file_path: Some("src/lib.rs".to_string()),
-            cfg: cfg_arc,
-            pdg: pdg_arc,
-        };
-
-        let (actual_analysis, actual_archive) = encode_analysis_and_archive_bytes(
-            fn_id,
-            "compute",
-            "src/lib.rs",
-            "hash123",
-            &cfg,
-            Some(&pdg),
-            &None,
-        )
-        .expect("single encode");
-
-        assert_eq!(
-            actual_analysis,
-            bincode::serialize(&expected_analysis).expect("expected analysis"),
-        );
-        assert_eq!(
-            actual_archive.expect("archive bytes"),
-            bincode::serialize(&expected_archive).expect("expected archive"),
-        );
-    }
-
-    #[test]
-    fn bodiless_declarations_skip_without_incrementing_error_count() {
-        let mut decl = Node::new(rgctl_graph::schema::NodeType::Function, "onEvent")
-            .with_file_path("Listener.java")
-            .with_code_hash("decl_hash");
-        decl.properties
-            .insert("callable_role".to_string(), "declaration".to_string());
-
-        let mut impl_fn = Node::new(rgctl_graph::schema::NodeType::Function, "handle")
-            .with_file_path("Handler.java")
-            .with_code_hash("impl_hash")
-            .with_byte_spans(Some(0), Some(40), None, None, None);
-        impl_fn.start_line = Some(1);
-        let key = analysis_cache_key(impl_fn.id, "impl_hash");
-        let cache = CfgIncrementalCache {
-            index: std::collections::HashMap::from([(
-                key.clone(),
-                AnalysisIndexEntry {
-                    stable_key: key,
-                    function_id: impl_fn.id,
-                    code_hash: "impl_hash".into(),
-                    source_location: crate::analysis::storage::AnalysisSourceLocation::from_node(
-                        &impl_fn,
-                    ),
-                    flow_count: 2,
-                    vulnerable_count: 1,
-                },
-            )]),
-        };
-
-        let shortcut =
-            try_full_incremental_shortcut(&[decl, impl_fn], &cache).expect("shortcut hits");
-        assert_eq!(shortcut.error_count, 0);
-        assert_eq!(shortcut.skip_bodiless_declaration, 1);
-        assert_eq!(shortcut.success_count, 1);
-    }
-}
+#[path = "tests/discover_cfg_cache.rs"]
+mod overload_cache_tests;

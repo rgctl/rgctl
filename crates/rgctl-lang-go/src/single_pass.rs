@@ -3,6 +3,8 @@
 use crate::plugin::GoPlugin;
 use rgctl_plugin_api::*;
 use rgctl_plugin_api::{Error, Result};
+use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 use std::path::Path;
 use std::sync::OnceLock;
 use tree_sitter::Node;
@@ -101,6 +103,7 @@ enum Visit<'a> {
     Pre(Node<'a>, usize),
     /// Pop one scope frame pushed on the matching Pre.
     LeaveScope,
+    LeaveInitializer,
     /// Pop a control-flow GuardBlock and decrement cognitive nesting.
     LeaveGuard,
 }
@@ -189,19 +192,27 @@ pub fn extract_all_single_pass_in_repo(
     let root = tree.root_node();
     let file_path_str = file_path.to_string_lossy();
     let dispatch = go_dispatch();
-    let literal_names = rgctl_plugin_helpers::go::literal_names(root);
 
     let mut ctx = SinglePassCtx::new(dispatch);
     let mut relations = Vec::new();
+    let mut initializer_symbols: FxHashMap<u32, SmallVec<[usize; 2]>> = FxHashMap::default();
+    let mut current_initializers: Option<SmallVec<[usize; 2]>> = None;
+    let mut bodies: FxHashMap<usize, usize> = FxHashMap::default();
     let mut pending_calls: Vec<PendingCall<'_>> = Vec::new();
     let mut call_bindings = GoCallBindings::default();
+    let mut lambda_counters: SmallVec<[usize; 4]> = smallvec::smallvec![0];
+    let mut body_stack: SmallVec<[Option<usize>; 8]> = smallvec::smallvec![None];
+    let mut dispatch_nodes: Vec<(Node<'_>, Option<usize>)> = Vec::new();
     let mut depth_warned = false;
 
     let mut stack = vec![Visit::Pre(root, 0)];
 
     while let Some(visit) = stack.pop() {
         match visit {
+            Visit::LeaveInitializer => current_initializers = None,
             Visit::LeaveScope => {
+                lambda_counters.pop();
+                body_stack.pop();
                 if let Some(frame) = ctx.leave_scope() {
                     ctx.harvest_function_complexity(&frame);
                 }
@@ -237,6 +248,7 @@ pub fn extract_all_single_pass_in_repo(
 
                 // --- Symbols + scope enter ---
                 let mut pushed_scope = false;
+                let current_body = body_stack.last().copied().flatten();
                 match kind {
                     "type_declaration" => {
                         extract_type_declaration_symbols(
@@ -247,6 +259,9 @@ pub fn extract_all_single_pass_in_repo(
                             &mut ctx.symbols,
                         )?;
                     }
+                    "type_spec" | "short_var_declaration" => {
+                        dispatch_nodes.push((node, current_body));
+                    }
                     "import_declaration" => {
                         ctx.symbols
                             .extend(plugin.extract_imports(node, source, &file_path_str)?);
@@ -256,24 +271,61 @@ pub fn extract_all_single_pass_in_repo(
                             .extend(plugin.extract_consts(node, source, &file_path_str)?);
                     }
                     "var_declaration" => {
-                        ctx.symbols
-                            .extend(plugin.extract_vars(node, source, &file_path_str)?);
+                        for symbol in plugin.extract_vars(node, source, &file_path_str)? {
+                            if ctx.scopes.current_function().is_none()
+                                && symbol.package_initializer
+                                && let Some(start) = symbol.start_byte
+                            {
+                                initializer_symbols
+                                    .entry(start)
+                                    .or_default()
+                                    .push(ctx.symbols.len());
+                            }
+                            ctx.symbols.push(symbol);
+                        }
+                    }
+                    "var_spec" => {
+                        dispatch_nodes.push((node, current_body));
+                        if ctx.scopes.current_function().is_none() {
+                            current_initializers = u32::try_from(node.start_byte())
+                                .ok()
+                                .and_then(|start| initializer_symbols.remove(&start));
+                            stack.push(Visit::LeaveInitializer);
+                        }
                     }
                     "function_declaration" | "method_declaration" | "func_literal" => {
+                        let literal_name = if kind == "func_literal" {
+                            lambda_counters.last_mut().map(|next| {
+                                let name = format!("$lambda${next}");
+                                *next += 1;
+                                name
+                            })
+                        } else {
+                            None
+                        };
                         let mut func = plugin.extract_function(
                             node,
                             source,
                             &file_path_str,
-                            literal_names.get(&node.id()).map(String::as_str),
+                            literal_name.as_deref(),
                         )?;
                         if let Some(tp) = plugin.type_params_of(node, source) {
-                            func.metadata["type_params"] = serde_json::Value::String(tp);
+                            if func.metadata.is_null() {
+                                func.metadata = serde_json::json!({ "type_params": tp });
+                            } else {
+                                func.metadata["type_params"] = serde_json::Value::String(tp);
+                            }
                         }
                         let params = func.parameters.len() as u32;
                         let loc = ((node.end_position().row - node.start_position().row) + 1).max(1)
                             as u32;
                         let name = func.name.clone();
                         let qn = func.qualified_name.clone().unwrap_or_else(|| name.clone());
+                        let fn_body = node.child_by_field_name("body").map(|b| b.start_byte());
+                        if let Some(body_start) = fn_body {
+                            bodies.insert(ctx.symbols.len(), body_start);
+                        }
+                        dispatch_nodes.push((node, fn_body));
                         ctx.symbols.push(func);
                         ctx.enter_scope(
                             ScopeKind::Function,
@@ -288,6 +340,8 @@ pub fn extract_all_single_pass_in_repo(
                             f.complexity.param_count = params;
                             f.complexity.loc = loc;
                         }
+                        lambda_counters.push(0);
+                        body_stack.push(fn_body);
                         pushed_scope = true;
                     }
                     _ => {}
@@ -302,6 +356,11 @@ pub fn extract_all_single_pass_in_repo(
                                 from_symbol_idx: idx,
                             });
                         }
+                    } else if let Some(indices) = &current_initializers {
+                        pending_calls.extend(indices.iter().map(|&idx| PendingCall {
+                            node,
+                            from_symbol_idx: idx,
+                        }));
                     }
                 }
 
@@ -375,22 +434,108 @@ pub fn extract_all_single_pass_in_repo(
         (Some(pkg), None) => Some(std::borrow::Cow::Borrowed(pkg)),
         (None, _) => None,
     };
+    let call_file_index = CallFileIndex::new(file_path, &ctx.symbols)
+        .with_go_package_name(go_module.as_deref())
+        .with_go_bindings(call_bindings);
     let imports = crate::semantics::Imports::new(&ctx.symbols);
-    let calls = crate::semantics::Calls::new(&ctx.symbols, root);
-    let dispatch = crate::dispatch::Dispatch::new(
-        root,
+    let calls = crate::semantics::Calls::new(&ctx.symbols, bodies);
+    let dispatch = crate::dispatch::Dispatch::from_collected(
+        root.start_byte(),
+        &dispatch_nodes,
         source,
         &ctx.symbols,
         go_module.as_deref().unwrap_or(""),
     );
-    let call_file_index = CallFileIndex::new(file_path, &ctx.symbols)
-        .with_go_package_name(go_module.as_deref())
-        .with_go_bindings(call_bindings);
+    // Same-file constants, types, and import aliases can never be Go function values.
+    let non_callable_names: FxHashSet<&str> = ctx
+        .symbols
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.symbol_type,
+                SymbolType::Import
+                    | SymbolType::Struct
+                    | SymbolType::Interface
+                    | SymbolType::TypeAlias
+            ) || s.modifiers.iter().any(|m| m == "const")
+        })
+        .map(|s| s.name.as_str())
+        .collect();
     for pending in pending_calls {
-        let identity_relation_start = relations.len();
         let Some(from_fn) = ctx.symbols.get(pending.from_symbol_idx) else {
             continue;
         };
+        let special_source = (from_fn.symbol_type == SymbolType::Variable
+            || from_fn.name == "init"
+            || from_fn.name.starts_with("$lambda$"))
+        .then_some(from_fn.start_byte)
+        .flatten();
+        // Record bare package values passed as arguments for every Go call form
+        // (including IIFEs, single-arg generic calls parsed as type conversions,
+        // and indexed field/call-result calls). Pass two distinguishes callable
+        // references from other Go values.
+        if let Some(package) = go_module.as_deref() {
+            let mut emit_callback_ref = |raw_arg: Node<'_>| -> Result<()> {
+                let arg = crate::semantics::unparen(raw_arg);
+                if arg.kind() != "identifier" {
+                    return Ok(());
+                }
+                let name = arg.utf8_text(source)?;
+                if non_callable_names.contains(name)
+                    || call_file_index.go_binding_contains(name, arg.start_byte())
+                {
+                    return Ok(());
+                }
+                relations.push(Relation {
+                    from: from_fn
+                        .qualified_name
+                        .as_deref()
+                        .unwrap_or(&from_fn.name)
+                        .to_owned(),
+                    to: name.to_owned(),
+                    to_type_hint: Some("function".into()),
+                    to_qualified_hint: Some(format!("{package}.{name}")),
+                    to_qualified_hint_origin: QualifiedNameOrigin::Package,
+                    relation_type: RelationType::References,
+                    call_signature: special_source.map(|offset| {
+                        Box::new(CallSignature {
+                            go_source_start: Some(offset),
+                            ..Default::default()
+                        })
+                    }),
+                    location: SourceLocation {
+                        file: file_path_str.to_string(),
+                        start_line: arg.start_position().row + 1,
+                        end_line: arg.end_position().row + 1,
+                        start_column: arg.start_position().column,
+                        end_column: arg.end_position().column,
+                    },
+                    language: Some("go".into()),
+                    ..Default::default()
+                });
+                Ok(())
+            };
+            if pending.node.kind() == "type_conversion_expression" {
+                if let Some(operand) = pending.node.child_by_field_name("operand") {
+                    emit_callback_ref(operand)?;
+                }
+            } else if let Some(args) = pending.node.child_by_field_name("arguments") {
+                for arg in args.named_children(&mut args.walk()) {
+                    if arg.kind() != "comment" {
+                        emit_callback_ref(arg)?;
+                    }
+                }
+            }
+        }
+        let is_iife = pending
+            .node
+            .child_by_field_name("function")
+            .map(crate::semantics::unparen)
+            .is_some_and(|head| head.kind() == "func_literal");
+        if is_iife {
+            continue;
+        }
+        let identity_relation_start = relations.len();
         let Some((head, indirect, type_arguments)) =
             calls.head(pending.node, source, &call_file_index)
         else {
@@ -408,7 +553,7 @@ pub fn extract_all_single_pass_in_repo(
             &mut relations,
         );
         imports.annotate(
-            pending.node,
+            head,
             source,
             &call_file_index,
             &mut relations[identity_relation_start..],
@@ -428,19 +573,7 @@ pub fn extract_all_single_pass_in_repo(
             (type_arguments, indirect),
             &call_file_index,
         );
-        for relation in &mut relations[identity_relation_start..] {
-            relation.explicit_generic_arity = signature
-                .type_arguments
-                .as_ref()
-                .and_then(|types| u8::try_from(types.len()).ok());
-            if !indirect && matches!(head.kind(), "identifier" | "type_identifier") {
-                if let (Some(package), Ok(name)) = (go_module.as_deref(), head.utf8_text(source)) {
-                    relation.to_qualified_hint = Some(format!("{package}.{name}"));
-                    relation.to_qualified_hint_origin = QualifiedNameOrigin::Package;
-                }
-            }
-            relation.call_signature = Some(Box::new(signature.clone()));
-        }
+        signature.go_source_start = special_source;
         dispatch.annotate(
             pending.node,
             source,
@@ -448,6 +581,34 @@ pub fn extract_all_single_pass_in_repo(
             &mut signature,
             &mut relations[identity_relation_start..],
         );
+        let rel_slice = &mut relations[identity_relation_start..];
+        let explicit_generic_arity = signature
+            .type_arguments
+            .as_ref()
+            .and_then(|types| u8::try_from(types.len()).ok());
+        let pkg_hint = if !indirect && matches!(head.kind(), "identifier" | "type_identifier") {
+            go_module
+                .as_deref()
+                .and_then(|package| head.utf8_text(source).ok().map(|name| (package, name)))
+        } else {
+            None
+        };
+        if let Some((last, rest)) = rel_slice.split_last_mut() {
+            for relation in rest {
+                relation.explicit_generic_arity = explicit_generic_arity;
+                if let Some((package, name)) = pkg_hint {
+                    relation.to_qualified_hint = Some(format!("{package}.{name}"));
+                    relation.to_qualified_hint_origin = QualifiedNameOrigin::Package;
+                }
+                relation.call_signature = Some(Box::new(signature.clone()));
+            }
+            last.explicit_generic_arity = explicit_generic_arity;
+            if let Some((package, name)) = pkg_hint {
+                last.to_qualified_hint = Some(format!("{package}.{name}"));
+                last.to_qualified_hint_origin = QualifiedNameOrigin::Package;
+            }
+            last.call_signature = Some(Box::new(signature));
+        }
     }
 
     dispatch.emit_hierarchy(file_path, &mut relations);
@@ -472,6 +633,6 @@ pub fn extract_all_single_pass_in_repo(
         &mut result.symbols,
         &mut result.relations,
     );
-    crate::dispatch::finalize_symbols(&mut result.symbols);
+    crate::dispatch::finalize_symbols(&mut result.symbols, file_path, source, root);
     Ok(result)
 }

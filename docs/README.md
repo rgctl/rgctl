@@ -51,6 +51,7 @@ Internals and contribution bars — not the default agent reading path.
 | [Code practices](../PRACTICES.md) | **Normative** rules P1–P15 for hot-path code — used by authors and reviewers |
 | [Review guide](../REVIEW.md) | Review procedure, verdicts, evidence bar, report format |
 | [Language testing guide](language-testing-guide.md) | Where to add language tests, what to assert, Tier 1 matrix |
+| [Runtime reachability proof](proofs/runtime-reachability.md) | Conditional soundness theorem, boundary assumptions, and language conformance obligations |
 | [Feature designs](design/README.md) | Per-capability engineering notes |
 | [Tier 1 language support](tier-1-language-support.md) | Layer A–F bar for Tier 1 languages |
 | [Code structure](Code_structure.md) | Crate layout |

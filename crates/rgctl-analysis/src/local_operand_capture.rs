@@ -58,6 +58,10 @@ impl OperandAnchors {
             .sort_by_key(|(span, id, _)| (span.start, span.end, id.0));
         result
     }
+
+    pub(super) fn has_slot(&self, scoped: &str) -> bool {
+        self.slots.contains_key(scoped)
+    }
 }
 
 impl CfgBuilder<'_> {
@@ -81,9 +85,35 @@ impl CfgBuilder<'_> {
             id
         };
         let slot = LocalSlotId(checked_index(self.cfg.operands.local_slots.len())?);
-        self.cfg.operands.local_slots.push(name);
+        let declared = if self.cfg.operands.language == OperandLanguage::Go {
+            let bare = scoped.split_once('#').map_or(scoped, |(bare, _)| bare);
+            self.scope_frames
+                .iter()
+                .rev()
+                .find_map(|frame| frame.get(bare))
+                .is_some_and(|binding| binding == scoped)
+        } else {
+            false
+        };
+        self.cfg
+            .operands
+            .local_slots
+            .push(LocalSlot::new(name, declared));
         self.operand_anchors.slots.insert(scoped.into(), slot);
         Ok(slot)
+    }
+
+    fn operand_slot_for_raw_name(&mut self, raw_name: OperandNameId) -> Result<LocalSlotId> {
+        // Fast path: resolve against scope frames without allocating a String on slot hit.
+        if let Some(bare) = self.cfg.operands.operand_name(raw_name) {
+            let scoped = self.resolve_local_ref(bare);
+            if let Some(&slot) = self.operand_anchors.slots.get(scoped) {
+                return Ok(slot);
+            }
+            let owned = scoped.to_owned();
+            return self.operand_slot(&owned);
+        }
+        self.operand_slot("")
     }
 
     pub(super) fn capture_formal_write(&mut self, scoped: &str, value: ExpressionId) -> Result<()> {
@@ -114,26 +144,22 @@ impl CfgBuilder<'_> {
             .operand_anchors
             .reads
             .partition_point(|(span, _, _)| span.start < end);
-        let selected: Vec<_> = self.operand_anchors.reads[first..last]
-            .iter()
-            .filter(|(span, _, name)| {
-                span.end <= end
-                    && self
-                        .cfg
-                        .operands
-                        .operand_name(*name)
-                        .is_some_and(|n| used.iter().any(|v| v == n))
-            })
-            .map(|(_, value, name)| {
-                (
-                    *value,
-                    self.resolve_local(self.cfg.operands.operand_name(*name).unwrap_or("")),
-                )
-            })
-            .collect();
+        let selected: smallvec::SmallVec<[(ExpressionId, OperandNameId); 4]> =
+            self.operand_anchors.reads[first..last]
+                .iter()
+                .filter(|(span, _, name)| {
+                    span.end <= end
+                        && self
+                            .cfg
+                            .operands
+                            .operand_name(*name)
+                            .is_some_and(|n| used.iter().any(|v| v == n))
+                })
+                .map(|(_, value, name)| (*value, *name))
+                .collect();
         let statement = self.operand_statement()?;
-        for (value, scoped) in selected {
-            let slot = self.operand_slot(&scoped)?;
+        for (value, raw_name) in selected {
+            let slot = self.operand_slot_for_raw_name(raw_name)?;
             self.cfg.operands.local_uses.push(LocalUseFact {
                 value,
                 slot,
@@ -164,10 +190,9 @@ impl CfgBuilder<'_> {
                 matches!(
                     target.kind(),
                     "identifier" | "simple_identifier" | "variable_name" | "variable"
-                ) && target
-                    .utf8_text(source)
-                    .ok()
-                    .is_some_and(|raw| self.resolve_local(raw.trim_start_matches('$')) == *scoped)
+                ) && target.utf8_text(source).ok().is_some_and(|raw| {
+                    self.resolve_local_ref(raw.trim_start_matches('$')) == scoped.as_str()
+                })
             });
             let candidate = matches.next();
             let value = if matches.next().is_none() {

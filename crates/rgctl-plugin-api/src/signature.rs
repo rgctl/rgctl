@@ -77,6 +77,9 @@ pub struct CallSignature {
     /// None means no explicit type argument list was written.
     pub type_arguments: Option<Vec<TypeEvidence>>,
     pub result_type: Option<TypeEvidence>,
+    /// Source declaration offset for same-named init bodies, literals and variable initializers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_source_start: Option<u32>,
 }
 /// Language-selected rules; no name lookup or receiver inference occurs here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

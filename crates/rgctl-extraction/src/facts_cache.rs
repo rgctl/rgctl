@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex, OnceLock, RwLock};
 pub const FACTS_CACHE_REL: &str = "cache/facts.bin";
 
 const MAGIC: &[u8; 8] = b"RGCTLFCT";
-const FORMAT_VERSION: u32 = 30;
+const FORMAT_VERSION: u32 = 33;
 
 /// Content-addressed key for one cached extraction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -277,17 +277,26 @@ pub fn facts_key_for_path_hash(
     path: &Path,
 ) -> FactsKey {
     let mut key = facts_key_for_hash(plugin, content_hash);
-    if plugin
-        .semantics()
-        .is_some_and(|rules| rules.path_sensitive_facts)
-    {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"rgctl-path-sensitive-facts-v1");
-        hasher.update(&key.manifest_hash);
-        let path_bytes = path.as_os_str().as_encoded_bytes();
-        hasher.update(&(path_bytes.len() as u64).to_le_bytes());
-        hasher.update(path_bytes);
-        key.manifest_hash = *hasher.finalize().as_bytes();
+    if let Some(rules) = plugin.semantics() {
+        if rules.path_sensitive_facts {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"rgctl-path-sensitive-facts-v1");
+            hasher.update(&key.manifest_hash);
+            let path_bytes = path.as_os_str().as_encoded_bytes();
+            hasher.update(&(path_bytes.len() as u64).to_le_bytes());
+            hasher.update(path_bytes);
+            key.manifest_hash = *hasher.finalize().as_bytes();
+        } else if rules.filename_sensitive_facts
+            && let Some(name) = path.file_name()
+        {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"rgctl-filename-sensitive-facts-v1");
+            hasher.update(&key.manifest_hash);
+            let name_bytes = name.as_encoded_bytes();
+            hasher.update(&(name_bytes.len() as u64).to_le_bytes());
+            hasher.update(name_bytes);
+            key.manifest_hash = *hasher.finalize().as_bytes();
+        }
     }
     key
 }

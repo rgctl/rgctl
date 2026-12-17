@@ -1387,6 +1387,7 @@ type CpgMutationsResult = {
 |------------|--------------|
 | `cpg function <Symbol>` | `id`, `name`, `has_l_proc`, … |
 | `cpg calls <Symbol>` | `edges[]` (`direction`, `name`, `id`), `function_id`, `function_name` (no `edges_sample` / `returned`) |
+| `cpg reachability --from <UUID> --to <UUID>` | `schema_version: 1`, `from`, `to`, `assessment` |
 | `cpg flows …` | `steps[]`, `lines[]`, `direction`, `variable`, `schema_version` |
 | `cpg export` | writes a **file** (`--export-format` / `--export-output`); `-f json` emits `{"schema_version": 1, "output": ...}` |
 
@@ -1396,6 +1397,14 @@ rgctl -r "$REPO" -f json cpg mutations --type ShoppingCart --exclude-ctors \
   | jq '.mutations | length'
 rgctl -r "$REPO" -f json cpg calls priceShoppingCart | jq '.edges[:10]'
 ```
+
+`cpg reachability` uses symbol IDs returned by `find`. Run
+`discover --with-cfg` to build the graph and CFG/PDG archive for the current
+revision. The CLI returns `candidate` when the indexed graph contains a possible
+invocation path. It returns `unknown` when the graph has no candidate path, an
+endpoint is absent, or the archive is missing or stale. An `excluded` assessment
+requires complete invocation coverage from a provider. The CLI currently uses
+indexed edges, which can establish candidates.
 
 ---
 

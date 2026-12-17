@@ -129,7 +129,7 @@ fn shadowed_slot_does_not_replace_outer_formal() {
         cfg.operands
             .local_slots
             .iter()
-            .any(|&name| cfg.operands.operand_name(name) == Some("value#1"))
+            .any(|&slot| cfg.operands.operand_name(slot.name_id()) == Some("value#1"))
     );
 }
 #[test]
@@ -265,7 +265,7 @@ fn go_rhs_names_are_reads_and_mixed_short_declarations_reuse_existing_slots() {
         !cfg.operands
             .local_slots
             .iter()
-            .any(|&n| cfg.operands.operand_name(n) == Some("value#1"))
+            .any(|&slot| cfg.operands.operand_name(slot.name_id()) == Some("value#1"))
     );
     let receiver = cfg.operands.calls.iter().find_map(|c| c.receiver).unwrap();
     assert!(!reaches(&flow, cfg.operands.formals[0].value, receiver));

@@ -64,7 +64,7 @@ cargo test --release --test scale_perf cold_profile_gates -- --ignored --nocaptu
 | Gate | Corpus | Discover flags | Baseline (wall, +10%) |
 |------|--------|----------------|------------------------|
 | `linux_cold_discover_within_baseline` | `example/linux` | default | **48 s** (2026-11-17; ~40.9 s wall, ~7.4 GB peak footprint) |
-| `metasfresh_cold_discover_within_baseline` | `example/metasfresh-4.9.8b` | `--full` | **38 s** (2026-11-17; process elapsed ~32.3–35.7 s across all 3 passes) |
+| `metasfresh_cold_discover_within_baseline` | `example/metasfresh-4.9.8b` | `--full` | **48 s** (2026-12-10; 47.1 s median process elapsed on main) |
 | `kafka_cold_discover_within_baseline` | `example/kafka` | default | env `RGCTL_KAFKA_COLD_BASELINE_SECS` (default **9.5 s**; 2026-11-17 ~8.7 s) |
 | `k8s_website_markdown_cold_discover_within_baseline` | `example/k8s-website` | `-l markdown` | **9 s** (2026-10-21; ~7.7 s) |
 | `ecommerce_java_inheritance_cold_discover_within_baseline` | `rgctl-tests/ecommerce-java` | default | **0.36 s** wall; **0.013 s** `index_graph_build` |
@@ -184,14 +184,18 @@ Top default stages (% of wall): `index_extract` **~15.3 s** (37%), `extract_pass
 
 ### metasfresh (`example/metasfresh-4.9.8b`) — `--full`
 
-| Metric | Value |
-|--------|-------|
-| Wall (3-stage process elapsed) | **~32.3–35.7 s** (`9.0–9.7 s` basic + `13.5–14.0 s` deep + `9.6–11.9 s` `semantic_index`) |
-| **Gate baseline** | **38 s** (pass ≤ 41.8 s; gate times process elapsed) |
-| Peak RSS / memory footprint | **~3.5 GB** RSS / **2.55 GiB** footprint |
-| Nodes / functions | 325,539 / 140,509 |
+The fetch script pins Metasfresh to [`df7432bf03e60577bbfa2356c251c540437104a8`](https://github.com/metasfresh/metasfresh/commit/df7432bf03e60577bbfa2356c251c540437104a8).
+For an existing checkout, use that revision when running the gate. The fetch script preserves existing checkouts.
 
-Deep-pass hotspots: harmonic centrality **~6.6 s**, `save_dashboard` **~2.5 s**, `cold_open` **~2.4 s**, `cfg_total` **~2.0 s** (`cfg_archive` **~0.01 s**; bodiless interface/abstract declarations skipped before AST parse).
+| rgctl ref | Cold wall median (3 runs) | Nodes | Edges |
+|---|---:|---:|---:|
+| [v0.4.31 release commit](https://github.com/rgctl/rgctl/commit/72ebcdc9ad000dd5f94914cc0c13da61d73413b8) | 62.5 s | 976,943 | 3,088,828 |
+| [`main` at `f9f88620`](https://github.com/rgctl/rgctl/commit/f9f886207ec0bf315d3532abfb2a462c721deb51) | 47.1 s | 1,004,553 | 3,500,368 |
+| [#296](https://github.com/rgctl/rgctl/pull/296) at `70979c0e` | 46.2 s | 1,004,553 | 3,500,368 |
+
+The 2026-12-10 baseline is **48 s** (pass ≤ 52.8 s), rounded up from the paired `main` measurements on an Apple M4 Pro with 48 GB of RAM. On `main`, the deep pass took 22.9 s median, including 10.0 s in harmonic centrality and 6.2 s in CFG/PDG. Median peak RSS was 7.33 GiB on `main` and 8.11 GiB on #296.
+
+The previous 38 s baseline covered a graph with 325,539 nodes. The release from [#282](https://github.com/rgctl/rgctl/pull/282) already exceeded its 41.8 s limit on the pinned corpus. That release ran in a separate timing batch. [#273](https://github.com/rgctl/rgctl/pull/273) subsequently expanded Java call and initialization modeling. The measured graph added 297,882 `Calls` edges between the release and `main`, and the `main` and #296 graph digests matched.
 
 ### Rust (`example/rust`) — `-l rust`
 

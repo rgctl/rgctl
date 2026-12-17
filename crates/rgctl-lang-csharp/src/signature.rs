@@ -524,7 +524,7 @@ impl Index {
         let signature = CallSignature {
             arguments,
             type_arguments,
-            result_type: None,
+            ..Default::default()
         };
         for relation in relations
             .iter_mut()

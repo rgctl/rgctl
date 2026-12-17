@@ -10,7 +10,7 @@ pub enum DispatchPolicy {
     RubyModules,
     RustInherentOverTrait,
     RightmostMixins,
-    GoPromotion,
+    EmbeddingPromotion,
 }
 impl DispatchPolicy {
     pub const fn as_str(self) -> &'static str {
@@ -21,7 +21,7 @@ impl DispatchPolicy {
             Self::RubyModules => "ruby_modules",
             Self::RustInherentOverTrait => "rust_inherent_over_trait",
             Self::RightmostMixins => "rightmost_mixins",
-            Self::GoPromotion => "go_promotion",
+            Self::EmbeddingPromotion => "go_promotion",
         }
     }
     pub fn parse(value: &str) -> Option<Self> {
@@ -32,7 +32,7 @@ impl DispatchPolicy {
             "ruby_modules" => Self::RubyModules,
             "rust_inherent_over_trait" => Self::RustInherentOverTrait,
             "rightmost_mixins" => Self::RightmostMixins,
-            "go_promotion" => Self::GoPromotion,
+            "go_promotion" => Self::EmbeddingPromotion,
             _ => return None,
         })
     }

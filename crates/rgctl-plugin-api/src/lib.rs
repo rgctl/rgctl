@@ -25,7 +25,10 @@ pub use parser_pool::{
     parse_with_pool, set_capture_last_tree, take_last_parsed_tree, with_thread_local_parser,
 };
 pub use scope_stack::{ScopeComplexity, ScopeFrame, ScopeKind, ScopeStack};
-pub use semantics::{BindingObserver, CallNamespace, LanguageSemantics, no_additional_bindings};
+pub use semantics::{
+    BindingObserver, CallNamespace, DeferredBinding, DeferredBindingPolicy, LanguageSemantics,
+    no_additional_bindings,
+};
 pub use signature::*;
 pub use single_pass::{
     COMPLEXITY_META_KEY, SinglePassCtx, ast_coverage_track_enabled, attach_complexity,
@@ -207,6 +210,14 @@ pub struct Symbol {
     /// Source type role when the storage node kind is less specific (e.g. mixin).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch_kind: Option<DispatchTypeKind>,
+    /// This Go variable owns an executable package initializer.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub package_initializer: bool,
+    /// Source build constraint shared by Go declarations compiled together.
+    /// Lives on `Symbol` (dropped after Pass-1) rather than `CallableSignature`
+    /// so non-Go signature tables avoid +16B/callable RSS bloat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_build_constraint: Option<Box<str>>,
 
     /// Exact declaring type when the callable QName encodes a trait/interface role.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -407,6 +418,8 @@ impl Default for Symbol {
             callable_signature: None,
             override_capability: None,
             dispatch_kind: None,
+            package_initializer: false,
+            go_build_constraint: None,
             dispatch_owner: None,
             extension_receiver_type: None,
             extension_scope: None,
@@ -594,6 +607,10 @@ pub struct ImportBinding {
     /// An explicit show filter exists, even when its intersection is empty.
     #[serde(default)]
     pub has_show: bool,
+    /// The import syntax declared an explicit local alias (e.g. Go `alias "pkg"`).
+    /// Zero extra bytes in struct layout (fits in trailing bool padding).
+    #[serde(default)]
+    pub aliased: bool,
     /// Explicit namespace-prefix member filters.
     pub show: Vec<Box<str>>,
     pub hide: Vec<Box<str>>,
@@ -1061,6 +1078,11 @@ pub trait LanguagePlugin: Send + Sync {
 
     /// Executable language-owned ownership and binding rules.
     fn semantics(&self) -> Option<&'static LanguageSemantics> {
+        None
+    }
+
+    /// Language-owned rules for authoritative bindings in source-free snapshots.
+    fn deferred_binding_policy(&self) -> Option<DeferredBindingPolicy> {
         None
     }
 

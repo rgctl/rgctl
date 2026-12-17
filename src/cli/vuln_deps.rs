@@ -1016,6 +1016,9 @@ fn parked_call_matches_osv_method(
     pkg_prefixes: &[String],
     file_imports: &[(String, String)],
 ) -> bool {
+    if rec.binding.requires_source() {
+        return false;
+    }
     let sep = if osv_method.contains("::") {
         "::"
     } else if osv_method.contains('\\') {

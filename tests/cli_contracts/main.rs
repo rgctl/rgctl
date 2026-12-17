@@ -67,6 +67,7 @@ mod pr_check_integration;
 mod profile_stage_accounting;
 mod puppet_cfg_analysis;
 mod python_langfeatures;
+mod reachability_lifecycle;
 mod review_paths_integration;
 mod rgctl_no_daemon;
 mod ruby_cfg_analysis;

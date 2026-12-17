@@ -181,7 +181,7 @@ pub fn run(ctx: &CliContext, args: DiscoverArgs) -> Result<()> {
                 )
             });
         if field_mode_ready
-            && rgctl_extraction::callable_resolution::semantics_current(Path::new(&path))
+            && rgctl_extraction::callable_resolution::semantics_version_current(Path::new(&path))
         {
             return run_files_update(ctx, &path, files.clone(), &args);
         }

@@ -3,8 +3,9 @@ use rgctl_plugin_api::{CallNamespace, LanguageSemantics, no_additional_bindings}
 pub(crate) static SEMANTICS: LanguageSemantics = {
     let mut rules =
         LanguageSemantics::new("go", CallNamespace::Values, true, no_additional_bindings);
-    rules.version = 5;
-    rules.dispatch_policy = rgctl_plugin_api::DispatchPolicy::GoPromotion;
+    rules.version = 11;
+    rules.filename_sensitive_facts = true;
+    rules.dispatch_policy = rgctl_plugin_api::DispatchPolicy::EmbeddingPromotion;
     rules.signature_matcher = Some(|declaration, call| {
         rgctl_plugin_api::match_call(rgctl_plugin_api::SignatureDialect::Go, declaration, call)
     });
@@ -17,47 +18,43 @@ use tree_sitter::Node;
 /// File-local package aliases, preserving ambiguity instead of selecting a winner.
 pub(crate) struct Imports<'a> {
     index: ImportCallIndex<'a>,
+    // A package's default name is declared in another file. Keep a source
+    // anchor for selectors whose qualifier is unknown at per-file extraction.
+    default_import: Option<u32>,
 }
 impl<'a> Imports<'a> {
     pub(crate) fn new(symbols: &'a [Symbol]) -> Self {
         Self {
             index: ImportCallIndex::new(symbols),
+            default_import: symbols.iter().find_map(|s| {
+                let binding = s.import_binding.as_ref()?;
+                if binding.aliased {
+                    return None;
+                }
+                s.start_byte
+            }),
         }
     }
 
     pub(crate) fn annotate(
         &self,
-        call: Node<'_>,
+        function: Node<'_>,
         source: &[u8],
         index: &CallFileIndex<'_>,
         relations: &mut [Relation],
     ) {
-        let Some(mut function) = call.child_by_field_name("function") else {
+        // The grammar represents an instantiated call with one value argument
+        // as a conversion of a qualified type. The admitted package declaration
+        // determines whether the selector names a callable or a conversion.
+        let (receiver, member) = match function.kind() {
+            "selector_expression" => ("operand", "field"),
+            "qualified_type" => ("package", "name"),
+            _ => return,
+        };
+        let Some(operand) = function.child_by_field_name(receiver) else {
             return;
         };
-        // Instantiated package functions retain their selector before type arguments.
-        for _ in 0..32 {
-            if !matches!(
-                function.kind(),
-                "index_expression" | "type_instantiation_expression" | "parenthesized_expression"
-            ) {
-                break;
-            }
-            let Some(inner) = function
-                .child_by_field_name("operand")
-                .or_else(|| function.named_child(0))
-            else {
-                return;
-            };
-            function = inner;
-        }
-        if function.kind() != "selector_expression" {
-            return;
-        }
-        let Some(operand) = function.child_by_field_name("operand") else {
-            return;
-        };
-        if operand.kind() != "identifier" {
+        if !matches!(operand.kind(), "identifier" | "package_identifier") {
             return;
         }
         let Ok(local) = operand.utf8_text(source) else {
@@ -67,7 +64,7 @@ impl<'a> Imports<'a> {
             return;
         }
         let Some(member) = function
-            .child_by_field_name("field")
+            .child_by_field_name(member)
             .and_then(|field| field.utf8_text(source).ok())
         else {
             return;
@@ -75,12 +72,41 @@ impl<'a> Imports<'a> {
         let Ok(at) = u32::try_from(function.start_byte()) else {
             return;
         };
-        let Some(binding) = self.index.select(local, Some(member), at) else {
+        let binding = self.index.select(local, Some(member), at).or_else(|| {
+            if !member.starts_with(char::is_uppercase) {
+                return None;
+            }
+            Some(rgctl_plugin_api::ImportCall {
+                binding_start: self.default_import?,
+                local: local.into(),
+                member: Some(member.into()),
+                unresolved: false,
+            })
+        });
+        let Some(mut binding) = binding else {
             return;
         };
-        for relation in relations {
+        // Two imports can share a path suffix while their declared names differ.
+        // Pass two resolves the actual qualifier in this file's imports.
+        if self.default_import.is_some() {
+            binding.unresolved = false;
+        }
+        let mut binding = Some(binding);
+        let mut last_idx = None;
+        for (i, relation) in relations.iter().enumerate() {
             if !relation.indirect_call {
-                relation.import_call = Some(Box::new(binding.clone()));
+                last_idx = Some(i);
+            }
+        }
+        if let Some(last) = last_idx {
+            for (i, relation) in relations.iter_mut().enumerate() {
+                if !relation.indirect_call {
+                    if i == last {
+                        relation.import_call = binding.take().map(Box::new);
+                    } else if let Some(b) = binding.as_ref() {
+                        relation.import_call = Some(Box::new(b.clone()));
+                    }
+                }
             }
         }
     }
@@ -90,21 +116,44 @@ use rgctl_plugin_api::{
     CallSignature, CallableSignature, GoBindingRole, SignatureArgument, SignatureParameter,
     SignatureTypeParameter, TypeEvidence,
 };
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 pub(crate) fn callable_signature(
     node: Node<'_>,
     source: &[u8],
     symbol: &Symbol,
 ) -> CallableSignature {
-    let owner = format!(
-        "{}\u{1f}{}\u{1f}{}",
-        symbol.location.file,
-        symbol.qualified_name.as_deref().unwrap_or(&symbol.name),
-        symbol.identity_discriminator_str().unwrap_or("")
-    );
+    let mut owner_cache: Option<Box<str>> = None;
+    let mut owner_str = || -> Box<str> {
+        owner_cache
+            .get_or_insert_with(|| {
+                format!(
+                    "{}\u{1f}{}\u{1f}{}",
+                    symbol.location.file,
+                    symbol.qualified_name.as_deref().unwrap_or(&symbol.name),
+                    symbol.identity_discriminator_str().unwrap_or("")
+                )
+                .into_boxed_str()
+            })
+            .clone()
+    };
     let mut signature = CallableSignature::default();
-    if let Some(parameters) = node.child_by_field_name("type_parameters") {
+    let interface_parameters = (node.kind() == "method_elem")
+        .then(|| {
+            node.parent()?
+                .parent()?
+                .child_by_field_name("type_parameters")
+        })
+        .flatten();
+    if let Some(parameters) = node
+        .child_by_field_name("type_parameters")
+        .or(interface_parameters)
+    {
+        let scope = if interface_parameters.is_some() {
+            &mut signature.owner_type_parameters
+        } else {
+            &mut signature.type_parameters
+        };
         for declaration in parameters.named_children(&mut parameters.walk()) {
             let bounds = declaration
                 .child_by_field_name("type")
@@ -113,9 +162,9 @@ pub(crate) fn callable_signature(
                 .unwrap_or_default();
             for name in declaration.children_by_field_name("name", &mut declaration.walk()) {
                 if let Ok(name) = name.utf8_text(source) {
-                    signature.type_parameters.push(SignatureTypeParameter {
+                    scope.push(SignatureTypeParameter {
                         name: name.into(),
-                        owner: owner.clone().into(),
+                        owner: owner_str(),
                         bounds: bounds.clone(),
                     });
                 }
@@ -139,7 +188,7 @@ pub(crate) fn callable_signature(
                             .owner_type_parameters
                             .push(SignatureTypeParameter {
                                 name: name.into(),
-                                owner: owner.clone().into(),
+                                owner: owner_str(),
                                 bounds: Vec::new(),
                             });
                     }
@@ -147,8 +196,14 @@ pub(crate) fn callable_signature(
             }
         }
     }
-    let mut scope = signature.owner_type_parameters.clone();
-    scope.extend(signature.type_parameters.iter().cloned());
+    let scope: Vec<SignatureTypeParameter> =
+        if signature.owner_type_parameters.is_empty() && signature.type_parameters.is_empty() {
+            Vec::new()
+        } else {
+            let mut s = signature.owner_type_parameters.clone();
+            s.extend(signature.type_parameters.iter().cloned());
+            s
+        };
     if let Some(parameters) = node.child_by_field_name("parameters") {
         for parameter in parameters.named_children(&mut parameters.walk()) {
             if !matches!(
@@ -187,42 +242,32 @@ pub(crate) fn callable_signature(
     signature
 }
 
+pub(crate) fn unparen(mut node: Node<'_>) -> Node<'_> {
+    for _ in 0..2048 {
+        if node.kind() != "parenthesized_expression" {
+            break;
+        }
+        let Some(inner) = node
+            .named_children(&mut node.walk())
+            .find(|child| child.kind() != "comment")
+        else {
+            break;
+        };
+        node = inner;
+    }
+    node
+}
+
 pub(crate) struct Calls<'a> {
-    generic: HashMap<&'a str, Option<&'a Symbol>>,
-    parameters: HashMap<(usize, &'a str), &'a TypeEvidence>,
-    bodies: HashMap<usize, usize>,
+    generic: FxHashMap<&'a str, Option<&'a Symbol>>,
+    parameters: FxHashMap<(usize, &'a str), &'a TypeEvidence>,
+    bodies: FxHashMap<usize, usize>,
 }
 impl<'a> Calls<'a> {
-    pub(crate) fn new(symbols: &'a [Symbol], root: Node<'_>) -> Self {
-        let by_start: HashMap<_, _> = symbols
-            .iter()
-            .enumerate()
-            .filter_map(|(i, s)| s.start_byte.map(|start| (start as usize, i)))
-            .collect();
-        let mut bodies = HashMap::new();
-        let mut pending = vec![(root, 0usize)];
-        while let Some((node, depth)) = pending.pop() {
-            if depth >= 2048 {
-                continue;
-            }
-            if matches!(
-                node.kind(),
-                "function_declaration" | "method_declaration" | "func_literal"
-            ) {
-                if let (Some(index), Some(body)) = (
-                    by_start.get(&node.start_byte()),
-                    node.child_by_field_name("body"),
-                ) {
-                    bodies.insert(*index, body.start_byte());
-                }
-            }
-            pending.extend(
-                node.named_children(&mut node.walk())
-                    .map(|child| (child, depth + 1)),
-            );
-        }
-        let mut generic = HashMap::new();
-        let mut parameters = HashMap::new();
+    pub(crate) fn new(symbols: &'a [Symbol], bodies: FxHashMap<usize, usize>) -> Self {
+        let mut generic = FxHashMap::default();
+        let mut parameters = FxHashMap::default();
+        parameters.reserve(symbols.len());
         for (index, symbol) in symbols.iter().enumerate() {
             let Some(signature) = &symbol.callable_signature else {
                 continue;
@@ -253,11 +298,11 @@ impl<'a> Calls<'a> {
         index: &CallFileIndex<'_>,
     ) -> Option<(Node<'tree>, bool, Option<Node<'tree>>)> {
         let conversion = call.kind() == "type_conversion_expression";
-        let function = if conversion {
+        let function = unparen(if conversion {
             call.child_by_field_name("type")?
         } else {
             call.child_by_field_name("function")?
-        };
+        });
         let (head, arguments, indexed) = match function.kind() {
             "generic_type" if conversion => (
                 function.child_by_field_name("type")?,
@@ -269,6 +314,14 @@ impl<'a> Calls<'a> {
                 function.child_by_field_name("index"),
                 true,
             ),
+            "call_expression" if !conversion => {
+                // Preserve the outer invocation as a value call. The inner call
+                // is visited independently with its own arguments and source site.
+                return Some((function.child_by_field_name("function")?, true, None));
+            }
+            "unary_expression" if !conversion => {
+                return Some((function.child_by_field_name("operand")?, true, None));
+            }
             _ if conversion => return None, // An actual named type conversion is not a function call.
             _ => (function, call.child_by_field_name("type_arguments"), false),
         };
@@ -279,11 +332,21 @@ impl<'a> Calls<'a> {
                 Some(GoBindingRole::Type | GoBindingRole::Ambiguous) => return None,
                 None => {}
             }
-            if indexed && !self.generic.get(name).is_some_and(Option::is_some) {
+            if indexed && self.generic.get(name).is_some_and(Option::is_none) {
                 return None;
             }
         } else if indexed {
-            return None;
+            let receiver = match head.kind() {
+                "qualified_type" => head.child_by_field_name("package")?,
+                "selector_expression" => head.child_by_field_name("operand")?,
+                _ => return None,
+            };
+            if !matches!(receiver.kind(), "identifier" | "package_identifier")
+                || index
+                    .go_binding_contains(receiver.utf8_text(source).ok()?, receiver.start_byte())
+            {
+                return None;
+            }
         }
         Some((head, false, arguments))
     }
@@ -314,7 +377,9 @@ impl<'a> Calls<'a> {
                     self.parameters.get(&(owner, name)).map(|ty| (*ty).clone())
                 }
                 "parenthesized_expression" => {
-                    node = node.named_child(0)?;
+                    node = node
+                        .named_children(&mut node.walk())
+                        .find(|child| child.kind() != "comment")?;
                     continue;
                 }
                 _ => None,
@@ -334,17 +399,17 @@ impl<'a> Calls<'a> {
     ) -> CallSignature {
         let (arguments, indirect) = head;
         let mut signature = CallSignature::default();
-        let scope = declaration
-            .callable_signature
-            .as_deref()
-            .map(|sig| {
-                let mut scope = sig.owner_type_parameters.clone();
-                scope.extend(sig.type_parameters.iter().cloned());
-                scope
-            })
-            .unwrap_or_default();
         if !indirect {
             if let Some(arguments) = arguments {
+                let scope = declaration
+                    .callable_signature
+                    .as_deref()
+                    .map(|sig| {
+                        let mut scope = sig.owner_type_parameters.clone();
+                        scope.extend(sig.type_parameters.iter().cloned());
+                        scope
+                    })
+                    .unwrap_or_default();
                 signature.type_arguments = Some(if arguments.kind() == "type_arguments" {
                     arguments
                         .named_children(&mut arguments.walk())

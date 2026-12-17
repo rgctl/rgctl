@@ -148,7 +148,7 @@ func Forward[U any](value U) U { return Identity(value) }
         ("StringUse", "Identity[string](\"x\")", Some(1)),
         ("Forward", "Identity(value)", None),
     ] {
-        prove_generic_site(
+        assert_call_site(
             &built,
             "generic.go",
             source,
@@ -220,9 +220,8 @@ func (WrongReturn) Read(value int) string { return "" }
 
 #[test]
 fn if_initializer_shadowing_ends_after_the_if_statement() {
-    let (nodes, edges) = graph(&[(
-        "shadow.go",
-        r#"package demo
+    let file = "shadow.go";
+    let source = r#"package demo
 func helper() {}
 func Shadowed(callback func()) {
     if helper := callback; helper != nil { helper() }
@@ -231,11 +230,29 @@ func Restored(callback func()) {
     if helper := callback; helper != nil { helper() }
     helper()
 }
-"#,
-    )]);
-    let helper = function(&nodes, "helper", None);
-    exact_calls(&edges, function(&nodes, "Shadowed", None), &[]);
-    exact_calls(&edges, function(&nodes, "Restored", None), &[helper]);
+"#;
+    let graph = graph_with_facts(&[(file, source)]);
+    let helper = function(&graph.nodes, "helper", None);
+    let restored = function(&graph.nodes, "Restored", None);
+    for name in ["Shadowed", "Restored"] {
+        let marker = format!(
+            "func {name}(callback func()) {{\n    if helper := callback; helper != nil {{ helper() }}"
+        );
+        assert_call_site(
+            &graph,
+            file,
+            source,
+            (&marker, "helper()", true, None),
+            (function(&graph.nodes, name, None), &[helper]),
+        );
+    }
+    assert_call_site(
+        &graph,
+        file,
+        source,
+        ("    helper()\n}", "helper()", false, None),
+        (restored, &[helper]),
+    );
 }
 
 #[test]
@@ -526,7 +543,7 @@ fn package_import_aliases_are_file_local_even_inside_one_consumer_package() {
 }
 
 // Public native facts identify each invocation before GraphBuilder resolves it.
-fn prove_generic_site(
+fn assert_call_site(
     graph: &AcceptanceGraph,
     file: &str,
     source: &str,
@@ -543,7 +560,7 @@ fn prove_generic_site(
     assert_eq!(
         facts.len(),
         1,
-        "missing or duplicate native generic/index call at {marker}: {facts:#?}"
+        "missing or duplicate native call at {marker}: {facts:#?}"
     );
     assert_eq!(
         facts[0].from,
@@ -561,8 +578,13 @@ fn prove_generic_site(
         facts[0].explicit_generic_arity, arity,
         "written type arguments at {marker}: {facts:#?}"
     );
-    let (_, edges) = graph_from_call_sites(graph, file, &[at]);
-    exact_calls(&edges, caller, targets);
+    let (_nodes, edges) = graph_from_call_sites(graph, file, &[at]);
+    if !indirect {
+        exact_calls(&edges, caller, targets);
+        return;
+    }
+
+    exact_calls(&edges, caller, &[]);
 }
 
 #[test]
@@ -620,7 +642,7 @@ func Both() string {
             None,
         ),
     ] {
-        prove_generic_site(
+        assert_call_site(
             &graph,
             "pair.go",
             source,
@@ -648,24 +670,24 @@ func Inferred() int { return Identity(3) }
     let nodes = &graph.nodes;
     let identity = function(nodes, "Identity", None);
     let indexed = function(nodes, "Indexed", None);
-    prove_generic_site(
+    assert_call_site(
         &graph,
         "indexed.go",
         source,
         ("return Identity[0](1)", "Identity[0](1)", true, None),
-        (indexed, &[]),
+        (indexed, &[identity]),
     );
     // The index spelling is also a built-in type name, but both identifiers
     // here denote parameter values, so syntax alone cannot prove instantiation.
     let identifier_indexed = function(nodes, "IndexedIdentifier", None);
-    prove_generic_site(
+    assert_call_site(
         &graph,
         "indexed.go",
         source,
         ("return Identity[int](1)", "Identity[int](1)", true, None),
-        (identifier_indexed, &[]),
+        (identifier_indexed, &[identity]),
     );
-    prove_generic_site(
+    assert_call_site(
         &graph,
         "indexed.go",
         source,
@@ -677,7 +699,7 @@ func Inferred() int { return Identity(3) }
         ),
         (function(nodes, "Direct", None), &[identity]),
     );
-    prove_generic_site(
+    assert_call_site(
         &graph,
         "indexed.go",
         source,
@@ -1388,5 +1410,109 @@ func Free() error { return Close() }
         assert_ne!(imported.id, local.id);
         exact_calls(&edges, function(&nodes, "Qualified", None), &[imported]);
         exact_calls(&edges, function(&nodes, "Free", None), &[local]);
+    }
+
+    #[test]
+    fn empty_go_interface_does_not_materialize_cartesian_implements_edges() {
+        let source = r#"package demo
+type Marker interface{}
+type Closer interface { Close() error }
+type A struct{}
+type B struct{}
+type Worker struct{}
+func (Worker) Close() error { return nil }
+"#;
+        let built = graph_with_facts(&[("demo.go", source)]);
+        let marker = named(&built.nodes, "Marker");
+        let closer = named(&built.nodes, "Closer");
+        let worker = named(&built.nodes, "Worker");
+        let marker_impls: Vec<_> = built
+            .edges
+            .iter()
+            .filter(|e| e.edge_type == EdgeType::Implements && e.to == marker.id)
+            .collect();
+        assert!(
+            marker_impls.is_empty(),
+            "empty Marker interface must not materialize O(|empty| x |concrete|) Implements edges: {marker_impls:?}"
+        );
+        assert!(
+            built
+                .edges
+                .iter()
+                .any(|e| e.edge_type == EdgeType::Implements
+                    && e.from == worker.id
+                    && e.to == closer.id),
+            "non-empty Closer interface must retain Implements edge from Worker"
+        );
+    }
+
+    #[test]
+    fn callback_references_preserved_for_iife_generic_and_indexed_calls() {
+        let source = r#"package demo
+type Holder struct { handlers []func(func()) }
+func target() {}
+func Run[T any](v T) {}
+func viaIife() { func(cb func()) { cb() }(target) }
+func viaGeneric() { Run[func()](target) }
+func viaIndexed(h Holder) { h.handlers[0](target) }
+"#;
+        let built = graph_with_facts(&[("callbacks.go", source)]);
+        let target = function(&built.nodes, "target", None);
+        for caller_name in ["viaIife", "viaGeneric", "viaIndexed"] {
+            let caller = function(&built.nodes, caller_name, None);
+            assert!(
+                built.edges.iter().any(|e| e.edge_type == EdgeType::References
+                    && e.from == caller.id
+                    && e.to == target.id),
+                "{caller_name} must emit References edge to target"
+            );
+        }
+    }
+
+    #[test]
+    fn promoted_callable_struct_field_is_indirect_call() {
+        let source = r#"package demo
+type Inner struct { cb func() }
+type Outer struct { Inner }
+func cb() {}
+func run(o Outer) { o.cb() }
+"#;
+        let built = graph_with_facts(&[("promoted_field.go", source)]);
+        let run = function(&built.nodes, "run", None);
+        let calls: Vec<_> = built
+            .edges
+            .iter()
+            .filter(|e| e.edge_type == EdgeType::Calls && e.from == run.id)
+            .collect();
+        assert!(
+            calls.is_empty(),
+            "promoted callable struct field o.cb() must be treated as indirect, not a direct Calls edge: {calls:?}"
+        );
+    }
+
+    #[test]
+    fn comment_nodes_in_go_types_and_parens_do_not_break_extraction() {
+        let source = r#"package demo
+type Svc interface {
+    Send(struct /* c */ { x int }, chan /* c */ <- int, (/* c */ int))
+}
+type Impl struct{}
+func (Impl) Send(struct { x int }, chan<- int, int) {}
+func target() {}
+func caller() { (/* c */ target)() }
+"#;
+        let built = graph_with_facts(&[("comments.go", source)]);
+        let caller = function(&built.nodes, "caller", None);
+        let target = function(&built.nodes, "target", None);
+        exact_calls(&built.edges, caller, &[target]);
+        let svc = named(&built.nodes, "Svc");
+        let imp = named(&built.nodes, "Impl");
+        assert!(
+            built
+                .edges
+                .iter()
+                .any(|e| e.edge_type == EdgeType::Implements && e.from == imp.id && e.to == svc.id),
+            "Impl must structurally implement Svc despite inline comments in struct/chan/paren types"
+        );
     }
 }

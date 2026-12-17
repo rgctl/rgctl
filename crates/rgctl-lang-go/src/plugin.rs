@@ -85,19 +85,23 @@ impl GoPlugin {
             message: "Function missing name".to_string(),
         })?;
 
+        let bare_receiver = receiver_type.as_deref().map(|rt| {
+            rt.trim_start_matches('*')
+                .split('[')
+                .next()
+                .unwrap_or(rt)
+                .trim()
+        });
         let (qualified_name, metadata) =
             if let Some(type_name) = self.constructor_type_name(&name, return_type.as_deref()) {
                 (
                     Some(format!("{type_name}.<init>")),
                     serde_json::json!({
-                        "language": "go",
                         "is_constructor": true
                     }),
                 )
-            } else if let Some(rt) = receiver_type.as_ref() {
-                let bare = rt.trim_start_matches('*').to_string();
+            } else if let Some(bare) = bare_receiver {
                 let mut meta = serde_json::json!({
-                    "language": "go",
                     "receiver_type": bare,
                 });
                 if let Some(rn) = &receiver_name {
@@ -105,12 +109,13 @@ impl GoPlugin {
                 }
                 (Some(format!("{bare}.{name}")), meta)
             } else {
-                (None, serde_json::json!({ "language": "go" }))
+                (None, serde_json::Value::Null)
             };
 
         let mut symbol = Symbol {
             name: name.clone(),
             symbol_type: SymbolType::Function,
+            language: Some(std::borrow::Cow::Borrowed("go")),
             qualified_name,
             location: SourceLocation {
                 file: file_path.to_string(),
@@ -149,8 +154,8 @@ impl GoPlugin {
         symbol.callable_signature = Some(Box::new(crate::semantics::callable_signature(
             node, source, &symbol,
         )));
-        if let Some(receiver) = receiver_type.as_deref() {
-            symbol.dispatch_owner = Some(receiver.trim_start_matches('*').into());
+        if let Some(bare) = bare_receiver {
+            symbol.dispatch_owner = Some(bare.into());
             symbol.override_identity = Some(crate::dispatch::contract(node, source).into());
         }
 
@@ -283,6 +288,7 @@ impl GoPlugin {
         let mut symbol = Symbol {
             name: name.clone(),
             symbol_type: SymbolType::Struct,
+            language: Some(std::borrow::Cow::Borrowed("go")),
             qualified_name: None,
             location: SourceLocation {
                 file: file_path.to_string(),
@@ -297,7 +303,7 @@ impl GoPlugin {
             fields,
             modifiers: vec![],
             documentation: None,
-            metadata: serde_json::json!({}),
+            metadata: serde_json::Value::Null,
             ..Default::default()
         };
         rgctl_plugin_helpers::record_symbol_spans(&mut symbol, node, name_node);
@@ -405,9 +411,34 @@ impl GoPlugin {
             message: "Interface missing name".to_string(),
         })?;
 
+        // Only an empty basic interface is universal. Constraint terms and unresolved
+        // embeddings must not turn into conformance facts for every concrete type.
+        let empty_contract = node.child_by_field_name("type").and_then(|body| {
+            let mut count = 0;
+            for elem in body
+                .named_children(&mut body.walk())
+                .filter(|e| e.kind() != "comment")
+            {
+                let text = elem.utf8_text(source).ok()?.trim();
+                if text == "any" {
+                    continue;
+                }
+                if !matches!(elem.kind(), "type_elem" | "type_identifier")
+                    || !text
+                        .chars()
+                        .all(|c| c == '_' || c == '.' || c.is_alphanumeric())
+                {
+                    return None;
+                }
+                count += 1;
+            }
+            Some(format!("0goBasicEmbeds_{count}").into_boxed_str())
+        });
         let mut symbol = Symbol {
             name: name.clone(),
             symbol_type: SymbolType::Interface,
+            language: Some(std::borrow::Cow::Borrowed("go")),
+            override_identity: empty_contract,
             qualified_name: Some(name),
             location: SourceLocation {
                 file: file_path.to_string(),
@@ -422,7 +453,7 @@ impl GoPlugin {
             fields: vec![],
             modifiers: vec![],
             documentation: None,
-            metadata: serde_json::json!({ "language": "go" }),
+            metadata: serde_json::Value::Null,
             ..Default::default()
         };
         rgctl_plugin_helpers::record_symbol_spans(&mut symbol, node, name_node);
@@ -471,6 +502,7 @@ impl GoPlugin {
                     let mut symbol = Symbol {
                         name: method_name.clone(),
                         symbol_type: SymbolType::Function,
+                        language: Some(std::borrow::Cow::Borrowed("go")),
                         qualified_name: Some(format!("{iface_name}.{method_name}")),
                         location: SourceLocation {
                             file: file_path.to_string(),
@@ -486,7 +518,6 @@ impl GoPlugin {
                         modifiers: vec![],
                         documentation: None,
                         metadata: serde_json::json!({
-                            "language": "go",
                             "interface_method": true,
                             "receiver_type": iface_name,
                         }),
@@ -638,7 +669,34 @@ impl GoPlugin {
             .map(str::to_string);
         let mut symbol = Symbol {
             name: name.clone(),
+            override_identity: (type_spec.kind() == "type_alias").then(|| {
+                if let Some(parameters) = type_spec.child_by_field_name("type_parameters") {
+                    let mut names = Vec::new();
+                    for declaration in parameters.named_children(&mut parameters.walk()) {
+                        for name in
+                            declaration.children_by_field_name("name", &mut declaration.walk())
+                        {
+                            if let Ok(name) = name.utf8_text(source) {
+                                names.push(name);
+                            }
+                        }
+                    }
+                    let ty = type_spec
+                        .child_by_field_name("type")
+                        .map(|n| crate::dispatch::type_text(n, source))
+                        .unwrap_or_default();
+                    format!("0goGenericAlias({}){ty}", names.join(",")).into()
+                } else {
+                    type_spec
+                        .child_by_field_name("type")
+                        .map(|n| crate::dispatch::type_text(n, source).into())
+                        .unwrap_or_default()
+                }
+            }),
             symbol_type: SymbolType::TypeAlias,
+            // A type definition has its own method set. Only an alias inherits
+            // the identity and methods of its right-hand side.
+            dispatch_kind: (type_spec.kind() == "type_spec").then_some(DispatchTypeKind::Class),
             qualified_name: Some(name),
             location: SourceLocation {
                 file: file_path.to_string(),
@@ -653,7 +711,8 @@ impl GoPlugin {
             fields: vec![],
             modifiers: vec![],
             documentation: None,
-            metadata: serde_json::json!({ "language": "go" }),
+            language: Some(std::borrow::Cow::Borrowed("go")),
+            metadata: serde_json::Value::Null,
             ..Default::default()
         };
         rgctl_plugin_helpers::record_symbol_spans(
@@ -700,18 +759,22 @@ impl GoPlugin {
                     .and_then(|n| n.utf8_text(source).ok())
                     .map(str::to_string);
                 if let Some(path) = path {
+                    let has_alias = alias.is_some();
                     let name = alias
-                        .clone()
-                        .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(&path).to_string());
+                        .as_deref()
+                        .unwrap_or_else(|| path.rsplit('/').next().unwrap_or(&path))
+                        .to_owned();
                     let mut symbol = Symbol {
                         name: name.clone(),
                         symbol_type: SymbolType::Import,
+                        language: Some(std::borrow::Cow::Borrowed("go")),
                         qualified_name: Some(path.clone()),
-                        import_binding: (!matches!(name.as_str(), "_" | ".")).then(|| {
+                        import_binding: (name != "_").then(|| {
                             Box::new(ImportBinding {
-                                local: name.clone().into_boxed_str(),
-                                target: path.clone().into_boxed_str(),
-                                module: Some(path.clone().into_boxed_str()),
+                                local: name.into_boxed_str(),
+                                target: path.as_str().into(),
+                                module: Some(path.as_str().into()),
+                                aliased: has_alias,
                                 ..Default::default()
                             })
                         }),
@@ -728,10 +791,10 @@ impl GoPlugin {
                         fields: vec![],
                         modifiers: vec![],
                         documentation: None,
-                        metadata: serde_json::json!({
-                            "language": "go",
-                            "import_alias": alias,
-                        }),
+                        metadata: match alias {
+                            Some(a) => serde_json::json!({ "import_alias": a }),
+                            None => serde_json::Value::Null,
+                        },
                         ..Default::default()
                     };
                     rgctl_plugin_helpers::record_symbol_spans(
@@ -808,8 +871,8 @@ impl GoPlugin {
                         fields: vec![],
                         modifiers: vec!["const".into()],
                         documentation: None,
+                        language: Some(std::borrow::Cow::Borrowed("go")),
                         metadata: serde_json::json!({
-                            "language": "go",
                             "is_const": true,
                         }),
                         ..Default::default()
@@ -836,18 +899,19 @@ impl GoPlugin {
         let mut stack = vec![var_decl];
         while let Some(node) = stack.pop() {
             if node.kind() == "var_spec" {
-                let mut names = Vec::new();
+                let mut names: smallvec::SmallVec<[(&str, Node<'_>); 2]> =
+                    smallvec::SmallVec::new();
                 if let Some(n) = node.child_by_field_name("name") {
                     if let Ok(s) = n.utf8_text(source) {
-                        names.push(s.to_string());
+                        names.push((s, n));
                     }
                 }
                 let mut c = node.walk();
                 for ch in node.children(&mut c) {
                     if ch.kind() == "identifier" {
                         if let Ok(s) = ch.utf8_text(source) {
-                            if !names.iter().any(|n| n == s) {
-                                names.push(s.to_string());
+                            if !names.iter().any(|(n, _)| *n == s) {
+                                names.push((s, ch));
                             }
                         }
                     }
@@ -856,21 +920,15 @@ impl GoPlugin {
                     .child_by_field_name("type")
                     .and_then(|n| n.utf8_text(source).ok())
                     .map(str::to_string);
-                for name in names {
-                    let name_node = node
-                        .child_by_field_name("name")
-                        .filter(|n| n.utf8_text(source).ok() == Some(name.as_str()))
-                        .or_else(|| {
-                            let mut c = node.walk();
-                            node.children(&mut c).find(|ch| {
-                                ch.kind() == "identifier"
-                                    && ch.utf8_text(source).ok() == Some(name.as_str())
-                            })
-                        });
+                let is_pkg_init = var_decl.parent().is_some_and(|p| p.kind() == "source_file")
+                    && node.child_by_field_name("value").is_some();
+                for (name, name_node) in names {
                     let mut symbol = Symbol {
-                        name: name.clone(),
+                        name: name.to_owned(),
                         symbol_type: SymbolType::Variable,
-                        qualified_name: Some(name),
+                        language: Some(std::borrow::Cow::Borrowed("go")),
+                        package_initializer: is_pkg_init,
+                        qualified_name: Some(name.to_owned()),
                         location: SourceLocation {
                             file: file_path.to_string(),
                             start_line: node.start_position().row + 1,
@@ -885,18 +943,20 @@ impl GoPlugin {
                         modifiers: vec![],
                         documentation: None,
                         metadata: serde_json::json!({
-                            "language": "go",
                             "kind": "var_spec",
                         }),
                         ..Default::default()
                     };
-                    rgctl_plugin_helpers::record_symbol_spans(&mut symbol, node, name_node);
+                    rgctl_plugin_helpers::record_symbol_spans(&mut symbol, node, Some(name_node));
                     out.push(symbol);
                 }
             }
-            let mut c = node.walk();
-            for ch in node.children(&mut c) {
-                stack.push(ch);
+            if matches!(node.kind(), "var_declaration" | "var_spec_list") {
+                let mut cursor = node.walk();
+                stack.extend(
+                    node.named_children(&mut cursor)
+                        .filter(|child| matches!(child.kind(), "var_spec" | "var_spec_list")),
+                );
             }
         }
         Ok(out)
@@ -1036,6 +1096,13 @@ impl LanguagePlugin for GoPlugin {
     fn semantics(&self) -> Option<&'static rgctl_plugin_api::LanguageSemantics> {
         Some(&crate::semantics::SEMANTICS)
     }
+
+    fn deferred_binding_policy(&self) -> Option<rgctl_plugin_api::DeferredBindingPolicy> {
+        Some(rgctl_plugin_api::DeferredBindingPolicy::DeclaredPackages {
+            is_exported: |member| member.starts_with(char::is_uppercase),
+        })
+    }
+
     fn language_id(&self) -> &str {
         "go"
     }
@@ -1045,7 +1112,7 @@ impl LanguagePlugin for GoPlugin {
     }
 
     fn cache_fingerprint(&self) -> Option<&[u8]> {
-        Some(b"go-native-function-literals-v1")
+        Some(b"go-reachability-structural-builds-v7")
     }
 
     fn grammar(&self) -> Option<tree_sitter::Language> {
@@ -1066,7 +1133,7 @@ impl LanguagePlugin for GoPlugin {
             &mut symbols,
             &mut [],
         );
-        crate::dispatch::finalize_symbols(&mut symbols);
+        crate::dispatch::finalize_symbols(&mut symbols, file_path, source, tree.root_node());
         Ok(symbols)
     }
 

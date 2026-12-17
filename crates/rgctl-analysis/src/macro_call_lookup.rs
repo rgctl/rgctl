@@ -529,6 +529,9 @@ impl MacroCallLookupDb {
             params!["edge_count", edge_count.to_string()],
         )
         .map_err(sql_err)?;
+        conn.execute(
+            "INSERT OR REPLACE INTO macro_call_meta (key, value) VALUES ('direct_calls_version', '1')", [],
+        ).map_err(sql_err)?;
         if let Some(digest) = graph_digest {
             conn.execute(
                 "INSERT OR REPLACE INTO macro_call_meta (key, value) VALUES (?1, ?2)",
@@ -562,6 +565,9 @@ impl MacroCallLookupDb {
             return Ok(false);
         }
         let conn = Self::open(path)?;
+        if Self::read_meta(&conn, "direct_calls_version")?.as_deref() != Some("1") {
+            return Ok(false);
+        }
         let Some(stored_digest) = Self::read_meta(&conn, "graph_digest")? else {
             return Ok(false);
         };
@@ -581,6 +587,9 @@ impl MacroCallLookupDb {
             return Ok(false);
         }
         let conn = Self::open(path)?;
+        if Self::read_meta(&conn, "direct_calls_version")?.as_deref() != Some("1") {
+            return Ok(false);
+        }
 
         let snapshot_path = repo_root
             .join(rgctl_graph::code_graph::GRAPH_DIR)
@@ -611,6 +620,9 @@ impl MacroCallLookupDb {
             return Ok(false);
         }
         let conn = Self::open(path)?;
+        if Self::read_meta(&conn, "direct_calls_version")?.as_deref() != Some("1") {
+            return Ok(false);
+        }
         let stored_size: Option<String> = conn
             .query_row(
                 "SELECT value FROM macro_call_meta WHERE key = 'graph_file_size'",

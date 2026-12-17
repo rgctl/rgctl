@@ -484,6 +484,7 @@ impl MacroCallIndex {
             std::fs::create_dir_all(parent)?;
         }
         let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
+        std::io::Write::write_all(&mut file, b"RGMI\x01")?;
         bincode::serialize_into(&mut file, self).map_err(|e| {
             rgctl_error::Error::SerdeError(format!("Failed to serialize macro_call_index: {e}"))
         })?;
@@ -496,7 +497,11 @@ impl MacroCallIndex {
         if !path.exists() {
             return Ok(None);
         }
-        let file = std::io::BufReader::new(std::fs::File::open(path)?);
+        let mut file = std::io::BufReader::new(std::fs::File::open(path)?);
+        let mut tag = [0; 5];
+        if std::io::Read::read_exact(&mut file, &mut tag).is_err() || &tag != b"RGMI\x01" {
+            return Ok(None);
+        }
         let index = bincode::deserialize_from(file).map_err(|e| {
             rgctl_error::Error::SerdeError(format!("Failed to deserialize macro_call_index: {e}"))
         })?;

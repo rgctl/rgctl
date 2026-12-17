@@ -116,7 +116,8 @@ pub(crate) fn lower_operand_roots(
         lowerer.diagnostic(function, OperandDiagnosticKind::MalformedSyntax)?;
     }
     lowerer.parameters(function)?;
-    let mut stack: Vec<_> = roots.iter().rev().copied().collect();
+    let mut stack: Vec<_> = Vec::with_capacity(roots.len().max(32));
+    stack.extend(roots.iter().rev().copied());
     while let Some(node) = stack.pop() {
         if lowerer.is_callable_boundary(node) {
             // Keep the creation/definition value in its enclosing procedure;
@@ -155,6 +156,26 @@ pub(crate) fn lower_operand_roots(
                         position: checked_operand_index(position)?,
                     },
                     inputs,
+                });
+                lowerer.facts.assignment_values.push(AssignmentValueFact {
+                    target: native_operand_span(target)?,
+                    value,
+                });
+            }
+        }
+        if language == OperandLanguage::Go
+            && node.kind() == "var_spec"
+            && node.child_by_field_name("value").is_none()
+        {
+            // Go initializes a present local declaration to its type's zero
+            // value. Capture that value independently of an absent RHS token;
+            // otherwise the local flow treats a known nil callable as opaque.
+            for target in node.children_by_field_name("name", &mut node.walk()) {
+                let value = ExpressionId(checked_operand_index(lowerer.facts.expressions.len())?);
+                lowerer.facts.expressions.push(ExpressionFact {
+                    span: None,
+                    kind: ExpressionKind::Literal,
+                    inputs: OperandRange::default(),
                 });
                 lowerer.facts.assignment_values.push(AssignmentValueFact {
                     target: native_operand_span(target)?,
@@ -205,6 +226,9 @@ pub(crate) fn lower_operand_roots(
                     }
                 }
             }
+        }
+        if go_indexed_invocation(node, language) {
+            lowerer.expression(node, 0)?;
         }
         if language == OperandLanguage::Go
             && node.kind() == "send_statement"
@@ -840,6 +864,12 @@ impl<'a> Lowerer<'a> {
             }
         };
         if names.is_empty() {
+            if self.facts.language == OperandLanguage::Go {
+                // An unnamed parameter still consumes one native argument slot,
+                // including an unnamed variadic parameter. It has no read token.
+                self.formal("", None, kind, None)?;
+                return Ok(());
+            }
             self.diagnostic(param, OperandDiagnosticKind::ParameterPattern)?;
         }
         let default = param
@@ -1014,7 +1044,7 @@ impl<'a> Lowerer<'a> {
                 | "instance_expression"
         ) || go_indexed_invocation(node, self.facts.language)
         {
-            if go_indexed_invocation(node, self.facts.language) {
+            if kind == "type_conversion_expression" {
                 self.diagnostic(node, OperandDiagnosticKind::InvocationShape)?;
             }
             ExpressionKind::CallResult(self.call(node, id, depth + 1)?)
@@ -1038,6 +1068,9 @@ impl<'a> Lowerer<'a> {
         ) || matches!(
             (self.facts.language, kind),
             (OperandLanguage::Puppet, "class_identifier")
+                // Go's universe bindings are identifiers and can be shadowed
+                // by local, parameter, package, or dot-imported declarations.
+                | (OperandLanguage::Go, "nil" | "true" | "false" | "iota")
                 | (OperandLanguage::Ruby, "constant" | "global_variable")
                 | (OperandLanguage::Elixir, "alias")
         ) {
@@ -1196,6 +1229,10 @@ impl<'a> Lowerer<'a> {
                 | "null"
                 | "nil"
                 | "integer_literal"
+                | "int_literal"
+                | "float_literal"
+                | "imaginary_literal"
+                | "rune_literal"
                 | "decimal_integer_literal"
                 | "hex_integer_literal"
                 | "floating_point_literal"
@@ -1410,7 +1447,7 @@ impl<'a> Lowerer<'a> {
                 nodes
             }
         };
-        let mut values = Vec::new();
+        let mut values: smallvec::SmallVec<[ExpressionId; 4]> = smallvec::SmallVec::new();
         for value in nodes {
             values.push(self.expression(value, 0)?);
         }
@@ -1541,12 +1578,15 @@ fn may_have_local_write_sources(kind: &str) -> bool {
             | "assignment_statement"
             | "binary_operator"
             | "short_var_declaration"
+            | "receive_statement"
     )
 }
 
 /// Native simple-local write operands. Complex patterns intentionally have no
 /// whole-value alias mapping. This helper never parses or walks a second tree.
-pub(crate) fn local_write_sources(node: Node<'_>) -> Vec<(Node<'_>, Option<Node<'_>>)> {
+pub(crate) fn local_write_sources(
+    node: Node<'_>,
+) -> smallvec::SmallVec<[(Node<'_>, Option<Node<'_>>); 2]> {
     fn scalar(value: Node<'_>) -> Node<'_> {
         if value.kind() == "expression_list" && value.named_child_count() == 1 {
             value.named_child(0).unwrap_or(value)
@@ -1554,7 +1594,7 @@ pub(crate) fn local_write_sources(node: Node<'_>) -> Vec<(Node<'_>, Option<Node<
             value
         }
     }
-    let mut out = Vec::new();
+    let mut out = smallvec::SmallVec::new();
     let mut worklist: smallvec::SmallVec<[(Node<'_>, usize); 8]> = smallvec::smallvec![(node, 0)];
     while let Some((mut root, depth)) = worklist.pop() {
         if depth >= EXPRESSION_DEPTH_LIMIT {
@@ -1635,8 +1675,7 @@ pub(crate) fn local_write_sources(node: Node<'_>) -> Vec<(Node<'_>, Option<Node<
             }
             "variable_declarator"
             | "initialized_variable_definition"
-            | "initialized_identifier"
-            | "var_spec" => {
+            | "initialized_identifier" => {
                 if let Some(target) = root.child_by_field_name("name") {
                     out.push((
                         target,
@@ -1644,6 +1683,27 @@ pub(crate) fn local_write_sources(node: Node<'_>) -> Vec<(Node<'_>, Option<Node<
                             .or_else(|| initializer_after_equals(root))
                             .map(scalar),
                     ));
+                }
+            }
+            "var_spec" => {
+                let mut cursor = root.walk();
+                let targets: smallvec::SmallVec<[Node<'_>; 2]> =
+                    root.children_by_field_name("name", &mut cursor).collect();
+                let value = root
+                    .child_by_field_name("value")
+                    .or_else(|| initializer_after_equals(root));
+                if targets.len() > 1 {
+                    let expr_list = value.filter(|v| v.kind() == "expression_list");
+                    let mut val_cursor = expr_list.map(|v| v.walk());
+                    let mut val_iter = expr_list
+                        .zip(val_cursor.as_mut())
+                        .map(|(v, c)| v.named_children(c));
+                    for target in targets {
+                        let rhs = val_iter.as_mut().and_then(|it| it.next());
+                        out.push((target, rhs));
+                    }
+                } else if let Some(target) = targets.into_iter().next() {
+                    out.push((target, value.map(scalar)));
                 }
             }
             "type_switch_statement" => {
@@ -1658,7 +1718,8 @@ pub(crate) fn local_write_sources(node: Node<'_>) -> Vec<(Node<'_>, Option<Node<
             | "assignment_expression"
             | "assignment_statement"
             | "binary_operator"
-            | "short_var_declaration" => {
+            | "short_var_declaration"
+            | "receive_statement" => {
                 if root.kind() == "binary_operator"
                     && !root
                         .child_by_field_name("operator")

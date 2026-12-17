@@ -51,6 +51,7 @@ pub mod operands;
 pub mod pdg;
 pub mod policy;
 pub mod policy_diff;
+pub mod reachability;
 pub mod results;
 pub mod review_paths;
 pub mod scip_overlay;

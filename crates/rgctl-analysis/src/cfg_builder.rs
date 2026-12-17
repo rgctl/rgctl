@@ -588,6 +588,10 @@ pub fn seek_function_node<'a>(
     if function_kinds.contains(&node.kind())
         || crate::language_profile::native_callable_literal(language, node.kind())
         || (language == "java" && rgctl_plugin_helpers::java::initialization_name(node).is_some())
+        || (language == "go"
+            && node.kind() == "var_spec"
+            && node.byte_range() == (start_byte..end_byte)
+            && node.child_by_field_name("value").is_some())
     {
         return Ok(Some(node));
     }
@@ -1058,6 +1062,23 @@ fn build_cfg_from_function_node_inner(
     function_name: &str,
     capture_operands: bool,
 ) -> Result<ControlFlowGraph> {
+    if language == "go"
+        && func_node.kind() == "var_spec"
+        && let Some(value) = func_node.child_by_field_name("value")
+    {
+        let mut cfg = ControlFlowGraph::new();
+        if capture_operands {
+            cfg.operands =
+                crate::operands::lower_function_operands(language, func_node, value, source)?;
+        }
+        let mut builder = CfgBuilder::new(&mut cfg, language);
+        builder.visit_statement(value, source)?;
+        if builder.flow_active {
+            builder.cfg.exits.push(builder.current_block);
+        }
+        builder.cfg.prune_unreachable_blocks();
+        return Ok(cfg);
+    }
     if language == "java"
         && let Some(name) = rgctl_plugin_helpers::java::initialization_name(func_node)
         && name == function_name
@@ -1136,7 +1157,7 @@ struct CfgBuilder<'a> {
     /// One-time warn when statement recursion hits [`MAX_CFG_STATEMENT_DEPTH`].
     stmt_walk_depth_warned: bool,
     /// Lexical block frames: bare local name → scoped id (`x` or `x#N`).
-    scope_frames: Vec<HashMap<String, String>>,
+    scope_frames: Vec<crate::hash_maps::FxHashMap<String, String>>,
     module_mode: bool,
     /// Monotonic id for shadowed locals (`x#1`, `x#2`, …).
     next_shadow_id: u32,
@@ -1186,7 +1207,7 @@ impl<'a> CfgBuilder<'a> {
             expr_walk_depth_warned: false,
             statement_depth: 0,
             stmt_walk_depth_warned: false,
-            scope_frames: vec![HashMap::new()],
+            scope_frames: vec![crate::hash_maps::FxHashMap::default()],
             module_mode: false,
             next_shadow_id: 1,
             block_scope_entered: false,
@@ -1195,7 +1216,8 @@ impl<'a> CfgBuilder<'a> {
     }
 
     fn push_scope_frame(&mut self) {
-        self.scope_frames.push(HashMap::new());
+        self.scope_frames
+            .push(crate::hash_maps::FxHashMap::default());
     }
 
     fn pop_scope_frame(&mut self) {
@@ -1204,13 +1226,17 @@ impl<'a> CfgBuilder<'a> {
         }
     }
 
-    fn resolve_local(&self, bare: &str) -> String {
+    fn resolve_local_ref<'s>(&'s self, bare: &'s str) -> &'s str {
         for frame in self.scope_frames.iter().rev() {
             if let Some(scoped) = frame.get(bare) {
-                return scoped.clone();
+                return scoped.as_str();
             }
         }
-        bare.to_string()
+        bare
+    }
+
+    fn resolve_local(&self, bare: &str) -> String {
+        self.resolve_local_ref(bare).to_owned()
     }
 
     fn bind_local(&mut self, bare: &str) -> String {
@@ -1218,7 +1244,9 @@ impl<'a> CfgBuilder<'a> {
             .scope_frames
             .iter()
             .rev()
-            .any(|frame| frame.contains_key(bare));
+            .any(|frame| frame.contains_key(bare))
+            || (self.cfg.operands.language == crate::operands::OperandLanguage::Go
+                && self.operand_anchors.has_slot(bare));
         let scoped = if shadowed {
             let id = self.next_shadow_id;
             self.next_shadow_id = id.saturating_add(1);
@@ -1279,6 +1307,9 @@ impl<'a> CfgBuilder<'a> {
             let Some(name) = self.cfg.operands.operand_name(formal.name) else {
                 continue;
             };
+            if name.is_empty() {
+                continue;
+            }
             let name = name.to_owned();
             let value = formal.value;
             let scoped = self.bind_local(&name);
@@ -5102,6 +5133,35 @@ impl<'a> CfgBuilder<'a> {
 
     /// Lower switch/select case bodies.
     fn visit_case_body(&mut self, case: Node, source: &[u8]) -> Result<()> {
+        if self.language != "go" || case.kind() != "communication_case" {
+            return self.lower_case_body(case, source);
+        }
+        self.push_scope_frame();
+        let result = self.lower_case_body(case, source);
+        self.pop_scope_frame();
+        result
+    }
+
+    fn lower_case_body(&mut self, case: Node, source: &[u8]) -> Result<()> {
+        if self.language == "go"
+            && case.kind() == "communication_case"
+            && let Some(communication) = case.child_by_field_name("communication")
+        {
+            // The selected send/receive is an executed statement before the
+            // case body. A receive can replace an existing local callable.
+            let declaration = communication
+                .children(&mut communication.walk())
+                .any(|n| n.kind() == ":=");
+            self.add_statement(
+                communication,
+                source,
+                if declaration {
+                    StatementKind::Declaration
+                } else {
+                    StatementKind::Expression
+                },
+            )?;
+        }
         if is_block_like(case.kind()) {
             self.visit_block(case, source)?;
             return Ok(());

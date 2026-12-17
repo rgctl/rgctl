@@ -334,6 +334,33 @@ pub struct ElementWriteFact {
     pub value: ExpressionId,
 }
 
+/// Compact local-slot entry: low 31 bits store [`OperandNameId`], bit 31 marks
+/// whether the slot was declared by this body (vs captured from an enclosing scope).
+/// Packs the declared bit in-place with zero extra inline or bincode bytes across all languages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct LocalSlot(u32);
+
+impl LocalSlot {
+    const DECLARED_BIT: u32 = 1 << 31;
+    const NAME_MASK: u32 = !Self::DECLARED_BIT;
+
+    /// Build a local-slot entry referencing `name` with the given `declared` flag.
+    pub const fn new(name: OperandNameId, declared: bool) -> Self {
+        Self((name.0 & Self::NAME_MASK) | if declared { Self::DECLARED_BIT } else { 0 })
+    }
+
+    /// Underlying interned scoped-name id.
+    pub const fn name_id(self) -> OperandNameId {
+        OperandNameId(self.0 & Self::NAME_MASK)
+    }
+
+    /// True when this slot was declared by the current body (vs captured from an outer scope).
+    pub const fn is_declared(self) -> bool {
+        (self.0 & Self::DECLARED_BIT) != 0
+    }
+}
+
 /// Pooled per-function native syntax facts, persisted with the CFG.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FunctionOperands {
@@ -371,8 +398,8 @@ pub struct FunctionOperands {
     pub generator: bool,
     /// Explicit yielded values, separate from terminal return values.
     pub yields: Vec<ExpressionId>,
-    /// Scoped native local keys, indexed by LocalSlotId.
-    pub local_slots: Vec<OperandNameId>,
+    /// Scoped native local keys + packed declared-in-body bit, indexed by LocalSlotId.
+    pub local_slots: Vec<LocalSlot>,
     /// Exact local read occurrences and CFG positions.
     pub local_uses: Vec<LocalUseFact>,
     /// Exact local definitions, including incoming formals.
@@ -385,6 +412,20 @@ impl FunctionOperands {
     /// Resolve a name without treating its spelling as symbol identity.
     pub fn operand_name(&self, id: OperandNameId) -> Option<&str> {
         self.names.get(id.0 as usize).map(String::as_str)
+    }
+
+    /// Resolve a local slot's scoped name without treating its spelling as symbol identity.
+    pub fn local_slot_name(&self, slot: LocalSlotId) -> Option<&str> {
+        self.local_slots
+            .get(slot.0 as usize)
+            .and_then(|s| self.operand_name(s.name_id()))
+    }
+
+    /// Whether `slot` was declared in this body (rather than captured from an enclosing scope).
+    pub fn is_declared_local_slot(&self, slot: LocalSlotId) -> bool {
+        self.local_slots
+            .get(slot.0 as usize)
+            .is_some_and(|s| s.is_declared())
     }
 
     /// Check ranges and references before accepting persisted operand records.
@@ -418,7 +459,7 @@ impl FunctionOperands {
                 .field_writes
                 .iter()
                 .all(|w| expr(w.receiver) && name(w.member) && expr(w.value))
-            && self.local_slots.iter().all(|&id| name(id))
+            && self.local_slots.iter().all(|&s| name(s.name_id()))
             && self
                 .local_uses
                 .iter()
