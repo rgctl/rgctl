@@ -1239,7 +1239,8 @@ impl<'a> CfgBuilder<'a> {
             .scope_frames
             .iter()
             .rev()
-            .any(|frame| frame.contains_key(bare));
+            .any(|frame| frame.contains_key(bare))
+            || (self.language == "go" && self.operand_anchors.has_slot(bare));
         let scoped = if shadowed {
             let id = self.next_shadow_id;
             self.next_shadow_id = id.saturating_add(1);
@@ -1300,6 +1301,9 @@ impl<'a> CfgBuilder<'a> {
             let Some(name) = self.cfg.operands.operand_name(formal.name) else {
                 continue;
             };
+            if name.is_empty() {
+                continue;
+            }
             let name = name.to_owned();
             let value = formal.value;
             let scoped = self.bind_local(&name);

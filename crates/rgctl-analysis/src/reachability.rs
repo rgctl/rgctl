@@ -141,8 +141,10 @@ impl<P: InvocationProvider> RuntimeReachability<P> {
     /// leaves runtime reachability unavailable until discovery rebuilds it.
     pub fn open(repo: &Path) -> Result<Option<Self>> {
         let snapshot = SnapshotNodeStore::open_from_repo(repo)?;
-        let Some(archive) = CfgPdgArchiveMmap::open_if_exists(repo)? else {
-            return Ok(None);
+        let archive = match CfgPdgArchiveMmap::open_if_exists(repo) {
+            Ok(Some(archive)) => archive,
+            Ok(None) | Err(Error::SerdeError(_)) => return Ok(None),
+            Err(err) => return Err(err),
         };
         if archive.graph_digest() != Some(snapshot.content_digest()?) {
             return Ok(None);
@@ -198,6 +200,72 @@ impl<P: InvocationProvider> RuntimeReachability<P> {
     }
 }
 
+impl RuntimeReachability<IndexedInvocations> {
+    /// Assess stored-edge reachability directly over the mmap'd CSR without
+    /// materializing the full repository graph into memory (`P5` / `P8`).
+    ///
+    /// A missing, digest-stale, or version-stale `cfg_pdg.archive.bin` leaves
+    /// runtime reachability unavailable and returns [`ReachabilityAssessment::Unknown`].
+    pub fn assess_indexed(
+        repo: &Path,
+        roots: &[Uuid],
+        target: Uuid,
+    ) -> Result<ReachabilityAssessment> {
+        let snapshot = SnapshotNodeStore::open_from_repo(repo)?;
+        let archive = match CfgPdgArchiveMmap::open_if_exists(repo) {
+            Ok(Some(archive)) => archive,
+            Ok(None) | Err(Error::SerdeError(_)) => return Ok(ReachabilityAssessment::Unknown),
+            Err(err) => return Err(err),
+        };
+        if archive.graph_digest() != Some(snapshot.content_digest()?) {
+            return Ok(ReachabilityAssessment::Unknown);
+        }
+        let Some(col) = snapshot.columnar() else {
+            return Self::from_snapshot(&snapshot, &archive).map(|q| q.assess(roots, target));
+        };
+        let Some(csr) = col.csr() else {
+            return Self::from_snapshot(&snapshot, &archive).map(|q| q.assess(roots, target));
+        };
+        let is_body = |idx: usize| -> Result<bool> {
+            Ok(col.node_type_at(idx)? == NodeType::Function
+                || col.node_is_package_initializer_at(idx)?)
+        };
+        let Some(target_idx) = col.find_node_index(target) else {
+            return Ok(ReachabilityAssessment::Unknown);
+        };
+        if !is_body(target_idx)? {
+            return Ok(ReachabilityAssessment::Unknown);
+        }
+        let mut pending: Vec<u32> = Vec::with_capacity(roots.len());
+        for &root in roots {
+            if let Some(idx) = col.find_node_index(root) {
+                pending.push(idx as u32);
+            }
+        }
+        let mut visited = FxHashSet::default();
+        while let Some(body) = pending.pop() {
+            let body_usize = body as usize;
+            if body_usize == target_idx {
+                return Ok(ReachabilityAssessment::Candidate);
+            }
+            if !visited.insert(body) || !is_body(body_usize)? {
+                continue;
+            }
+            for &callee in csr.out_neighbors_of_type(body, EdgeType::Calls) {
+                if !visited.contains(&callee) && is_body(callee as usize)? {
+                    pending.push(callee);
+                }
+            }
+            for &impl_id in csr.in_neighbors_of_type(body, EdgeType::Overrides) {
+                if !visited.contains(&impl_id) && is_body(impl_id as usize)? {
+                    pending.push(impl_id);
+                }
+            }
+        }
+        Ok(ReachabilityAssessment::Unknown)
+    }
+}
+
 /// Query stored invocation edges when there is no procedural provider.
 /// Stored edges can support candidates, but cannot establish coverage or sites.
 pub struct IndexedInvocations;
@@ -211,6 +279,7 @@ impl InvocationProvider for IndexedInvocations {
         let col = snapshot.columnar().ok_or_else(|| {
             Error::GraphError("runtime reachability requires a columnar snapshot".into())
         })?;
+        graph.bodies.reserve(col.node_count() / 2);
         for row in 0..col.node_count() {
             if col.node_type_at(row)? == NodeType::Function
                 || col.node_is_package_initializer_at(row)?
@@ -227,6 +296,10 @@ impl InvocationProvider for IndexedInvocations {
             }
             Ok(())
         })?;
+        for callees in graph.steps.values_mut() {
+            callees.sort_unstable();
+            callees.dedup();
+        }
         Ok(Self)
     }
 

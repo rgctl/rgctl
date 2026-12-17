@@ -39,14 +39,6 @@ impl GraphBuilder {
         node: SymbolNodeParts<'_>,
         file: u32,
     ) {
-        if node.node_type == NodeType::Interface
-            && let Some(n) = symbol
-                .override_identity_str()
-                .and_then(|s| s.strip_prefix("0goBasicEmbeds_"))
-                .and_then(|n| n.parse().ok())
-        {
-            self.go_structural.add_empty_interface(node.id, n);
-        }
         let is_type = matches!(
             node.node_type,
             NodeType::Class

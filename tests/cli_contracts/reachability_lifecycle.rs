@@ -235,27 +235,14 @@ fn stale_and_missing_archives_do_not_prove_runtime_paths() {
     );
 
     check_pair(&from, &to, "unknown");
-    let at = source.rfind("leaf()").unwrap();
-    let json = command_output(
-        Command::new(env!("CARGO_BIN_EXE_rgctl"))
-            .current_dir(root)
-            .args([
-                "-f",
-                "json",
-                "cpg",
-                "reachability",
-                "--from",
-                &from,
-                "--at",
-                &at.to_string(),
-            ]),
-    );
-    assert_eq!(
-        serde_json::from_slice::<serde_json::Value>(&json.stdout).unwrap(),
-        serde_json::json!({
-            "schema_version": 1, "from": from, "at": at, "available": false, "targets": [],
-        })
-    );
+    // A version-stale archive (e.g. v17 header) must degrade cleanly to unknown
+    // rather than aborting `cpg reachability`.
+    let mut legacy_header = vec![0u8; 40];
+    legacy_header[..4].copy_from_slice(b"RBCP");
+    legacy_header[4..8].copy_from_slice(&17u32.to_le_bytes());
+    fs::write(&archive_path, &legacy_header).unwrap();
+    check_pair(&from, &to, "unknown");
+
     fs::remove_file(&archive_path).unwrap();
     check_pair(&from, &to, "unknown");
 }

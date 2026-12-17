@@ -26,14 +26,23 @@ pub fn run(ctx: &CliContext, args: MergeArgs) -> Result<()> {
                 .join("analysis")
                 .join(rgctl_analysis::CFG_PDG_ARCHIVE_FILE);
             if path.is_file() {
-                let archive = CfgPdgArchiveMmap::open(&path)?;
-                if archive.graph_digest() == Some(digest) {
-                    let ids: Vec<_> = archive
-                        .function_ids()
-                        .into_iter()
-                        .filter_map(|id| remap.get(&id).map(|&new| (id, new)))
-                        .collect();
-                    archives.push((archive, name.to_owned(), ids));
+                match CfgPdgArchiveMmap::open(&path) {
+                    Ok(archive) if archive.graph_digest() == Some(digest) => {
+                        let ids: Vec<_> = archive
+                            .function_ids()
+                            .into_iter()
+                            .filter_map(|id| remap.get(&id).map(|&new| (id, new)))
+                            .collect();
+                        archives.push((archive, name.to_owned(), ids));
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        tracing::warn!(
+                            path = %path.display(),
+                            error = %err,
+                            "skipping unreadable or incompatible CFG/PDG archive during merge"
+                        );
+                    }
                 }
             }
             Ok(())
@@ -46,13 +55,20 @@ pub fn run(ctx: &CliContext, args: MergeArgs) -> Result<()> {
             )
         })?;
     let path = CfgPdgArchive::default_path(&args.output_dir);
-    if !archives.is_empty() || path.exists() {
+    if archives.is_empty() {
+        if path.exists() {
+            std::fs::remove_file(&path)?;
+        }
+    } else {
         let merged = SnapshotNodeStore::open_from_repo(&args.output_dir)?;
-        let mut writer = StreamingCfgPdgArchiveWriter::create_preserving(
-            &path,
-            Some(merged.content_digest()?),
-            &[],
-        )?;
+        let merged_digest = if archives.len() == args.repos.len() {
+            Some(merged.content_digest()?)
+        } else {
+            None
+        };
+        let mut writer =
+            StreamingCfgPdgArchiveWriter::create_preserving(&path, merged_digest, &[])?;
+        let mut scratch = Vec::new();
         for (archive, name, ids) in archives {
             for (old, new) in ids {
                 let Some(mut record) = archive.load_record(old)? else {
@@ -68,7 +84,9 @@ pub fn run(ctx: &CliContext, args: MergeArgs) -> Result<()> {
                 let alias = stable_record_uuid(&path, &record.function_name, &record.code_hash);
                 record.file_path = Some(path);
                 record.function_id = new;
-                writer.append(new, Some(alias), &bincode::serialize(&record)?)?;
+                scratch.clear();
+                bincode::serialize_into(&mut scratch, &record)?;
+                writer.append(new, Some(alias), &scratch)?;
             }
         }
         writer.finish()?;

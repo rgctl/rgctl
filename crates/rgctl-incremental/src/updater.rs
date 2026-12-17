@@ -50,15 +50,24 @@ fn boundary_files_after_changes(
     changes: &ChangeSet,
 ) -> Result<Vec<PathBuf>> {
     let base = open_columnar_mmap(snapshot)?;
+    let initial_hints = changes.invalidation_paths();
+    let hint_refs: Vec<&str> = initial_hints.iter().map(String::as_str).collect();
+    let base_root = rgctl_graph::infer_snapshot_root_from_hints(&base, &hint_refs)?
+        .or(rgctl_graph::infer_snapshot_root_against_dir(&base, repo)?);
     let mut files = FxHashSet::default();
     for row in 0..base.node_count() {
         if base.node_type_at(row)? == NodeType::File
             && let Some(path) = base.node_file_path_str(row)?
         {
-            files.insert(resolve_path(repo, path));
+            let rel = base_root
+                .as_deref()
+                .and_then(|root| Path::new(path).strip_prefix(root).ok())
+                .and_then(|p| p.to_str())
+                .unwrap_or(path);
+            files.insert(resolve_path(repo, rel));
         }
     }
-    for path in changes.invalidation_paths() {
+    for path in initial_hints {
         files.remove(&resolve_path(repo, &path));
     }
     files.extend(
@@ -1222,8 +1231,6 @@ fn removed_go_paths(changes: &ChangeSet) -> Vec<&str> {
 #[derive(Default)]
 struct GoContext {
     packages: FxHashMap<PathBuf, usize>,
-    concrete_files: FxHashSet<usize>,
-    basic_interface_files: FxHashSet<usize>,
     selectors: FxHashMap<String, (bool, FxHashSet<usize>)>,
 }
 impl GoContext {
@@ -1305,46 +1312,22 @@ impl GoContext {
                     self.packages.get(relative).copied()
                 })
                 .collect();
-            let text = String::from_utf8_lossy(&extracted.source);
+            use rgctl_plugin_api::SymbolType;
             let mut declares_interface = false;
             let mut selectors = FxHashSet::default();
-            for token in text.split(|c: char| c != '_' && !c.is_alphanumeric()) {
-                declares_interface |= token == "interface";
-                if self.selectors.contains_key(token) {
-                    selectors.insert(token.to_owned());
+            for s in &extracted.symbols {
+                match s.symbol_type {
+                    SymbolType::Interface => declares_interface = true,
+                    SymbolType::Function if self.selectors.contains_key(s.name.as_str()) => {
+                        selectors.insert(s.name.clone());
+                    }
+                    _ => {}
                 }
             }
-            use rgctl_plugin_api::SymbolType;
-            let concrete = extracted.symbols.iter().any(|s| {
-                matches!(
-                    s.symbol_type,
-                    SymbolType::Struct | SymbolType::Class | SymbolType::TypeAlias
-                )
-            });
-            let basic = extracted.symbols.iter().any(|s| {
-                s.symbol_type == SymbolType::Interface
-                    && s.override_identity_str()
-                        .is_some_and(|s| s.starts_with("0goBasicEmbeds_"))
-            });
-            Ok((
-                *file,
-                imports,
-                declares_interface,
-                selectors,
-                concrete,
-                basic,
-            ))
+            Ok((*file, imports, declares_interface, selectors))
         });
-        let mut changed_concrete = None;
-        let mut changed_basic = None;
         for changed in updated {
-            let (file, imports, declares_interface, names, concrete, basic) = changed?;
-            if concrete {
-                changed_concrete = Some(file);
-            }
-            if basic || self.basic_interface_files.contains(&file) {
-                changed_basic = Some(file);
-            }
+            let (file, imports, declares_interface, names) = changed?;
             for package in imports {
                 context.link(Some(file), Some(package));
             }
@@ -1353,20 +1336,6 @@ impl GoContext {
                     *contract |= declares_interface;
                     files.insert(file);
                 }
-            }
-        }
-        // A potentially methodless interface has no selector family. A changed
-        // concrete declaration needs the marker files; a changed marker needs
-        // the concrete declarations. All seeds participate in this same update,
-        // so connect one seed per direction rather than their Cartesian product.
-        if let Some(seed) = changed_basic {
-            for file in self.concrete_files {
-                context.link(Some(seed), Some(file));
-            }
-        }
-        if let Some(seed) = changed_concrete {
-            for file in self.basic_interface_files {
-                context.link(Some(seed), Some(file));
             }
         }
         for (contract, files) in self.selectors.into_values() {
@@ -1470,18 +1439,6 @@ fn source_import_context_paths(
             {
                 match kind {
                     NodeType::File => index.package(&mut context, file),
-                    NodeType::Struct | NodeType::Class | NodeType::TypeAlias => {
-                        index.concrete_files.insert(file);
-                    }
-                    NodeType::Interface
-                        if base.node_property_starts_with(
-                            row,
-                            "override_identity",
-                            "0goBasicEmbeds_",
-                        )? =>
-                    {
-                        index.basic_interface_files.insert(file);
-                    }
                     NodeType::Function => index.method(
                         file,
                         base.node_name_str(row)?,
@@ -1554,16 +1511,6 @@ fn source_import_context_paths_in_memory(
             {
                 match node.node_type {
                     NodeType::File => index.package(&mut context, file),
-                    NodeType::Struct | NodeType::Class | NodeType::TypeAlias => {
-                        index.concrete_files.insert(file);
-                    }
-                    NodeType::Interface
-                        if node
-                            .get_property("override_identity")
-                            .is_some_and(|s| s.starts_with("0goBasicEmbeds_")) =>
-                    {
-                        index.basic_interface_files.insert(file);
-                    }
                     NodeType::Function => index.method(
                         file,
                         node.name.as_str(),

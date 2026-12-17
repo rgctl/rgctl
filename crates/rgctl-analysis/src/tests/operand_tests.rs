@@ -544,3 +544,76 @@ fn module_cfg_with_unreachable_code_round_trips_through_bincode() {
         bincode::deserialize(&encoded).expect("deserialize module cfg after dead-block pruning");
     assert!(decoded.operands.valid_references());
 }
+
+#[test]
+fn go_shadowed_capture_gets_distinct_declared_slot() {
+    let source = "package demo\nvar x = 1\nfunc f(v int) int { return v }\nfunc example() int {\n    x := f(x)\n    return x\n}\n";
+    let cfg = build_cfg_for_function("go", source, "example").unwrap();
+    let facts = &cfg.operands;
+    assert!(facts.valid_references());
+    // RHS `x` reads the package/outer binding, while LHS `x := ...` declares a new local slot.
+    let read_slots: Vec<_> = facts.local_uses.iter().map(|u| u.slot).collect();
+    let write_slots: Vec<_> = facts.local_writes.iter().map(|w| w.slot).collect();
+    assert!(
+        !write_slots.is_empty(),
+        "expected local write for `x := f(x)`"
+    );
+    let declared = write_slots[0];
+    assert!(
+        facts.declared_local_slots.contains(&declared),
+        "shadowing local `x` must be recorded in declared_local_slots: {:?}",
+        facts.declared_local_slots
+    );
+    assert!(
+        read_slots.iter().any(|&slot| slot != declared),
+        "RHS read of outer `x` must not alias newly declared slot {declared:?}: reads={read_slots:?}"
+    );
+}
+
+#[test]
+fn go_unnamed_parameters_do_not_create_empty_local_slots() {
+    let source = "package demo\nfunc example(int, string) int { return 1 }\n";
+    let cfg = build_cfg_for_function("go", source, "example").unwrap();
+    let facts = &cfg.operands;
+    assert!(facts.valid_references());
+    assert_eq!(facts.formals.len(), 2);
+    assert!(
+        facts
+            .local_slots
+            .iter()
+            .all(|&name_id| facts.operand_name(name_id).is_some_and(|n| !n.is_empty())),
+        "unnamed Go parameters must not bind empty local slots: {:?}",
+        facts.local_slots
+    );
+}
+
+#[test]
+fn go_multi_name_zero_init_var_spec_writes_all_names() {
+    let source = "package demo\nfunc example() {\n    var a, b func()\n    _ = a\n    _ = b\n}\n";
+    let cfg = build_cfg_for_function("go", source, "example").unwrap();
+    let facts = &cfg.operands;
+    assert!(facts.valid_references());
+    let written_names: Vec<&str> = facts
+        .local_writes
+        .iter()
+        .filter(|w| w.value.is_some())
+        .filter_map(|w| {
+            facts
+                .local_slots
+                .get(w.slot.0 as usize)
+                .and_then(|&id| facts.operand_name(id))
+        })
+        .collect();
+    assert!(
+        written_names.contains(&"a") && written_names.contains(&"b"),
+        "expected zero-init writes for both `a` and `b`, got {written_names:?}"
+    );
+    assert!(
+        facts
+            .diagnostics
+            .iter()
+            .all(|d| d.kind != OperandDiagnosticKind::LocalWriteShape),
+        "unexpected LocalWriteShape diagnostics: {:?}",
+        facts.diagnostics
+    );
+}

@@ -156,9 +156,13 @@ pub(crate) fn type_text(root: Node<'_>, source: &[u8]) -> String {
         };
         match node.kind() {
             "channel_type" => {
-                let direction = if node.child(0).is_some_and(|n| n.kind() == "<-") {
+                let mut cursor = node.walk();
+                let mut tokens = node.children(&mut cursor).filter(|n| !n.is_extra());
+                let first = tokens.next();
+                let second = tokens.next();
+                let direction = if first.is_some_and(|n| n.kind() == "<-") {
                     "<-chan("
-                } else if node.child(1).is_some_and(|n| n.kind() == "<-") {
+                } else if second.is_some_and(|n| n.kind() == "<-") {
                     "chan<-("
                 } else {
                     "chan("
@@ -172,7 +176,10 @@ pub(crate) fn type_text(root: Node<'_>, source: &[u8]) -> String {
             "struct_type" => {
                 out.push_str("struct{");
                 let mut fields = Vec::new();
-                if let Some(list) = node.named_child(0) {
+                if let Some(list) = node
+                    .named_children(&mut node.walk())
+                    .find(|n| n.kind() == "field_declaration_list")
+                {
                     for field in list.named_children(&mut list.walk()) {
                         let Some(ty) = field.child_by_field_name("type") else {
                             continue;
@@ -180,7 +187,10 @@ pub(crate) fn type_text(root: Node<'_>, source: &[u8]) -> String {
                         let names: Vec<_> = field
                             .children_by_field_name("name", &mut field.walk())
                             .collect();
-                        let pointer = field.child(0).is_some_and(|c| c.kind() == "*");
+                        let pointer = field
+                            .children(&mut field.walk())
+                            .find(|c| !c.is_extra())
+                            .is_some_and(|c| c.kind() == "*");
                         for name in names
                             .iter()
                             .copied()
@@ -207,7 +217,10 @@ pub(crate) fn type_text(root: Node<'_>, source: &[u8]) -> String {
                 work.extend(fields.into_iter().rev());
             }
             "parenthesized_type" => {
-                if let Some(inner) = node.named_child(0) {
+                if let Some(inner) = node
+                    .named_children(&mut node.walk())
+                    .find(|n| n.kind() != "comment")
+                {
                     work.push(Part::Node(inner));
                 }
             }
@@ -773,6 +786,29 @@ impl<'a> Dispatch<'a> {
         }
         Vec::new()
     }
+    /// Checks direct fields and fields promoted through embedded structs/types.
+    fn has_field(&self, root: &'a str, name: &str) -> bool {
+        let mut queue = VecDeque::from([root]);
+        let mut visited = HashSet::new();
+        for _ in 0..2048 {
+            let Some(owner) = queue.pop_front() else {
+                return false;
+            };
+            if !visited.insert(owner) {
+                continue;
+            }
+            let Some(facts) = self.types.get(owner) else {
+                continue;
+            };
+            if facts.fields.contains_key(name) {
+                return true;
+            }
+            for embedded in &facts.embeds {
+                queue.push_back(embedded.name);
+            }
+        }
+        false
+    }
     pub(crate) fn annotate(
         &self,
         call: Node<'_>,
@@ -832,18 +868,7 @@ impl<'a> Dispatch<'a> {
         };
         let available = self.method_set(receiver.ty, name, receiver.addressable);
         let qualified = self.qualified(receiver.ty.name);
-        if available.is_empty()
-            && self
-                .types
-                .get(receiver.ty.name)
-                .is_some_and(|facts| facts.fields.contains_key(name))
-        {
-            signature.go_value_call = Some(Box::new(rgctl_plugin_api::GoValueCall {
-                arity: (!signature.arguments.iter().any(|a| a.spread)
-                    && signature.arguments.len() != 1)
-                    .then_some(signature.arguments.len()),
-                ..Default::default()
-            }));
+        if available.is_empty() && self.has_field(receiver.ty.name, name) {
             for relation in relations {
                 relation.indirect_call = true;
                 relation.dispatch = None;
@@ -1041,36 +1066,70 @@ fn go_build_constraint(path: &Path, header: &[u8], imports_c: bool) -> Option<Bo
         "sparc64",
         "wasm",
     ];
-    let stem = path.file_stem()?.to_str()?;
     let mut conditions = Vec::new();
     if imports_c {
         conditions.push("cgo");
     }
-    let stem = if let Some(stem) = stem.strip_suffix("_test") {
-        conditions.push("_test");
-        stem
-    } else {
-        stem
-    };
-    if let Some((head, last)) = stem.rsplit_once('_') {
-        if ARCH.contains(&last) {
-            conditions.push(last);
-            if let Some((_, os)) = head.rsplit_once('_')
-                && OS.contains(&os)
-            {
-                conditions.push(os);
+    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+        let stem = if let Some(stem) = stem.strip_suffix("_test") {
+            conditions.push("_test");
+            stem
+        } else {
+            stem
+        };
+        if let Some((head, last)) = stem.rsplit_once('_') {
+            if ARCH.contains(&last) {
+                conditions.push(last);
+                if let Some((_, os)) = head.rsplit_once('_')
+                    && OS.contains(&os)
+                {
+                    conditions.push(os);
+                }
+            } else if OS.contains(&last) {
+                conditions.push(last);
             }
-        } else if OS.contains(&last) {
-            conditions.push(last);
         }
     }
     if let Ok(header) = std::str::from_utf8(header) {
-        conditions.extend(
-            header
-                .lines()
-                .map(str::trim)
-                .filter(|line| line.starts_with("//go:build ") || line.starts_with("// +build ")),
-        );
+        let mut go_build = Vec::new();
+        let mut plus_build = Vec::new();
+        let mut pending_plus_build = Vec::new();
+        let mut in_block_comment = false;
+        for raw_line in header.lines() {
+            let line = raw_line.trim();
+            if in_block_comment {
+                if let Some((_, rest)) = line.split_once("*/") {
+                    in_block_comment = false;
+                    if rest.trim().is_empty() {
+                        plus_build.append(&mut pending_plus_build);
+                    }
+                }
+                continue;
+            }
+            if line.is_empty() {
+                plus_build.append(&mut pending_plus_build);
+                continue;
+            }
+            if line.starts_with("/*") {
+                if !line.contains("*/") {
+                    in_block_comment = true;
+                }
+                continue;
+            }
+            if line.starts_with("//go:build ") || line.starts_with("//go:build\t") {
+                go_build.push(line);
+            } else if line.starts_with("// +build ") || line.starts_with("// +build\t") {
+                pending_plus_build.push(line);
+            } else if !line.starts_with("//") {
+                pending_plus_build.clear();
+            }
+        }
+        // Per Go 1.17+ `go/build`: `//go:build` supersedes legacy `// +build` lines.
+        if !go_build.is_empty() {
+            conditions.extend(go_build);
+        } else {
+            conditions.extend(plus_build);
+        }
     }
     (!conditions.is_empty()).then(|| conditions.join("\n").into_boxed_str())
 }

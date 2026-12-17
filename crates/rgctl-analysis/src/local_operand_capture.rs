@@ -58,6 +58,10 @@ impl OperandAnchors {
             .sort_by_key(|(span, id, _)| (span.start, span.end, id.0));
         result
     }
+
+    pub(super) fn has_slot(&self, scoped: &str) -> bool {
+        self.slots.contains_key(scoped)
+    }
 }
 
 impl CfgBuilder<'_> {

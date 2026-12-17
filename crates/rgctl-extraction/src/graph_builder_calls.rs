@@ -14,6 +14,8 @@ impl GraphBuilder {
                 (matches!(source, "javascript" | "typescript")
                     && matches!(target, "javascript" | "typescript"))
                     || (matches!(source, "c" | "cpp") && matches!(target, "c" | "cpp"))
+                    || (matches!(source, "jcl" | "cobol" | "pli")
+                        && matches!(target, "jcl" | "cobol" | "pli"))
                     || ((relation.dispatch.is_some()
                         || relation.import_call.is_some()
                         || relation.call_binding == CallBinding::Qualified)

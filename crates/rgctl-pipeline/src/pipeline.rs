@@ -185,20 +185,37 @@ impl ProcessingPipeline {
         };
         // A scan may cover a subtree of its repository. An unrelated output
         // directory, however, cannot supply module declarations or source paths.
-        let store_contains_source = source_root.starts_with(store)
-            || source_root
-                .canonicalize()
-                .ok()
-                .zip(store.canonicalize().ok())
-                .is_some_and(|(source, store)| source.starts_with(store));
-        let repo_root = if store_contains_source {
-            store
+        let repo_root: std::borrow::Cow<'_, Path> = if source_root.starts_with(store) {
+            std::borrow::Cow::Borrowed(store)
+        } else if let Some((canon_source, canon_store)) = source_root
+            .canonicalize()
+            .ok()
+            .zip(store.canonicalize().ok())
+            && let Ok(rel_sub) = canon_source.strip_prefix(&canon_store)
+        {
+            let depth = rel_sub.components().count();
+            let mut peeled = source_root;
+            let mut ok = true;
+            for _ in 0..depth {
+                match peeled.parent() {
+                    Some(parent) => peeled = parent,
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok && !peeled.as_os_str().is_empty() && peeled.exists() {
+                std::borrow::Cow::Borrowed(peeled)
+            } else {
+                std::borrow::Cow::Owned(canon_store)
+            }
         } else {
-            source_root
+            std::borrow::Cow::Borrowed(source_root)
         };
         let mut extractor = Extractor::new(Arc::clone(&self.registry))
             .with_lossless(self.config.lossless)
-            .with_repo_root(repo_root);
+            .with_repo_root(repo_root.as_ref());
         if let Some(ref facts) = facts {
             extractor = extractor.with_facts_cache(Arc::clone(facts));
         }
@@ -285,7 +302,11 @@ impl ProcessingPipeline {
             .iter()
             .any(|path| path.extension().is_some_and(|ext| ext == "go"))
             .then_some(&extractor);
-        rgctl_extraction::callable_resolution::mark_current_with_go(store, repo_root, go_context)?;
+        rgctl_extraction::callable_resolution::mark_current_with_go(
+            store,
+            repo_root.as_ref(),
+            go_context,
+        )?;
         if !annotation_args.is_empty()
             && let Some(parent) = snapshot_path.parent()
         {

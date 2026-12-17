@@ -22,6 +22,10 @@ pub struct LanguageSemantics {
     /// Native fact identities or targets depend on the physical source path.
     /// Such facts may be reused at that path, but not transplanted by content.
     pub path_sensitive_facts: bool,
+    /// Native facts depend on the file's basename (e.g. Go `_GOOS`/`_GOARCH`/`_test`
+    /// build-constraint suffixes), not its directory path. Relocating a file with the
+    /// same basename remains cache-reusable after package re-qualification.
+    pub filename_sensitive_facts: bool,
     pub call_namespace: CallNamespace,
     pub function_items_capture: bool,
     pub observe_bindings: BindingObserver,
@@ -45,6 +49,7 @@ impl LanguageSemantics {
             id,
             version: 2,
             path_sensitive_facts: false,
+            filename_sensitive_facts: false,
             call_namespace,
             function_items_capture,
             observe_bindings,

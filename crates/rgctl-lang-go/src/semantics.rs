@@ -4,7 +4,7 @@ pub(crate) static SEMANTICS: LanguageSemantics = {
     let mut rules =
         LanguageSemantics::new("go", CallNamespace::Values, true, no_additional_bindings);
     rules.version = 11;
-    rules.path_sensitive_facts = true;
+    rules.filename_sensitive_facts = true;
     rules.dispatch_policy = rgctl_plugin_api::DispatchPolicy::EmbeddingPromotion;
     rules.signature_matcher = Some(|declaration, call| {
         rgctl_plugin_api::match_call(rgctl_plugin_api::SignatureDialect::Go, declaration, call)
@@ -220,34 +220,19 @@ pub(crate) fn callable_signature(
 }
 
 pub(crate) fn unparen(mut node: Node<'_>) -> Node<'_> {
-    while node.kind() == "parenthesized_expression" {
-        let Some(inner) = node.named_child(0) else {
+    for _ in 0..2048 {
+        if node.kind() != "parenthesized_expression" {
+            break;
+        }
+        let Some(inner) = node
+            .named_children(&mut node.walk())
+            .find(|child| child.kind() != "comment")
+        else {
             break;
         };
         node = inner;
     }
     node
-}
-
-pub(crate) fn returned_identifier(node: Node<'_>) -> Option<Node<'_>> {
-    if node.child_by_field_name("result")?.kind() != "function_type" {
-        return None;
-    }
-    let body = node.child_by_field_name("body")?;
-    let list = body
-        .named_children(&mut body.walk())
-        .find(|n| n.kind() == "statement_list")?;
-    let mut cursor = list.walk();
-    let mut statements = list
-        .named_children(&mut cursor)
-        .filter(|n| n.kind() != "comment");
-    let ret = statements.next()?;
-    if ret.kind() != "return_statement" || statements.next().is_some() {
-        return None;
-    }
-    let values = ret.named_child(0)?;
-    let value = unparen(values.named_child(0)?);
-    (values.named_child_count() == 1 && value.kind() == "identifier").then_some(value)
 }
 
 pub(crate) struct Calls<'a> {
@@ -342,140 +327,6 @@ impl<'a> Calls<'a> {
         Some((head, false, arguments))
     }
 
-    pub(crate) fn value_call(
-        &self,
-        call: Node<'_>,
-        source: &[u8],
-        bindings: &CallFileIndex<'_>,
-        package: Option<&str>,
-        indirect: bool,
-    ) -> Option<rgctl_plugin_api::GoValueCall> {
-        // The grammar can parse f[i](x) as a conversion. The resolved head
-        // distinguishes indexing a value from instantiating a function or type.
-        let may_return_multiple = |node| {
-            matches!(
-                unparen(node).kind(),
-                "call_expression" | "type_conversion_expression"
-            )
-        };
-        if call.kind() == "type_conversion_expression" {
-            return indirect.then(|| rgctl_plugin_api::GoValueCall {
-                arity: call
-                    .child_by_field_name("operand")
-                    .filter(|&arg| !may_return_multiple(arg))
-                    .map(|_| 1),
-                ..Default::default()
-            });
-        }
-        let head = unparen(call.child_by_field_name("function")?);
-        let mut factory = None;
-        match head.kind() {
-            "identifier" => {
-                let name = head.utf8_text(source).ok()?;
-                // In a well-typed Go call a value binding in callee position
-                // has a callable type, including named types and captured aliases.
-                if bindings.go_binding_role(name, head.start_byte()) != Some(GoBindingRole::Value) {
-                    return None;
-                }
-            }
-            // Reflection receives the target arguments in a slice. Its length
-            // and even the method name may come entirely from runtime input.
-            "selector_expression"
-                if head
-                    .child_by_field_name("field")
-                    .and_then(|n| n.utf8_text(source).ok())
-                    .is_some_and(|name| matches!(name, "Call" | "CallSlice")) =>
-            {
-                return Some(rgctl_plugin_api::GoValueCall::default());
-            }
-            "selector_expression"
-                if unparen(head.child_by_field_name("operand")?).kind() == "call_expression" => {}
-            "unary_expression" | "type_assertion_expression" | "func_literal" => {}
-            "index_expression" => {
-                let base = unparen(head.child_by_field_name("operand")?);
-                if base.kind() == "identifier"
-                    && !bindings
-                        .go_binding_contains(base.utf8_text(source).ok()?, base.start_byte())
-                {
-                    return None;
-                }
-            }
-            "call_expression" => {
-                let producer = unparen(head.child_by_field_name("function")?);
-                if producer.kind() == "identifier"
-                    && let Ok(name) = producer.utf8_text(source)
-                    && !bindings.go_binding_contains(name, producer.start_byte())
-                    && let Some(package) = package
-                {
-                    factory = Some(format!("{package}.{name}").into_boxed_str());
-                }
-            }
-            _ => return None,
-        }
-        let args = call.child_by_field_name("arguments")?;
-        let mut count = 0;
-        let mut expands = false;
-        let mut call_argument = false;
-        for argument in args
-            .named_children(&mut args.walk())
-            .filter(|n| !n.is_extra())
-        {
-            count += 1;
-            expands |= argument.kind() == "variadic_argument";
-            call_argument |= may_return_multiple(argument);
-        }
-        let arity = (!expands && !(count == 1 && call_argument)).then_some(count);
-        Some(rgctl_plugin_api::GoValueCall {
-            arity,
-            factory,
-            ..Default::default()
-        })
-    }
-
-    pub(crate) fn possible_iterator(
-        &self,
-        expr: Node<'_>,
-        source: &[u8],
-        owner: usize,
-        bindings: &CallFileIndex<'_>,
-    ) -> bool {
-        let expr = unparen(expr);
-        if matches!(
-            expr.kind(),
-            "int_literal"
-                | "interpreted_string_literal"
-                | "raw_string_literal"
-                | "composite_literal"
-        ) {
-            return false;
-        }
-        self.evidence(expr, source, owner, bindings)
-            .is_none_or(|ty| {
-                let s = ty.spelling.trim_start();
-                !s.starts_with(['[', '*'])
-                    && !s.starts_with("map[")
-                    && !s.starts_with("chan ")
-                    && !s.starts_with("<-chan ")
-                    && !matches!(
-                        s,
-                        "string"
-                            | "int"
-                            | "int8"
-                            | "int16"
-                            | "int32"
-                            | "int64"
-                            | "uint"
-                            | "uint8"
-                            | "uint16"
-                            | "uint32"
-                            | "uint64"
-                            | "uintptr"
-                            | "rune"
-                            | "byte"
-                    )
-            })
-    }
-
     fn evidence(
         &self,
         mut node: Node<'_>,
@@ -502,7 +353,9 @@ impl<'a> Calls<'a> {
                     self.parameters.get(&(owner, name)).map(|ty| (*ty).clone())
                 }
                 "parenthesized_expression" => {
-                    node = node.named_child(0)?;
+                    node = node
+                        .named_children(&mut node.walk())
+                        .find(|child| child.kind() != "comment")?;
                     continue;
                 }
                 _ => None,

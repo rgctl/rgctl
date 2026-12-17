@@ -1672,8 +1672,7 @@ pub(crate) fn local_write_sources(node: Node<'_>) -> Vec<(Node<'_>, Option<Node<
             }
             "variable_declarator"
             | "initialized_variable_definition"
-            | "initialized_identifier"
-            | "var_spec" => {
+            | "initialized_identifier" => {
                 if let Some(target) = root.child_by_field_name("name") {
                     out.push((
                         target,
@@ -1681,6 +1680,27 @@ pub(crate) fn local_write_sources(node: Node<'_>) -> Vec<(Node<'_>, Option<Node<
                             .or_else(|| initializer_after_equals(root))
                             .map(scalar),
                     ));
+                }
+            }
+            "var_spec" => {
+                let mut cursor = root.walk();
+                let targets: Vec<_> = root.children_by_field_name("name", &mut cursor).collect();
+                let value = root
+                    .child_by_field_name("value")
+                    .or_else(|| initializer_after_equals(root));
+                if targets.len() > 1 {
+                    let mut values = value
+                        .filter(|v| v.kind() == "expression_list")
+                        .into_iter()
+                        .flat_map(|v| {
+                            let mut c = v.walk();
+                            v.named_children(&mut c).collect::<Vec<_>>()
+                        });
+                    for target in targets {
+                        out.push((target, values.next()));
+                    }
+                } else if let Some(target) = targets.into_iter().next() {
+                    out.push((target, value.map(scalar)));
                 }
             }
             "type_switch_statement" => {
