@@ -1,8 +1,8 @@
 //! Regression tests for UTF-8-safe signature truncation in `depth.rs`.
 //!
-//! wdw regression: a C++ lambda whose signature exceeded 120 bytes and contained
-//! a CJK character aborted the whole `discover` run because the truncation used a
-//! fixed byte index (`&t[..117]`) that landed inside a multi-byte character.
+//! A C++ lambda whose signature exceeded 120 bytes and contained a CJK character
+//! aborted the whole `discover` run because truncation used a fixed byte index
+//! (`&t[..117]`) that landed inside a multi-byte character.
 
 use super::*;
 

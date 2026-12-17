@@ -135,17 +135,19 @@ fn is_false_positive(value: &str) -> bool {
 }
 
 fn redact(value: &str) -> String {
-    // Count and slice by *characters*, not bytes: a fixed byte slice panics on
-    // multi-byte values, and a byte-based length guard would let a short CJK
-    // secret fall through and be revealed in full by the head/tail split below.
-    let chars: Vec<char> = value.chars().collect();
-    if chars.len() <= 8 {
-        "***".to_string()
-    } else {
-        let head: String = chars[..4].iter().collect();
-        let tail: String = chars[chars.len() - 4..].iter().collect();
-        format!("{head}...{tail}")
+    // Keep head and tail as UTF-8 byte offsets without allocating a char buffer.
+    let char_count = value.chars().count();
+    if char_count <= 8 {
+        return "***".to_string();
     }
+
+    let mut chars = value.char_indices();
+    let head_end = chars.nth(4).map(|(index, _)| index);
+    let tail_start = value.char_indices().rev().nth(3).map(|(index, _)| index);
+    let (Some(head_end), Some(tail_start)) = (head_end, tail_start) else {
+        return "***".to_string();
+    };
+    format!("{}...{}", &value[..head_end], &value[tail_start..])
 }
 
 fn detect_high_entropy(line: &str) -> Option<DetectedSecret> {

@@ -458,17 +458,13 @@ pub fn using_declaration_relation(node: Node, source: &[u8], file_path: &str) ->
 /// a UTF-8 character boundary.
 ///
 /// Signatures are truncated for display only. A fixed byte slice (`&s[..n]`)
-/// panics whenever `n` lands inside a multi-byte character — the wdw regression
-/// where a CJK lambda signature aborted the whole `discover` run.
+/// panics whenever `n` lands inside a multi-byte character, aborting `discover`
+/// for a long C++ lambda signature containing CJK text.
 fn char_safe_prefix(s: &str, max_bytes: usize) -> &str {
     if s.len() <= max_bytes {
         return s;
     }
-    let mut end = max_bytes.min(s.len());
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
+    &s[..s.floor_char_boundary(max_bytes)]
 }
 
 #[cfg(test)]

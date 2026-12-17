@@ -310,7 +310,7 @@ pub fn run(ctx: &CliContext, args: ClonesArgs) -> Result<()> {
         cand,
         report.schema_version.max(CLONE_REPORT_SCHEMA_VERSION),
         report.group_count,
-        &report.graph_digest[..report.graph_digest.len().min(12)]
+        hash_prefix(&report.graph_digest)
     ))?;
     if let Some(t) = report.threshold {
         ctx.stdout_line(&format!("threshold={t:.3}"))?;
@@ -355,11 +355,7 @@ pub fn run(ctx: &CliContext, args: ClonesArgs) -> Result<()> {
 /// Hashes are ASCII today, but the cut stays on a character boundary so a
 /// future non-ASCII digest can never panic on a fixed byte index.
 fn hash_prefix(hash: &str) -> &str {
-    let mut end = hash.len().min(12);
-    while end > 0 && !hash.is_char_boundary(end) {
-        end -= 1;
-    }
-    &hash[..end]
+    &hash[..hash.floor_char_boundary(12)]
 }
 
 #[cfg(test)]
