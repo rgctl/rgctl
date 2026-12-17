@@ -63,9 +63,6 @@ pub struct CallableSignature {
     pub owner_type_parameters: Vec<SignatureTypeParameter>,
     pub parameters: Vec<SignatureParameter>,
     pub return_type: Option<TypeEvidence>,
-    /// Source build constraint shared by Go method declarations compiled together.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub go_build_constraint: Option<Box<str>>,
 }
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SignatureArgument {

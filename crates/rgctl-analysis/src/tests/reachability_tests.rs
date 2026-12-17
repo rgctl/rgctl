@@ -23,15 +23,14 @@ impl ReachabilityLanguage for Language<'_> {
 #[test]
 fn combines_indexed_edges_and_borrowed_invocation_evidence() {
     let [root, contract, callback_site, callback, unrelated] = [1, 2, 3, 4, 5].map(Uuid::from_u128);
-    let mut graph = ReachabilityIndex {
-        bodies: [root, contract, callback_site, callback, unrelated]
-            .into_iter()
-            .collect(),
-        ..Default::default()
-    };
+    let mut graph = ReachabilityIndex::default();
+    for body in [root, contract, callback_site, callback, unrelated] {
+        graph.record_body(body);
+    }
     graph.record_edge(root, contract, EdgeType::Calls);
     graph.record_edge(callback_site, contract, EdgeType::Overrides);
     graph.record_edge(callback_site, root, EdgeType::Calls);
+    graph.finalize();
     let invocations = [(callback_site, callback)];
 
     assert_eq!(

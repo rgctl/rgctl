@@ -116,7 +116,8 @@ pub(crate) fn lower_operand_roots(
         lowerer.diagnostic(function, OperandDiagnosticKind::MalformedSyntax)?;
     }
     lowerer.parameters(function)?;
-    let mut stack: Vec<_> = roots.iter().rev().copied().collect();
+    let mut stack: Vec<_> = Vec::with_capacity(roots.len().max(32));
+    stack.extend(roots.iter().rev().copied());
     while let Some(node) = stack.pop() {
         if lowerer.is_callable_boundary(node) {
             // Keep the creation/definition value in its enclosing procedure;
@@ -1043,7 +1044,7 @@ impl<'a> Lowerer<'a> {
                 | "instance_expression"
         ) || go_indexed_invocation(node, self.facts.language)
         {
-            if go_indexed_invocation(node, self.facts.language) {
+            if kind == "type_conversion_expression" {
                 self.diagnostic(node, OperandDiagnosticKind::InvocationShape)?;
             }
             ExpressionKind::CallResult(self.call(node, id, depth + 1)?)
@@ -1446,7 +1447,7 @@ impl<'a> Lowerer<'a> {
                 nodes
             }
         };
-        let mut values = Vec::new();
+        let mut values: smallvec::SmallVec<[ExpressionId; 4]> = smallvec::SmallVec::new();
         for value in nodes {
             values.push(self.expression(value, 0)?);
         }
@@ -1583,7 +1584,9 @@ fn may_have_local_write_sources(kind: &str) -> bool {
 
 /// Native simple-local write operands. Complex patterns intentionally have no
 /// whole-value alias mapping. This helper never parses or walks a second tree.
-pub(crate) fn local_write_sources(node: Node<'_>) -> Vec<(Node<'_>, Option<Node<'_>>)> {
+pub(crate) fn local_write_sources(
+    node: Node<'_>,
+) -> smallvec::SmallVec<[(Node<'_>, Option<Node<'_>>); 2]> {
     fn scalar(value: Node<'_>) -> Node<'_> {
         if value.kind() == "expression_list" && value.named_child_count() == 1 {
             value.named_child(0).unwrap_or(value)
@@ -1591,7 +1594,7 @@ pub(crate) fn local_write_sources(node: Node<'_>) -> Vec<(Node<'_>, Option<Node<
             value
         }
     }
-    let mut out = Vec::new();
+    let mut out = smallvec::SmallVec::new();
     let mut worklist: smallvec::SmallVec<[(Node<'_>, usize); 8]> = smallvec::smallvec![(node, 0)];
     while let Some((mut root, depth)) = worklist.pop() {
         if depth >= EXPRESSION_DEPTH_LIMIT {
@@ -1684,20 +1687,20 @@ pub(crate) fn local_write_sources(node: Node<'_>) -> Vec<(Node<'_>, Option<Node<
             }
             "var_spec" => {
                 let mut cursor = root.walk();
-                let targets: Vec<_> = root.children_by_field_name("name", &mut cursor).collect();
+                let targets: smallvec::SmallVec<[Node<'_>; 2]> =
+                    root.children_by_field_name("name", &mut cursor).collect();
                 let value = root
                     .child_by_field_name("value")
                     .or_else(|| initializer_after_equals(root));
                 if targets.len() > 1 {
-                    let mut values = value
-                        .filter(|v| v.kind() == "expression_list")
-                        .into_iter()
-                        .flat_map(|v| {
-                            let mut c = v.walk();
-                            v.named_children(&mut c).collect::<Vec<_>>()
-                        });
+                    let expr_list = value.filter(|v| v.kind() == "expression_list");
+                    let mut val_cursor = expr_list.map(|v| v.walk());
+                    let mut val_iter = expr_list
+                        .zip(val_cursor.as_mut())
+                        .map(|(v, c)| v.named_children(c));
                     for target in targets {
-                        out.push((target, values.next()));
+                        let rhs = val_iter.as_mut().and_then(|it| it.next());
+                        out.push((target, rhs));
                     }
                 } else if let Some(target) = targets.into_iter().next() {
                     out.push((target, value.map(scalar)));

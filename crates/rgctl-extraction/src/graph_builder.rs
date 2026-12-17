@@ -175,6 +175,7 @@ pub(crate) enum NonInheritancePlan {
     Imported {
         from_id: Option<Uuid>,
         binding_id: Option<Uuid>,
+        binding_start: Option<u32>,
         to_id: Option<Uuid>,
     },
     Standard {
@@ -187,12 +188,15 @@ pub(crate) enum NonInheritancePlan {
 }
 
 // A multi-name Go variable declaration shares a single start byte.
-type GoBodiesAtOffset = SmallVec<[(Box<str>, Uuid); 1]>;
+type GoBodiesAtOffset = SmallVec<[(std::borrow::Cow<'static, str>, Uuid); 1]>;
 
 /// Builds graph nodes and edges from extracted data.
 #[derive(Default)]
 pub struct GraphBuilder {
     has_go_types: bool,
+    go_dispatch_indexed: bool,
+    go_package_ids_cache: Option<FxHashMap<u32, u32>>,
+    go_owners_cache: FxHashMap<u32, FxHashMap<Box<str>, SmallVec<[Uuid; 1]>>>,
     go_embedded_fields: Vec<(Uuid, u32, Box<str>)>,
     go_aliases: Vec<(Uuid, u32, Box<str>)>,
     go_body_offsets: FxHashMap<(u32, u32), GoBodiesAtOffset>,
@@ -298,7 +302,7 @@ pub struct GraphBuilder {
     ecmascript_local_imports: FxHashMap<u32, FxHashMap<Box<str>, Vec<u32>>>,
     import_paths: FxHashMap<String, SmallVec<[u32; 1]>>,
     /// A Go import path can name a package independently of its final path segment.
-    go_import_package_names: FxHashMap<Box<str>, FxHashSet<Box<str>>>,
+    go_import_package_names: FxHashMap<Box<str>, SmallVec<[Box<str>; 1]>>,
     go_file_imports: FxHashMap<u32, imports::GoFileImports>,
     import_callable_names: FxHashMap<u32, FxHashMap<String, Vec<Uuid>>>,
     import_file_languages: FxHashMap<u32, Box<str>>,
@@ -1096,10 +1100,12 @@ impl GraphBuilder {
             prep,
             metrics.as_ref(),
         );
-        if symbol.language_str() == Some("go")
-            && let Some(sig) = owned_signature.as_deref()
-        {
-            merge_go::persist_go_signature(&mut node, sig);
+        if symbol.language_str() == Some("go") {
+            merge_go::persist_go_signature(
+                &mut node,
+                symbol.go_build_constraint.as_deref(),
+                owned_signature.as_deref(),
+            );
         }
         if self.spill.is_none() {
             let capability = dispatch::capability(symbol);
@@ -1238,10 +1244,15 @@ impl GraphBuilder {
                 || symbol.package_initializer)
             && let Some(offset) = symbol.start_byte
         {
+            let body_name: std::borrow::Cow<'static, str> = if symbol.name == "init" {
+                std::borrow::Cow::Borrowed("init")
+            } else {
+                std::borrow::Cow::Owned(symbol.name.clone())
+            };
             self.go_body_offsets
                 .entry((file_intern, offset))
                 .or_default()
-                .push((symbol.name.as_str().into(), id));
+                .push((body_name, id));
         }
         if symbol.language_str() == Some("go")
             && matches!(
@@ -1291,10 +1302,10 @@ impl GraphBuilder {
                 },
             );
         }
+        if let Some(condition) = symbol.go_build_constraint.as_deref() {
+            self.go_structural.add_conditional_method(id, condition);
+        }
         if let Some(signature) = owned_signature.or_else(|| symbol.callable_signature.clone()) {
-            if let Some(condition) = signature.go_build_constraint.as_deref() {
-                self.go_structural.add_conditional_method(id, condition);
-            }
             self.callable_signatures.insert(id, signature);
         }
     }
@@ -1600,9 +1611,9 @@ impl GraphBuilder {
             }
         }
 
+        self.link_import_declarations();
         self.index_dispatch_members();
         self.build_c_preferred_impl();
-        self.link_import_declarations();
 
         self.indexes_built = true;
 
@@ -2317,9 +2328,10 @@ impl GraphBuilder {
             NonInheritancePlan::Imported {
                 from_id,
                 binding_id,
+                binding_start,
                 to_id,
             } => {
-                self.apply_import_plan(relation, from_id, binding_id, to_id);
+                self.apply_import_plan(relation, from_id, binding_id, binding_start, to_id);
                 Ok(())
             }
             NonInheritancePlan::Standard {
@@ -2391,9 +2403,10 @@ impl GraphBuilder {
                 NonInheritancePlan::Imported {
                     from_id,
                     binding_id,
+                    binding_start,
                     to_id,
                 } => {
-                    self.apply_import_plan(relation, from_id, binding_id, to_id);
+                    self.apply_import_plan(relation, from_id, binding_id, binding_start, to_id);
                     Ok(())
                 }
                 NonInheritancePlan::Standard {
@@ -2418,10 +2431,11 @@ impl GraphBuilder {
             if let NonInheritancePlan::Imported {
                 from_id,
                 binding_id,
+                binding_start,
                 to_id,
             } = self.resolve_import_plan(relation)
             {
-                self.apply_import_plan(relation, from_id, binding_id, to_id);
+                self.apply_import_plan(relation, from_id, binding_id, binding_start, to_id);
             }
             return Ok(());
         }
@@ -3038,8 +3052,20 @@ impl GraphBuilder {
     fn visit_go_method_sets(&mut self, mut emit: impl FnMut(&mut Self, Uuid, Uuid, EdgeType)) {
         self.resolve_go_aliases();
         self.prepare_dispatch();
+        // Release Pass-1/Pass-2 Go lookup tables before allocating GoMethodSets.
+        self.go_body_offsets.clear();
+        self.go_body_offsets.shrink_to_fit();
+        self.go_file_imports.clear();
+        self.go_file_imports.shrink_to_fit();
+        self.go_import_package_names.clear();
+        self.go_import_package_names.shrink_to_fit();
+        self.go_owners_cache.clear();
+        self.go_owners_cache.shrink_to_fit();
         if self.has_go_types {
-            let packages = self.go_package_ids();
+            let packages = self
+                .go_package_ids_cache
+                .take()
+                .unwrap_or_else(|| self.go_package_ids());
             let sets = self
                 .go_structural
                 .method_sets(&self.override_resolver, |owner| {
@@ -3048,9 +3074,10 @@ impl GraphBuilder {
                         .and_then(|file| packages.get(file))
                         .copied()
                 });
+            let mut witnesses = Vec::new();
             for &interface in sets.interfaces() {
                 for &owner in sets.candidates(interface) {
-                    let matches = sets.witnesses(
+                    if sets.witnesses(
                         &self.override_resolver,
                         &self.go_structural,
                         owner,
@@ -3061,15 +3088,16 @@ impl GraphBuilder {
                                 .map(|sig| sig.owner_type_parameters.as_slice())
                                 .unwrap_or_default()
                         },
-                    );
-                    if let Some(methods) = matches {
+                        &mut witnesses,
+                    ) {
                         emit(self, owner, interface, EdgeType::Implements);
-                        for (implementation, contract) in methods {
+                        for &(implementation, contract) in &witnesses {
                             emit(self, implementation, contract, EdgeType::Overrides);
                         }
                     }
                 }
             }
+            self.go_structural = go_structural::GoStructural::default();
         }
     }
 
@@ -4235,9 +4263,11 @@ pub(crate) fn build_node_from_symbol(
         }
     }
     if symbol.language_str() == Some("go") {
-        if let Some(sig) = symbol.callable_signature.as_deref() {
-            merge_go::persist_go_signature(&mut node, sig);
-        }
+        merge_go::persist_go_signature(
+            &mut node,
+            symbol.go_build_constraint.as_deref(),
+            symbol.callable_signature.as_deref(),
+        );
         if symbol.symbol_type == SymbolType::TypeAlias && symbol.dispatch_kind.is_some() {
             node.properties
                 .insert("dispatch_kind".into(), "class".into());

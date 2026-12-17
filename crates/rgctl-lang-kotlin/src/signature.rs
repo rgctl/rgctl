@@ -245,7 +245,6 @@ pub(crate) fn declaration(
         return_type: symbol.return_type.as_deref().map(|t| evidence(t, &vars)),
         type_parameters: method,
         owner_type_parameters: inherited,
-        ..Default::default()
     })
 }
 

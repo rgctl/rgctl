@@ -1255,13 +1255,10 @@ pub(crate) fn run_full_analysis(
                         "Blast engine snapshot unchanged — skipping rewrite"
                     );
                 }
-            } else {
-                let blast_snap = engine.to_engine_snapshot(graph_digest.clone());
-                if let Err(err) = blast_snap.write_to_path(&blast_path) {
-                    warn!(error = %err, "Failed to save blast engine snapshot");
-                } else if verbose {
-                    debug!(path = %blast_path.display(), "Blast engine snapshot saved");
-                }
+            } else if let Err(err) = engine.write_engine_snapshot(&graph_digest, &blast_path) {
+                warn!(error = %err, "Failed to save blast engine snapshot");
+            } else if verbose {
+                debug!(path = %blast_path.display(), "Blast engine snapshot saved");
             }
         }
         profile.blast_snapshot.secs = secs(blast_snap_start.elapsed());

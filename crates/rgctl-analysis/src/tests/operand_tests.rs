@@ -522,9 +522,7 @@ fn python_binary_operator_is_not_treated_as_field_or_local_write() {
     assert!(
         cfg.operands.local_writes.iter().all(|w| {
             cfg.operands
-                .local_slots
-                .get(w.slot.0 as usize)
-                .and_then(|&n| cfg.operands.operand_name(n))
+                .local_slot_name(w.slot)
                 .is_some_and(|name| matches!(name, "self" | "x"))
         }),
         "arithmetic binary_operator must not invent local writes: {:?}",
@@ -560,9 +558,9 @@ fn go_shadowed_capture_gets_distinct_declared_slot() {
     );
     let declared = write_slots[0];
     assert!(
-        facts.declared_local_slots.contains(&declared),
-        "shadowing local `x` must be recorded in declared_local_slots: {:?}",
-        facts.declared_local_slots
+        facts.is_declared_local_slot(declared),
+        "shadowing local `x` must be marked declared on its local slot: {:?}",
+        facts.local_slots
     );
     assert!(
         read_slots.iter().any(|&slot| slot != declared),
@@ -578,10 +576,9 @@ fn go_unnamed_parameters_do_not_create_empty_local_slots() {
     assert!(facts.valid_references());
     assert_eq!(facts.formals.len(), 2);
     assert!(
-        facts
-            .local_slots
-            .iter()
-            .all(|&name_id| facts.operand_name(name_id).is_some_and(|n| !n.is_empty())),
+        facts.local_slots.iter().all(|&slot| facts
+            .operand_name(slot.name_id())
+            .is_some_and(|n| !n.is_empty())),
         "unnamed Go parameters must not bind empty local slots: {:?}",
         facts.local_slots
     );
@@ -597,12 +594,7 @@ fn go_multi_name_zero_init_var_spec_writes_all_names() {
         .local_writes
         .iter()
         .filter(|w| w.value.is_some())
-        .filter_map(|w| {
-            facts
-                .local_slots
-                .get(w.slot.0 as usize)
-                .and_then(|&id| facts.operand_name(id))
-        })
+        .filter_map(|w| facts.local_slot_name(w.slot))
         .collect();
     assert!(
         written_names.contains(&"a") && written_names.contains(&"b"),

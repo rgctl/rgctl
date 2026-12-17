@@ -24,7 +24,7 @@ impl GraphBuilder {
     pub(crate) fn compose_go_method_sets(
         nodes: &[Node],
         edges: &mut Vec<Edge>,
-        seen: &mut std::collections::HashSet<(Uuid, Uuid, EdgeType)>,
+        seen: &mut rustc_hash::FxHashSet<(Uuid, Uuid, EdgeType)>,
     ) {
         let go_path = |node: &Node| {
             node.file_path
@@ -219,18 +219,30 @@ impl GraphBuilder {
     }
 }
 
-pub(super) fn persist_go_signature(node: &mut Node, sig: &CallableSignature) {
-    if let Some(condition) = &sig.go_build_constraint {
+pub(super) fn persist_go_signature(
+    node: &mut Node,
+    go_build_constraint: Option<&str>,
+    sig: Option<&CallableSignature>,
+) {
+    if let Some(condition) = go_build_constraint {
         node.properties
-            .insert("go_build_constraint".into(), condition.to_string());
+            .insert("go_build_constraint".into(), condition.to_owned());
     }
-    if !sig.owner_type_parameters.is_empty() {
-        let names = sig
+    if let Some(sig) = sig
+        && !sig.owner_type_parameters.is_empty()
+    {
+        let cap: usize = sig
             .owner_type_parameters
             .iter()
-            .map(|p| p.name.as_ref())
-            .collect::<Vec<_>>()
-            .join(",");
+            .map(|p| p.name.len() + 1)
+            .sum();
+        let mut names = String::with_capacity(cap);
+        for (i, p) in sig.owner_type_parameters.iter().enumerate() {
+            if i > 0 {
+                names.push(',');
+            }
+            names.push_str(p.name.as_ref());
+        }
         node.properties
             .insert("go_receiver_parameters".into(), names);
     }

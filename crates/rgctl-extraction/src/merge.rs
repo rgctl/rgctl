@@ -38,7 +38,7 @@ struct GoFileImports {
     defaults: FxHashSet<Box<str>>,
     // GO111MODULE=off chooses the first matching directory in GOPATH.
     // Preserve that choice even when only a shadowed copy is admitted so far.
-    selected_directories: FxHashMap<Box<str>, Box<str>>,
+    selected_directories: Option<Box<FxHashMap<Box<str>, Box<str>>>>,
 }
 
 #[derive(Debug)]
@@ -290,7 +290,11 @@ fn candidate_norm_segments(repo_name: &str, file_path: &str, qualified_name: &st
 
 impl CrossRepoExportIndex {
     /// Build export indexes from merged (already namespaced) non-stub nodes.
-    pub fn build(nodes: &[Node], node_repo: &HashMap<Uuid, usize>, repo_names: &[String]) -> Self {
+    pub fn build<S: std::hash::BuildHasher>(
+        nodes: &[Node],
+        node_repo: &HashMap<Uuid, usize, S>,
+        repo_names: &[String],
+    ) -> Self {
         let mut index = Self::default();
         for node in nodes {
             if node.node_type == NodeType::File {
@@ -340,6 +344,7 @@ impl CrossRepoExportIndex {
                 if let Some(directory) = node.get_property("go_resolved_directory") {
                     imports
                         .selected_directories
+                        .get_or_insert_with(Default::default)
                         .insert(module.into(), directory.into());
                 }
             }
@@ -420,7 +425,12 @@ impl CrossRepoExportIndex {
             .and_then(|files| files.get(rec.from_file.as_str()));
         let selected_directory = |path: &str| {
             source_imports
-                .and_then(|imports| imports.selected_directories.get(path))
+                .and_then(|imports| {
+                    imports
+                        .selected_directories
+                        .as_deref()
+                        .and_then(|dirs| dirs.get(path))
+                })
                 .map(AsRef::as_ref)
         };
         let selected = |package: &GoExportPackage| {
@@ -714,13 +724,17 @@ pub fn merge_repositories_with_remap(
     let mut repo_names = Vec::with_capacity(repos.len());
     let mut merged_nodes = Vec::new();
     let mut merged_edges = Vec::new();
-    let mut node_repo = HashMap::new();
-    let mut route_canonical = HashMap::new();
-    let mut seen_edges = HashSet::new();
+    let mut node_repo: FxHashMap<Uuid, usize> = FxHashMap::default();
+    let mut route_canonical: FxHashMap<String, Uuid> = FxHashMap::default();
+    let mut seen_edges: FxHashSet<(Uuid, Uuid, EdgeType)> = FxHashSet::default();
     let mut parked_with_repo = Vec::new();
 
     for (repo_idx, (rgctl, repo_name)) in merge_inputs(repos)?.into_iter().enumerate() {
         let input = MmappedGraphSnapshot::open(&rgctl.join(SNAPSHOT_FILE))?.prepared()?;
+        merged_nodes.reserve(input.nodes.len());
+        node_repo.reserve(input.nodes.len());
+        merged_edges.reserve(input.edges.len());
+        seen_edges.reserve(input.edges.len());
 
         // IDs in edges and parked records belong to this input snapshot. Assign
         // their final merged IDs once, including canonical routes shared by inputs.
@@ -767,8 +781,8 @@ pub fn merge_repositories_with_remap(
     let mut cross_repo_edges_resolved = 0usize;
     let mut stubs_rewired = 0usize;
     let mut ambiguous_skipped = 0usize;
-    let mut stubs_to_prune: HashSet<Uuid> = HashSet::new();
-    let mut stub_remaining_degree: HashMap<Uuid, usize> = HashMap::new();
+    let mut stubs_to_prune: FxHashSet<Uuid> = FxHashSet::default();
+    let mut stub_remaining_degree: FxHashMap<Uuid, usize> = FxHashMap::default();
     let stub_ids: FxHashSet<Uuid> = merged_nodes
         .iter()
         .filter(|n| is_external_stub(n))
@@ -786,6 +800,9 @@ pub fn merge_repositories_with_remap(
     }
 
     let mut pending_go = Vec::new();
+    // Batch `(from, stub)` edge drops so stub rewiring stays O(E) instead of O(|stubs| × E).
+    let mut stub_edges_to_drop: FxHashSet<(Uuid, Uuid)> = FxHashSet::default();
+    let mut resolved_stubs_seen: FxHashSet<Uuid> = FxHashSet::default();
     for (src_repo, mut rec) in parked_with_repo {
         let targets = match export_index.resolve_parked(&rec, src_repo) {
             ResolveOutcome::Resolved(target) => smallvec::smallvec![target],
@@ -805,30 +822,8 @@ pub fn merge_repositories_with_remap(
         };
         let edge_type = relation_type_to_edge_type(rec.relation_type);
         if let Some(stub) = rec.stub_node_id {
-            // Remove any existing `from -> stub` edges before inserting `from -> target`
-            // so we never create duplicate `(from, target, edge_type)` edges.
-            let before_len = merged_edges.len();
-            merged_edges.retain(|e| {
-                let drop_it = e.from == rec.from_node_id && e.to == stub;
-                if drop_it {
-                    seen_edges.remove(&(e.from, e.to, e.edge_type));
-                }
-                !drop_it
-            });
-            let removed = before_len - merged_edges.len();
-            if removed > 0 {
-                stubs_rewired += 1;
-                if let Some(deg) = stub_remaining_degree.get_mut(&stub) {
-                    *deg = deg.saturating_sub(removed);
-                    if *deg == 0 {
-                        stubs_to_prune.insert(stub);
-                    }
-                } else {
-                    stubs_to_prune.insert(stub);
-                }
-            } else if stub_remaining_degree.get(&stub).copied().unwrap_or(0) == 0 {
-                stubs_to_prune.insert(stub);
-            }
+            stub_edges_to_drop.insert((rec.from_node_id, stub));
+            resolved_stubs_seen.insert(stub);
         }
 
         for target in targets {
@@ -839,6 +834,28 @@ pub fn merge_repositories_with_remap(
             if seen_edges.insert(key) {
                 merged_edges.push(edge);
                 cross_repo_edges_resolved += 1;
+            }
+        }
+    }
+
+    if !stub_edges_to_drop.is_empty() {
+        let mut rewired_pairs: FxHashSet<(Uuid, Uuid)> = FxHashSet::default();
+        merged_edges.retain(|e| {
+            let pair = (e.from, e.to);
+            if stub_edges_to_drop.contains(&pair) {
+                seen_edges.remove(&(e.from, e.to, e.edge_type));
+                rewired_pairs.insert(pair);
+                if let Some(deg) = stub_remaining_degree.get_mut(&e.to) {
+                    *deg = deg.saturating_sub(1);
+                }
+                return false;
+            }
+            true
+        });
+        stubs_rewired = rewired_pairs.len();
+        for stub in resolved_stubs_seen {
+            if stub_remaining_degree.get(&stub).copied().unwrap_or(0) == 0 {
+                stubs_to_prune.insert(stub);
             }
         }
     }
@@ -857,6 +874,14 @@ pub fn merge_repositories_with_remap(
         }
     }
 
+    // Drop merge-resolution indexes before composing Go method sets or populating MemoryBackend.
+    drop(export_index);
+    drop(node_repo);
+    drop(route_canonical);
+    drop(stub_ids);
+    drop(stub_remaining_degree);
+    drop(stubs_to_prune);
+
     if repos.len() > 1 {
         crate::GraphBuilder::compose_go_method_sets(
             &merged_nodes,
@@ -864,6 +889,7 @@ pub fn merge_repositories_with_remap(
             &mut seen_edges,
         );
     }
+    drop(seen_edges);
     let mut backend = MemoryBackend::new();
     backend.insert_nodes_batch(merged_nodes)?;
     backend.insert_edges_batch(merged_edges)?;

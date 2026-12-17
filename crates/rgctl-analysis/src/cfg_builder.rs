@@ -1157,7 +1157,7 @@ struct CfgBuilder<'a> {
     /// One-time warn when statement recursion hits [`MAX_CFG_STATEMENT_DEPTH`].
     stmt_walk_depth_warned: bool,
     /// Lexical block frames: bare local name → scoped id (`x` or `x#N`).
-    scope_frames: Vec<HashMap<String, String>>,
+    scope_frames: Vec<crate::hash_maps::FxHashMap<String, String>>,
     module_mode: bool,
     /// Monotonic id for shadowed locals (`x#1`, `x#2`, …).
     next_shadow_id: u32,
@@ -1207,7 +1207,7 @@ impl<'a> CfgBuilder<'a> {
             expr_walk_depth_warned: false,
             statement_depth: 0,
             stmt_walk_depth_warned: false,
-            scope_frames: vec![HashMap::new()],
+            scope_frames: vec![crate::hash_maps::FxHashMap::default()],
             module_mode: false,
             next_shadow_id: 1,
             block_scope_entered: false,
@@ -1216,7 +1216,8 @@ impl<'a> CfgBuilder<'a> {
     }
 
     fn push_scope_frame(&mut self) {
-        self.scope_frames.push(HashMap::new());
+        self.scope_frames
+            .push(crate::hash_maps::FxHashMap::default());
     }
 
     fn pop_scope_frame(&mut self) {
@@ -1225,13 +1226,17 @@ impl<'a> CfgBuilder<'a> {
         }
     }
 
-    fn resolve_local(&self, bare: &str) -> String {
+    fn resolve_local_ref<'s>(&'s self, bare: &'s str) -> &'s str {
         for frame in self.scope_frames.iter().rev() {
             if let Some(scoped) = frame.get(bare) {
-                return scoped.clone();
+                return scoped.as_str();
             }
         }
-        bare.to_string()
+        bare
+    }
+
+    fn resolve_local(&self, bare: &str) -> String {
+        self.resolve_local_ref(bare).to_owned()
     }
 
     fn bind_local(&mut self, bare: &str) -> String {
@@ -1240,7 +1245,8 @@ impl<'a> CfgBuilder<'a> {
             .iter()
             .rev()
             .any(|frame| frame.contains_key(bare))
-            || (self.language == "go" && self.operand_anchors.has_slot(bare));
+            || (self.cfg.operands.language == crate::operands::OperandLanguage::Go
+                && self.operand_anchors.has_slot(bare));
         let scoped = if shadowed {
             let id = self.next_shadow_id;
             self.next_shadow_id = id.saturating_add(1);

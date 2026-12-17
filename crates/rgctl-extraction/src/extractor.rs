@@ -31,12 +31,14 @@ pub struct Extractor {
     go_path: Option<Arc<GoPath>>,
 }
 
+type GoPathPackageCache = rustc_hash::FxHashMap<Box<str>, Option<(PathBuf, Arc<str>)>>;
+
 /// Explicit GOPATH source roots in Go search order. Cache a directory lookup
 /// (including a miss) once per imported package for concurrent file workers.
 #[derive(Default)]
 struct GoPath {
     roots: Vec<PathBuf>,
-    packages: std::sync::RwLock<HashMap<String, Option<PathBuf>>>,
+    packages: std::sync::RwLock<GoPathPackageCache>,
 }
 
 impl GoPath {
@@ -55,7 +57,7 @@ impl GoPath {
         })
     }
 
-    fn directory(&self, import: &str) -> Option<PathBuf> {
+    fn lookup_entry(&self, import: &str) -> Option<(PathBuf, Arc<str>)> {
         if let Some(target) = self
             .packages
             .read()
@@ -65,7 +67,7 @@ impl GoPath {
             return target.clone();
         }
         let path = Path::new(import);
-        let dir = (!import.is_empty()
+        let entry: Option<(PathBuf, Arc<str>)> = (!import.is_empty()
             && path
                 .components()
                 .all(|part| matches!(part, std::path::Component::Normal(_))))
@@ -75,12 +77,26 @@ impl GoPath {
                 .map(|root| root.join(path))
                 .find(|p| p.is_dir())
         })
-        .flatten();
+        .flatten()
+        .map(|dir| {
+            let raw = dir.to_string_lossy().replace('\\', "/");
+            let trimmed = raw.trim_start_matches("./").trim_end_matches('/');
+            let normalized = Arc::<str>::from(format!("{trimmed}/"));
+            (dir, normalized)
+        });
         self.packages
             .write()
             .unwrap_or_else(|e| e.into_inner())
-            .insert(import.to_owned(), dir.clone());
-        dir
+            .insert(import.into(), entry.clone());
+        entry
+    }
+
+    fn directory(&self, import: &str) -> Option<PathBuf> {
+        self.lookup_entry(import).map(|(dir, _)| dir)
+    }
+
+    fn normalized_dir_prefix(&self, import: &str) -> Option<Arc<str>> {
+        self.lookup_entry(import).map(|(_, prefix)| prefix)
     }
 
     fn import_path(&self, dir: &Path) -> Option<String> {
@@ -285,7 +301,7 @@ impl Extractor {
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .iter()
-                .map(|(name, dir)| (name.clone(), dir.clone()))
+                .map(|(name, entry)| (name.to_string(), entry.as_ref().map(|(dir, _)| dir.clone())))
                 .collect()
         })
     }
@@ -412,14 +428,21 @@ impl Extractor {
                         .zip(self.repo_root.as_ref())
                         .and_then(|(module, root)| {
                             let relative = import.strip_prefix(module)?;
-                            (relative.is_empty() || relative.starts_with('/'))
-                                .then(|| root.join(relative.trim_start_matches('/')))
+                            (relative.is_empty() || relative.starts_with('/')).then(|| {
+                                let dir = root.join(relative.trim_start_matches('/'));
+                                let raw = dir.to_string_lossy().replace('\\', "/");
+                                let trimmed = raw.trim_start_matches("./").trim_end_matches('/');
+                                format!("{trimmed}/").into_boxed_str()
+                            })
                         })
-                        .or_else(|| self.go_path.as_ref()?.directory(import));
+                        .or_else(|| {
+                            self.go_path
+                                .as_ref()?
+                                .normalized_dir_prefix(import)
+                                .map(|s| s.as_ref().into())
+                        });
                     if let Some(dir) = target {
-                        let raw = dir.to_string_lossy().replace('\\', "/");
-                        let trimmed = raw.trim_start_matches("./").trim_end_matches('/');
-                        binding.target_file = Some(format!("{trimmed}/").into_boxed_str());
+                        binding.target_file = Some(dir);
                     }
                 }
             }

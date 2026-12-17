@@ -3,9 +3,7 @@
 use super::args::OutputFormat;
 use super::context::CliContext;
 use anyhow::{Context, Result, bail};
-use rgctl_analysis::{
-    CfgPdgArchive, CfgPdgArchiveMmap, StreamingCfgPdgArchiveWriter, stable_record_uuid,
-};
+use rgctl_analysis::{CfgPdgArchive, CfgPdgArchiveMmap, StreamingCfgPdgArchiveWriter};
 use rgctl_extraction::{MergeReport, merge::merge_repositories_with_remap};
 use rgctl_graph::SnapshotNodeStore;
 use std::path::PathBuf;
@@ -19,6 +17,8 @@ pub fn run(ctx: &CliContext, args: MergeArgs) -> Result<()> {
     if args.repos.is_empty() {
         bail!("rgctl merge requires at least one repository path");
     }
+    // Store `(archive_path, repo_name, [(offset, len, old_id, new_id)])` instead of
+    // keeping every input mmap open simultaneously; sort by file offset for sequential reads.
     let mut archives = Vec::new();
     let report =
         merge_repositories_with_remap(&args.repos, &args.output_dir, |dir, name, digest, remap| {
@@ -28,12 +28,14 @@ pub fn run(ctx: &CliContext, args: MergeArgs) -> Result<()> {
             if path.is_file() {
                 match CfgPdgArchiveMmap::open(&path) {
                     Ok(archive) if archive.graph_digest() == Some(digest) => {
-                        let ids: Vec<_> = archive
-                            .function_ids()
-                            .into_iter()
-                            .filter_map(|id| remap.get(&id).map(|&new| (id, new)))
-                            .collect();
-                        archives.push((archive, name.to_owned(), ids));
+                        let mut entries = Vec::new();
+                        archive.for_each_primary_toc_entry(|old, offset, len| {
+                            if let Some(&new) = remap.get(&old) {
+                                entries.push((offset, len, old, new));
+                            }
+                        });
+                        entries.sort_unstable_by_key(|&(offset, _, _, _)| offset);
+                        archives.push((path, name.to_owned(), entries));
                     }
                     Ok(_) => {}
                     Err(err) => {
@@ -69,24 +71,14 @@ pub fn run(ctx: &CliContext, args: MergeArgs) -> Result<()> {
         let mut writer =
             StreamingCfgPdgArchiveWriter::create_preserving(&path, merged_digest, &[])?;
         let mut scratch = Vec::new();
-        for (archive, name, ids) in archives {
-            for (old, new) in ids {
-                let Some(mut record) = archive.load_record(old)? else {
-                    continue;
-                };
-                let Some(file) = record.file_path.as_deref() else {
-                    continue;
-                };
-                if record.function_id != old {
-                    continue;
+        for (archive_path, name, entries) in archives {
+            let archive = CfgPdgArchiveMmap::open(&archive_path)?;
+            for (offset, len, old, new) in entries {
+                if let Some(alias) =
+                    archive.rewrite_record_header_at(offset, len, old, new, &name, &mut scratch)?
+                {
+                    writer.append(new, Some(alias), &scratch)?;
                 }
-                let path = format!("{name}/{file}");
-                let alias = stable_record_uuid(&path, &record.function_name, &record.code_hash);
-                record.file_path = Some(path);
-                record.function_id = new;
-                scratch.clear();
-                bincode::serialize_into(&mut scratch, &record)?;
-                writer.append(new, Some(alias), &scratch)?;
             }
         }
         writer.finish()?;

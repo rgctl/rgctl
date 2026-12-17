@@ -163,22 +163,22 @@ impl OverrideResolver {
         // cannot hide their implementation; unrelated overloads remain present.
         for method in self.methods.values() {
             if let Some(owner) = self.types.get_mut(&method.owner) {
-                owner
-                    .methods
-                    .entry(method.name.clone())
-                    .or_default()
-                    .push(method.id);
+                if let Some(bucket) = owner.methods.get_mut(method.name.as_ref()) {
+                    bucket.push(method.id);
+                } else {
+                    owner.methods.insert(method.name.clone(), vec![method.id]);
+                }
             }
         }
         for &(owner, id) in &self.additional_owners {
             if let Some(facts) = self.types.get_mut(&owner)
                 && let Some(method) = self.methods.get(&id)
             {
-                facts
-                    .methods
-                    .entry(method.name.clone())
-                    .or_default()
-                    .push(id);
+                if let Some(bucket) = facts.methods.get_mut(method.name.as_ref()) {
+                    bucket.push(id);
+                } else {
+                    facts.methods.insert(method.name.clone(), vec![id]);
+                }
             }
         }
         for facts in self.types.values_mut() {

@@ -3,6 +3,7 @@
 use rgctl_graph::override_resolution::OverrideResolver;
 use rgctl_plugin_api::{DispatchPolicy, DispatchTypeKind, HeritageKind};
 use rustc_hash::{FxHashMap as HashMap, FxHashSet as HashSet};
+use smallvec::SmallVec;
 use uuid::Uuid;
 
 #[derive(Default)]
@@ -12,24 +13,48 @@ pub(super) struct GoStructural {
     go_build_aliases: HashMap<Box<str>, Vec<Box<str>>>,
     go_conditional_methods: HashMap<Uuid, usize>,
     go_conditions: HashMap<Box<str>, usize>,
+    type_ids: HashMap<Uuid, u32>,
 }
 
-#[derive(Clone, Eq, PartialEq, Hash, Ord, PartialOrd)]
-struct Selector {
-    name: Box<str>,
-    private_package: Option<u32>,
+type SelectorId = u32;
+
+#[derive(Default)]
+struct SelectorInterner<'a> {
+    ids: HashMap<(&'a str, Option<u32>), SelectorId>,
+}
+
+impl<'a> SelectorInterner<'a> {
+    fn intern(&mut self, name: &'a str, private_package: Option<u32>) -> SelectorId {
+        let key = (name, private_package);
+        if let Some(&id) = self.ids.get(&key) {
+            return id;
+        }
+        let id = self.ids.len() as SelectorId;
+        self.ids.insert(key, id);
+        id
+    }
 }
 
 #[derive(Default)]
 struct MethodSet {
-    // Two source paths at the same depth make a concrete selector ambiguous.
-    members: HashMap<Selector, Vec<Uuid>>,
+    // Sorted by SelectorId. Two source paths at the same depth make a concrete selector ambiguous.
+    members: Vec<(SelectorId, SmallVec<[Uuid; 1]>)>,
 }
 
 impl GoStructural {
     /// Additional structural signature when the declaring package resolves a Go alias.
     pub(super) fn add_alias_contract(&mut self, id: Uuid, identity: Box<str>) {
         self.go_alias_contracts.insert(id, identity);
+    }
+
+    /// Temporarily extract the dense type-ID interner so callers can intern IDs
+    /// while holding an immutable borrow on `GraphBuilder`.
+    pub(super) fn take_type_ids(&mut self) -> HashMap<Uuid, u32> {
+        std::mem::take(&mut self.type_ids)
+    }
+
+    pub(super) fn restore_type_ids(&mut self, type_ids: HashMap<Uuid, u32>) {
+        self.type_ids = type_ids;
     }
 
     /// This source declaration is one of several build alternatives for a package type.
@@ -56,19 +81,44 @@ impl GoStructural {
         self.go_conditional_methods.insert(method, condition_id);
     }
 
-    fn go_method_set(
+    fn go_method_set<'a>(
         &self,
-        resolver: &OverrideResolver,
+        resolver: &'a OverrideResolver,
+        interner: &mut SelectorInterner<'a>,
         root: Uuid,
+        kind: DispatchTypeKind,
         interface: bool,
         package: &impl Fn(Uuid) -> Option<u32>,
     ) -> MethodSet {
-        let mut result = MethodSet::default();
+        let has_relevant_bases = resolver.bases(root).iter().any(|&(_, heritage)| {
+            heritage == HeritageKind::Embedding
+                || (kind == DispatchTypeKind::Interface && heritage == HeritageKind::Interface)
+        });
+        if !has_relevant_bases {
+            let mut members = Vec::new();
+            for (name, methods) in resolver.method_families(root) {
+                if methods.is_empty() {
+                    continue;
+                }
+                let private_package = if name.starts_with(char::is_uppercase) {
+                    None
+                } else {
+                    package(root)
+                };
+                let sel = interner.intern(name, private_package);
+                members.push((sel, SmallVec::from_slice(methods)));
+            }
+            if members.len() > 1 {
+                members.sort_unstable_by_key(|(sel, _)| *sel);
+            }
+            return MethodSet { members };
+        }
+        let mut result_members: HashMap<SelectorId, SmallVec<[Uuid; 1]>> = HashMap::default();
         let mut frontier = HashMap::from_iter([(root, 1u8)]);
         let mut visited = HashSet::default();
-        let mut conditional_selectors = HashSet::default();
+        let mut conditional_selectors: HashSet<SelectorId> = HashSet::default();
         while !frontier.is_empty() {
-            let mut layer = HashMap::<Selector, Vec<(u8, &[Uuid])>>::default();
+            let mut layer = HashMap::<SelectorId, SmallVec<[(u8, &[Uuid]); 2]>>::default();
             let mut next = HashMap::<Uuid, u8>::default();
             visited.extend(frontier.keys().copied());
             for (owner, guaranteed) in frontier {
@@ -77,20 +127,18 @@ impl GoStructural {
                 } else {
                     guaranteed
                 };
-                let Some(kind) = resolver.type_kind(owner) else {
+                let Some(owner_kind) = resolver.type_kind(owner) else {
                     continue;
                 };
                 for (name, methods) in resolver.method_families(owner) {
-                    let selector = Selector {
-                        name: name.into(),
-                        private_package: if name.starts_with(char::is_uppercase) {
-                            None
-                        } else {
-                            package(owner)
-                        },
+                    let private_package = if name.starts_with(char::is_uppercase) {
+                        None
+                    } else {
+                        package(owner)
                     };
+                    let selector = interner.intern(name, private_package);
                     if !interface
-                        && result.members.contains_key(&selector)
+                        && result_members.contains_key(&selector)
                         && !conditional_selectors.contains(&selector)
                     {
                         continue;
@@ -102,7 +150,7 @@ impl GoStructural {
                 }
                 for &(base, heritage) in resolver.bases(owner) {
                     if heritage != HeritageKind::Embedding
-                        && !(kind == DispatchTypeKind::Interface
+                        && !(owner_kind == DispatchTypeKind::Interface
                             && heritage == HeritageKind::Interface)
                     {
                         continue;
@@ -113,7 +161,7 @@ impl GoStructural {
                     }
                 }
             }
-            for (name, families) in layer {
+            for (selector, families) in layer {
                 // A nearer selector shadows deeper declarations only in builds
                 // which actually admit its declaration.
                 if !interface {
@@ -123,16 +171,16 @@ impl GoStructural {
                                 .iter()
                                 .all(|id| self.go_conditional_methods.contains_key(id))
                     }) {
-                        conditional_selectors.insert(name.clone());
+                        conditional_selectors.insert(selector);
                     } else {
-                        conditional_selectors.remove(&name);
+                        conditional_selectors.remove(&selector);
                     }
                 }
-                let methods = result.members.entry(name).or_default();
+                let methods = result_members.entry(selector).or_default();
                 if interface || families.len() == 1 {
                     for (paths, family) in families {
                         if interface || paths < 2 {
-                            methods.extend(family);
+                            methods.extend(family.iter().copied());
                         }
                     }
                     continue;
@@ -163,21 +211,39 @@ impl GoStructural {
                             .iter()
                             .any(|m| !self.go_conditional_methods.contains_key(m));
                     if paths < 2 && unconditional == usize::from(always_present) {
-                        methods.extend(family.iter().filter(|id| {
-                            self.go_conditional_methods.get(id).is_none_or(|g| {
-                                guards.get(g).copied().unwrap_or_default() <= usize::from(paths > 0)
-                            })
-                        }));
+                        methods.extend(
+                            family
+                                .iter()
+                                .filter(|id| {
+                                    self.go_conditional_methods.get(id).is_none_or(|g| {
+                                        guards.get(g).copied().unwrap_or_default()
+                                            <= usize::from(paths > 0)
+                                    })
+                                })
+                                .copied(),
+                        );
                     }
                 }
             }
             frontier = next;
         }
-        for family in result.members.values_mut() {
-            family.sort_unstable();
-            family.dedup();
+        let mut members: Vec<(SelectorId, SmallVec<[Uuid; 1]>)> = result_members
+            .into_iter()
+            .filter_map(|(sel, mut family)| {
+                if family.is_empty() {
+                    return None;
+                }
+                if family.len() > 1 {
+                    family.sort_unstable();
+                    family.dedup();
+                }
+                Some((sel, family))
+            })
+            .collect();
+        if members.len() > 1 {
+            members.sort_unstable_by_key(|(sel, _)| *sel);
         }
-        result
+        MethodSet { members }
     }
 
     /// Only the smallest selector posting list for each contract is probed.
@@ -191,28 +257,39 @@ impl GoStructural {
         resolver: &OverrideResolver,
         package: impl Fn(Uuid) -> Option<u32>,
     ) -> GoMethodSets {
+        let mut types: Vec<(Uuid, DispatchTypeKind)> = resolver
+            .types()
+            .filter_map(|(id, kind, policy)| {
+                (policy == DispatchPolicy::EmbeddingPromotion).then_some((id, kind))
+            })
+            .collect();
+        types.sort_unstable_by_key(|(id, _)| *id);
+
+        let mut interner = SelectorInterner::default();
         let mut index = GoMethodSets::default();
-        for (id, kind, policy) in resolver.types() {
-            if policy != DispatchPolicy::EmbeddingPromotion {
+        index.sets.reserve(types.len() / 2);
+        for (id, kind) in types {
+            let interface = kind == DispatchTypeKind::Interface;
+            let methods =
+                self.go_method_set(resolver, &mut interner, id, kind, interface, &package);
+            if methods.members.is_empty() {
                 continue;
             }
-            let interface = kind == DispatchTypeKind::Interface;
-            let methods = self.go_method_set(resolver, id, interface, &package);
             if interface {
-                if !methods.members.is_empty() {
-                    index.interfaces.push(id);
-                }
+                index.interfaces.push(id);
             } else {
-                for name in methods.members.keys() {
-                    index.by_name.entry(name.clone()).or_default().push(id);
+                let needed = interner.ids.len();
+                if index.by_selector.len() < needed {
+                    index.by_selector.resize_with(needed, Vec::new);
+                }
+                for &(sel, _) in &methods.members {
+                    index.by_selector[sel as usize].push(id);
                 }
             }
             index.sets.insert(id, methods);
         }
-        index.interfaces.sort_unstable();
-        for owners in index.by_name.values_mut() {
-            owners.sort_unstable();
-        }
+        // `types` was pre-sorted by `id`, so `interfaces` and every posting list
+        // in `by_selector` are already in deterministic ascending UUID order.
         index
     }
 }
@@ -222,7 +299,7 @@ impl GoStructural {
 #[derive(Default)]
 pub struct GoMethodSets {
     sets: HashMap<Uuid, MethodSet>,
-    by_name: HashMap<Selector, Vec<Uuid>>,
+    by_selector: Vec<Vec<Uuid>>,
     interfaces: Vec<Uuid>,
 }
 impl GoMethodSets {
@@ -237,10 +314,10 @@ impl GoMethodSets {
         };
         required
             .members
-            .keys()
-            .map(|name| {
-                self.by_name
-                    .get(name)
+            .iter()
+            .map(|&(sel, _)| {
+                self.by_selector
+                    .get(sel as usize)
                     .map(Vec::as_slice)
                     .unwrap_or_default()
             })
@@ -257,17 +334,66 @@ impl GoMethodSets {
         owner: Uuid,
         interface: Uuid,
         parameters: impl Fn(Uuid) -> &'a [rgctl_plugin_api::SignatureTypeParameter],
-    ) -> Option<Vec<(Uuid, Uuid)>> {
-        let mut witnesses = Vec::new();
+        witnesses: &mut Vec<(Uuid, Uuid)>,
+    ) -> bool {
+        witnesses.clear();
+        let Some(required) = self.sets.get(&interface).map(|s| s.members.as_slice()) else {
+            return false;
+        };
+        let Some(actual) = self.sets.get(&owner).map(|s| s.members.as_slice()) else {
+            return false;
+        };
+        if actual.len() < required.len() {
+            return false;
+        }
+        // Fast membership pre-check over sorted SelectorId slices before touching
+        // OverrideResolver or comparing signatures.
+        let mut pos = 0usize;
+        for &(req_sel, _) in required {
+            if actual.len() - pos > 8 {
+                match actual[pos..].binary_search_by_key(&req_sel, |(s, _)| *s) {
+                    Ok(rel) => pos += rel + 1,
+                    Err(_) => return false,
+                }
+            } else {
+                while pos < actual.len() && actual[pos].0 < req_sel {
+                    pos += 1;
+                }
+                if pos == actual.len() || actual[pos].0 != req_sel {
+                    return false;
+                }
+                pos += 1;
+            }
+        }
         let mut substitutions = HashMap::default();
-        let required = &self.sets.get(&interface)?.members;
-        let actual = &self.sets.get(&owner)?.members;
-        let mut requirements: Vec<_> = required.iter().collect();
-        requirements.sort_unstable_by_key(|(selector, _)| *selector);
-        for (name, contracts) in requirements {
-            let bodies = actual.get(name)?;
+        let mut actual_pos = 0usize;
+        for (req_sel, contracts) in required {
+            let bodies = if actual.len() - actual_pos > 8 {
+                let rel = actual[actual_pos..]
+                    .binary_search_by_key(req_sel, |(s, _)| *s)
+                    .ok();
+                let Some(rel) = rel else {
+                    return false;
+                };
+                actual_pos += rel + 1;
+                actual[actual_pos - 1].1.as_slice()
+            } else {
+                while actual_pos < actual.len() && actual[actual_pos].0 < *req_sel {
+                    actual_pos += 1;
+                }
+                if actual_pos == actual.len() || actual[actual_pos].0 != *req_sel {
+                    return false;
+                }
+                actual_pos += 1;
+                actual[actual_pos - 1].1.as_slice()
+            };
             for &id in contracts {
-                let contract = resolver.method(id)?.identity.as_deref()?;
+                let Some(contract_method) = resolver.method(id) else {
+                    return false;
+                };
+                let Some(contract) = contract_method.identity.as_deref() else {
+                    return false;
+                };
                 let expected = policy
                     .go_alias_contracts
                     .get(&id)
@@ -295,7 +421,7 @@ impl GoMethodSets {
                     if signature == expected
                         || build_alias_match(signature, expected, &policy.go_build_aliases)
                         || instantiated_contract(
-                            resolver.method(id)?.owner,
+                            contract_method.owner,
                             expected,
                             signature,
                             parameters(id),
@@ -316,13 +442,13 @@ impl GoMethodSets {
                     }
                 }
                 if !matched {
-                    return None;
+                    return false;
                 }
             }
         }
         witnesses.sort_unstable();
         witnesses.dedup();
-        Some(witnesses)
+        true
     }
 }
 
@@ -361,14 +487,10 @@ fn build_alias_match(left: &str, right: &str, choices: &HashMap<Box<str>, Vec<Bo
         return true;
     }
     let has_choice = |s: &str| {
-        [
-            "0goAlias_",
-            "0goUnknownType",
-            "0goEmbeddedInterface",
-            "0goArrayLen",
-        ]
-        .iter()
-        .any(|marker| s.contains(marker))
+        (!choices.is_empty() && s.contains("0goAlias_"))
+            || s.contains("0goUnknownType")
+            || s.contains("0goEmbeddedInterface")
+            || s.contains("0goArrayLen")
     };
     if !has_choice(left) && !has_choice(right) {
         return false;
@@ -550,7 +672,7 @@ fn instantiated_contract<'a>(
         }
         return true;
     }
-    let mut inferred = Vec::new();
+    let mut inferred: SmallVec<[((Uuid, usize), &str); 4]> = SmallVec::new();
     let mut pattern = actual;
     while !pattern.is_empty() {
         let (token, rest) = signature_token(pattern);

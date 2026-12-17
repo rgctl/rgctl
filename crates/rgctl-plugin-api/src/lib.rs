@@ -213,6 +213,11 @@ pub struct Symbol {
     /// This Go variable owns an executable package initializer.
     #[serde(default, skip_serializing_if = "is_false")]
     pub package_initializer: bool,
+    /// Source build constraint shared by Go declarations compiled together.
+    /// Lives on `Symbol` (dropped after Pass-1) rather than `CallableSignature`
+    /// so non-Go signature tables avoid +16B/callable RSS bloat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub go_build_constraint: Option<Box<str>>,
 
     /// Exact declaring type when the callable QName encodes a trait/interface role.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -414,6 +419,7 @@ impl Default for Symbol {
             override_capability: None,
             dispatch_kind: None,
             package_initializer: false,
+            go_build_constraint: None,
             dispatch_owner: None,
             extension_receiver_type: None,
             extension_scope: None,
@@ -601,6 +607,10 @@ pub struct ImportBinding {
     /// An explicit show filter exists, even when its intersection is empty.
     #[serde(default)]
     pub has_show: bool,
+    /// The import syntax declared an explicit local alias (e.g. Go `alias "pkg"`).
+    /// Zero extra bytes in struct layout (fits in trailing bool padding).
+    #[serde(default)]
+    pub aliased: bool,
     /// Explicit namespace-prefix member filters.
     pub show: Vec<Box<str>>,
     pub hide: Vec<Box<str>>,

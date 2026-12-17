@@ -64,7 +64,14 @@ fn alias_arguments(input: &str) -> Option<(Vec<&str>, &str)> {
 pub(super) enum TypeTarget<'a> {
     Alias(u32, &'a str),
     Alternatives(String),
-    Defined(Uuid),
+    Defined(u32),
+}
+
+/// Reusable output scratch buffer for `expand_signature_aliases` to eliminate
+/// per-method heap allocations across 100k+ Go methods without tying lifetimes.
+#[derive(Default)]
+pub(super) struct ExpandScratch {
+    out: String,
 }
 
 pub(super) fn expand_signature_aliases<'a>(
@@ -72,11 +79,21 @@ pub(super) fn expand_signature_aliases<'a>(
     mut lookup: impl FnMut(u32, &str) -> Option<TypeTarget<'a>>,
     file: u32,
     params: &[SignatureTypeParameter],
+    scratch: &mut ExpandScratch,
 ) -> Option<String> {
-    let mut out = String::with_capacity(identity.len());
-    let mut active = FxHashSet::default();
-    let mut scopes: Vec<Vec<(&str, u32, &str, usize)>> = vec![Vec::new()];
-    let mut pending = vec![(file, identity, None, 0usize)];
+    use smallvec::SmallVec;
+    use std::fmt::Write as _;
+
+    scratch.out.clear();
+    if scratch.out.capacity() < identity.len() {
+        scratch.out.reserve(identity.len() - scratch.out.capacity());
+    }
+    type AliasScope<'s> = Vec<(&'s str, u32, &'s str, usize)>;
+    type ExpandFrame<'s> = (u32, &'s str, Option<(u32, &'s str)>, usize);
+    let mut active: FxHashSet<(u32, &'a str)> = FxHashSet::default();
+    let mut scopes: SmallVec<[AliasScope<'a>; 2]> = smallvec::smallvec![Vec::new()];
+    let mut pending: SmallVec<[ExpandFrame<'a>; 4]> =
+        smallvec::smallvec![(file, identity, None, 0usize)];
     // A chain of composite aliases can denote exponentially large text. If
     // expansion exceeds this budget, keep the selector eligible for matching.
     let budget = identity.len().saturating_mul(4).max(64 * 1024);
@@ -86,7 +103,7 @@ pub(super) fn expand_signature_aliases<'a>(
             let (token, tail) = rest.split_at(token_len(rest));
             rest = tail;
             work += 1;
-            if work > budget || out.len() > budget {
+            if work > budget || scratch.out.len() > budget {
                 return Some("0goUnknownContract".into());
             }
             if token.starts_with(char::is_whitespace) {
@@ -95,7 +112,7 @@ pub(super) fn expand_signature_aliases<'a>(
             if !token.starts_with(|c: char| c == '_' || c.is_alphabetic())
                 || (alias.is_none() && params.iter().any(|p| p.name.as_ref() == token))
             {
-                out.push_str(token);
+                scratch.out.push_str(token);
             } else if let Some(&(_, use_file, value, use_scope)) =
                 scopes[scope].iter().find(|(param, ..)| *param == token)
             {
@@ -104,8 +121,10 @@ pub(super) fn expand_signature_aliases<'a>(
                 continue 'frames;
             } else if let Some(target) = lookup(file, token) {
                 match target {
-                    TypeTarget::Alternatives(marker) => out.push_str(&marker),
-                    TypeTarget::Defined(id) => out.push_str(&format!("0goType_{}", id.simple())),
+                    TypeTarget::Alternatives(marker) => scratch.out.push_str(&marker),
+                    TypeTarget::Defined(id) => {
+                        let _ = write!(scratch.out, "0goT{id:x}");
+                    }
                     TypeTarget::Alias(decl_file, rhs) => {
                         let key = (decl_file, rhs);
                         if !active.insert(key) {
@@ -134,7 +153,7 @@ pub(super) fn expand_signature_aliases<'a>(
                     }
                 }
             } else {
-                out.push_str(match token {
+                scratch.out.push_str(match token {
                     "any" => "interface{}",
                     "byte" => "uint8",
                     "rune" => "int32",
@@ -146,13 +165,13 @@ pub(super) fn expand_signature_aliases<'a>(
             active.remove(&name);
         }
     }
-    if out == identity {
+    if scratch.out == identity {
         return None;
     }
-    if out.contains("func(") {
-        out = normalize_function_lists(&out);
+    if scratch.out.contains("func(") {
+        return Some(normalize_function_lists(&scratch.out));
     }
-    Some(out)
+    Some(scratch.out.clone())
 }
 
 // Preserve compact multiplicities even when aliases make adjacent parameter
@@ -189,7 +208,8 @@ fn normalize_function_lists(s: &str) -> String {
                     out.push(',');
                 }
                 if n > 1 {
-                    out.push_str(&format!("#{n}:"));
+                    use std::fmt::Write as _;
+                    let _ = write!(out, "#{n}:");
                 }
                 out.push_str(&ty);
             }

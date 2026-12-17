@@ -27,12 +27,8 @@ impl<'a> Imports<'a> {
         Self {
             index: ImportCallIndex::new(symbols),
             default_import: symbols.iter().find_map(|s| {
-                s.import_binding.as_ref()?;
-                if s.metadata
-                    .get("import_alias")
-                    .and_then(|v| v.as_str())
-                    .is_some()
-                {
+                let binding = s.import_binding.as_ref()?;
+                if binding.aliased {
                     return None;
                 }
                 s.start_byte
@@ -95,9 +91,22 @@ impl<'a> Imports<'a> {
         if self.default_import.is_some() {
             binding.unresolved = false;
         }
-        for relation in relations {
+        let mut binding = Some(binding);
+        let mut last_idx = None;
+        for (i, relation) in relations.iter().enumerate() {
             if !relation.indirect_call {
-                relation.import_call = Some(Box::new(binding.clone()));
+                last_idx = Some(i);
+            }
+        }
+        if let Some(last) = last_idx {
+            for (i, relation) in relations.iter_mut().enumerate() {
+                if !relation.indirect_call {
+                    if i == last {
+                        relation.import_call = binding.take().map(Box::new);
+                    } else if let Some(b) = binding.as_ref() {
+                        relation.import_call = Some(Box::new(b.clone()));
+                    }
+                }
             }
         }
     }
@@ -107,19 +116,27 @@ use rgctl_plugin_api::{
     CallSignature, CallableSignature, GoBindingRole, SignatureArgument, SignatureParameter,
     SignatureTypeParameter, TypeEvidence,
 };
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 pub(crate) fn callable_signature(
     node: Node<'_>,
     source: &[u8],
     symbol: &Symbol,
 ) -> CallableSignature {
-    let owner = format!(
-        "{}\u{1f}{}\u{1f}{}",
-        symbol.location.file,
-        symbol.qualified_name.as_deref().unwrap_or(&symbol.name),
-        symbol.identity_discriminator_str().unwrap_or("")
-    );
+    let mut owner_cache: Option<Box<str>> = None;
+    let mut owner_str = || -> Box<str> {
+        owner_cache
+            .get_or_insert_with(|| {
+                format!(
+                    "{}\u{1f}{}\u{1f}{}",
+                    symbol.location.file,
+                    symbol.qualified_name.as_deref().unwrap_or(&symbol.name),
+                    symbol.identity_discriminator_str().unwrap_or("")
+                )
+                .into_boxed_str()
+            })
+            .clone()
+    };
     let mut signature = CallableSignature::default();
     let interface_parameters = (node.kind() == "method_elem")
         .then(|| {
@@ -147,7 +164,7 @@ pub(crate) fn callable_signature(
                 if let Ok(name) = name.utf8_text(source) {
                     scope.push(SignatureTypeParameter {
                         name: name.into(),
-                        owner: owner.clone().into(),
+                        owner: owner_str(),
                         bounds: bounds.clone(),
                     });
                 }
@@ -171,7 +188,7 @@ pub(crate) fn callable_signature(
                             .owner_type_parameters
                             .push(SignatureTypeParameter {
                                 name: name.into(),
-                                owner: owner.clone().into(),
+                                owner: owner_str(),
                                 bounds: Vec::new(),
                             });
                     }
@@ -179,8 +196,14 @@ pub(crate) fn callable_signature(
             }
         }
     }
-    let mut scope = signature.owner_type_parameters.clone();
-    scope.extend(signature.type_parameters.iter().cloned());
+    let scope: Vec<SignatureTypeParameter> =
+        if signature.owner_type_parameters.is_empty() && signature.type_parameters.is_empty() {
+            Vec::new()
+        } else {
+            let mut s = signature.owner_type_parameters.clone();
+            s.extend(signature.type_parameters.iter().cloned());
+            s
+        };
     if let Some(parameters) = node.child_by_field_name("parameters") {
         for parameter in parameters.named_children(&mut parameters.walk()) {
             if !matches!(
@@ -236,14 +259,15 @@ pub(crate) fn unparen(mut node: Node<'_>) -> Node<'_> {
 }
 
 pub(crate) struct Calls<'a> {
-    generic: HashMap<&'a str, Option<&'a Symbol>>,
-    parameters: HashMap<(usize, &'a str), &'a TypeEvidence>,
-    bodies: HashMap<usize, usize>,
+    generic: FxHashMap<&'a str, Option<&'a Symbol>>,
+    parameters: FxHashMap<(usize, &'a str), &'a TypeEvidence>,
+    bodies: FxHashMap<usize, usize>,
 }
 impl<'a> Calls<'a> {
-    pub(crate) fn new(symbols: &'a [Symbol], bodies: HashMap<usize, usize>) -> Self {
-        let mut generic = HashMap::new();
-        let mut parameters = HashMap::new();
+    pub(crate) fn new(symbols: &'a [Symbol], bodies: FxHashMap<usize, usize>) -> Self {
+        let mut generic = FxHashMap::default();
+        let mut parameters = FxHashMap::default();
+        parameters.reserve(symbols.len());
         for (index, symbol) in symbols.iter().enumerate() {
             let Some(signature) = &symbol.callable_signature else {
                 continue;
@@ -375,17 +399,17 @@ impl<'a> Calls<'a> {
     ) -> CallSignature {
         let (arguments, indirect) = head;
         let mut signature = CallSignature::default();
-        let scope = declaration
-            .callable_signature
-            .as_deref()
-            .map(|sig| {
-                let mut scope = sig.owner_type_parameters.clone();
-                scope.extend(sig.type_parameters.iter().cloned());
-                scope
-            })
-            .unwrap_or_default();
         if !indirect {
             if let Some(arguments) = arguments {
+                let scope = declaration
+                    .callable_signature
+                    .as_deref()
+                    .map(|sig| {
+                        let mut scope = sig.owner_type_parameters.clone();
+                        scope.extend(sig.type_parameters.iter().cloned());
+                        scope
+                    })
+                    .unwrap_or_default();
                 signature.type_arguments = Some(if arguments.kind() == "type_arguments" {
                     arguments
                         .named_children(&mut arguments.walk())

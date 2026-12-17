@@ -1100,9 +1100,10 @@ struct ImportContextFiles {
     logical_root: PathBuf,
     base_root: Option<PathBuf>,
     files: Vec<String>,
+    is_go_file: Vec<bool>,
     by_path: FxHashMap<String, usize>,
     by_raw: FxHashMap<String, Option<usize>>,
-    dependencies: Vec<FxHashSet<usize>>,
+    dependencies: Vec<Vec<usize>>,
 }
 
 impl ImportContextFiles {
@@ -1120,6 +1121,7 @@ impl ImportContextFiles {
                 .filter(|s| !s.is_empty())
                 .map(|s| PathBuf::from(normalize_path_str(s))),
             files: Vec::new(),
+            is_go_file: Vec::new(),
             by_path: FxHashMap::default(),
             by_raw: FxHashMap::default(),
             dependencies: Vec::new(),
@@ -1165,9 +1167,11 @@ impl ImportContextFiles {
                 return file;
             }
             let file = self.files.len();
+            let is_go = key.ends_with(".go");
             self.by_path.insert(key.clone(), file);
             self.files.push(key);
-            self.dependencies.push(FxHashSet::default());
+            self.is_go_file.push(is_go);
+            self.dependencies.push(Vec::new());
             file
         });
         self.by_raw.insert(raw.to_owned(), file);
@@ -1178,7 +1182,10 @@ impl ImportContextFiles {
         if let (Some(source), Some(target)) = (source, target)
             && source != target
         {
-            self.dependencies[source].insert(target);
+            let deps = &mut self.dependencies[source];
+            if deps.last() != Some(&target) {
+                deps.push(target);
+            }
         }
     }
 
@@ -1231,14 +1238,19 @@ fn removed_go_paths(changes: &ChangeSet) -> Vec<&str> {
 #[derive(Default)]
 struct GoContext {
     packages: FxHashMap<PathBuf, usize>,
-    selectors: FxHashMap<String, (bool, FxHashSet<usize>)>,
+    selectors: FxHashMap<String, (bool, Vec<usize>)>,
 }
 impl GoContext {
     fn package(&mut self, context: &mut ImportContextFiles, file: usize) {
         let Some(dir) = Path::new(&context.files[file]).parent() else {
             return;
         };
-        let root = *self.packages.entry(dir.to_path_buf()).or_insert(file);
+        let root = if let Some(&existing) = self.packages.get(dir) {
+            existing
+        } else {
+            self.packages.insert(dir.to_path_buf(), file);
+            file
+        };
         context.link(Some(file), Some(root));
         context.link(Some(root), Some(file));
     }
@@ -1267,9 +1279,15 @@ impl GoContext {
                 rest.is_empty() || rest.starts_with(['(', '/'])
             });
         if contract || receiver {
-            let family = self.selectors.entry(name.to_owned()).or_default();
-            family.0 |= contract;
-            family.1.insert(file);
+            if let Some(family) = self.selectors.get_mut(name) {
+                family.0 |= contract;
+                if family.1.last() != Some(&file) {
+                    family.1.push(file);
+                }
+            } else {
+                self.selectors
+                    .insert(name.to_owned(), (contract, vec![file]));
+            }
         }
     }
 
@@ -1334,15 +1352,17 @@ impl GoContext {
             for name in names {
                 if let Some((contract, files)) = self.selectors.get_mut(&name) {
                     *contract |= declares_interface;
-                    files.insert(file);
+                    files.push(file);
                 }
             }
         }
-        for (contract, files) in self.selectors.into_values() {
+        for (contract, mut files) in self.selectors.into_values() {
             if !contract {
                 continue;
             }
-            let Some(&first) = files.iter().next() else {
+            files.sort_unstable();
+            files.dedup();
+            let Some(&first) = files.first() else {
                 continue;
             };
             for file in files {
@@ -1426,59 +1446,105 @@ fn source_import_context_paths(
         paths.sort();
         return Ok(paths);
     }
-    let mut owners = vec![None; base.node_count()];
-    let mut imports = vec![false; base.node_count()];
-    for row in 0..base.node_count() {
+    // Pack `(owner_file_idx, is_import)` into 4 B/node instead of 17 B/node.
+    const IMPORT_BIT: u32 = 1 << 31;
+    const OWNER_MASK: u32 = !IMPORT_BIT;
+    const OWNER_NONE: u32 = OWNER_MASK;
+    let unpack_owner = |packed: u32| -> Option<usize> {
+        let raw = packed & OWNER_MASK;
+        (raw != OWNER_NONE).then_some(raw as usize)
+    };
+    let mut packed_rows = vec![OWNER_NONE; base.node_count()];
+    for (row, slot) in packed_rows.iter_mut().enumerate() {
         if let Some(raw) = base.node_file_path_str(row)? {
-            owners[row] = context.intern(raw);
+            let owner = context.intern(raw);
             let kind = base.node_type_at(row)?;
-            imports[row] = kind == NodeType::Import;
+            let mut packed = owner.map_or(OWNER_NONE, |f| f as u32);
+            if kind == NodeType::Import {
+                packed |= IMPORT_BIT;
+            }
+            *slot = packed;
             if let Some(index) = go.as_mut()
-                && raw.ends_with(".go")
-                && let Some(file) = owners[row]
+                && let Some(file) = owner
+                && context.is_go_file[file]
             {
                 match kind {
                     NodeType::File => index.package(&mut context, file),
-                    NodeType::Function => index.method(
-                        file,
-                        base.node_name_str(row)?,
-                        base.node_signature_str(row)?,
-                        base.node_property_starts_with(row, "interface_method", "true")?,
-                        base.node_property_starts_with(row, "receiver_type", "")?,
-                    ),
+                    NodeType::Function => {
+                        let name = base.node_name_str(row)?;
+                        if name.starts_with("$lambda$") {
+                            continue;
+                        }
+                        // Inspect hot signature first to avoid paging cold NodeExtension
+                        // for ~99% of Go functions (P8).
+                        let sig = base.node_signature_str(row)?;
+                        let trimmed = sig.unwrap_or_default().trim_start();
+                        let sig_contract = trimmed
+                            .strip_prefix(name)
+                            .is_some_and(|s| s.trim_start().starts_with(['(', '/']));
+                        let sig_receiver = trimmed.strip_prefix("func").is_some_and(|s| {
+                            let rest = s.trim_start();
+                            rest.is_empty() || rest.starts_with(['(', '/'])
+                        });
+                        let is_plain_func = !sig_contract
+                            && !sig_receiver
+                            && trimmed.strip_prefix("func").is_some_and(|s| {
+                                let rest = s.trim_start();
+                                !rest.is_empty() && !rest.starts_with(['(', '/'])
+                            });
+                        let (prop_contract, prop_receiver) = if sig_contract
+                            || is_plain_func
+                            || (sig_receiver && !base.node_is_declaration_at(row)?)
+                        {
+                            (false, false)
+                        } else {
+                            base.node_two_properties_start_with(
+                                row,
+                                ("interface_method", "true"),
+                                ("receiver_type", ""),
+                            )?
+                        };
+                        index.method(file, name, sig, prop_contract, prop_receiver);
+                    }
                     _ => {}
                 }
             }
         }
     }
     if let Some(csr) = base.csr() {
-        for (row, is_import) in imports.into_iter().enumerate() {
+        for (row, &packed) in packed_rows.iter().enumerate() {
+            let owner = unpack_owner(packed);
             // Changing an embedded type changes its downstream wrappers' method sets.
             if go.is_some()
-                && let Some(owner) = owners[row]
-                && context.files[owner].ends_with(".go")
+                && let Some(owner_idx) = owner
+                && context.is_go_file[owner_idx]
             {
-                for &base in csr.out_neighbors_of_type(row as u32, EdgeType::Extends) {
-                    context.link(owners[base as usize], Some(owner));
+                for &base_row in csr.out_neighbors_of_type(row as u32, EdgeType::Extends) {
+                    context.link(
+                        unpack_owner(packed_rows[base_row as usize]),
+                        Some(owner_idx),
+                    );
                 }
             }
-            if is_import {
+            if (packed & IMPORT_BIT) != 0 {
                 for &target in csr.out_neighbors_of_type(row as u32, EdgeType::Uses) {
-                    context.link(owners[row], owners[target as usize]);
+                    context.link(owner, unpack_owner(packed_rows[target as usize]));
                 }
             }
         }
     } else {
         base.for_each_edge_indexed(|from, to, kind| {
+            let from_packed = packed_rows[from as usize];
+            let from_owner = unpack_owner(from_packed);
             if kind == EdgeType::Extends
                 && go.is_some()
-                && let Some(owner) = owners[from as usize]
-                && context.files[owner].ends_with(".go")
+                && let Some(owner_idx) = from_owner
+                && context.is_go_file[owner_idx]
             {
-                context.link(owners[to as usize], Some(owner));
+                context.link(unpack_owner(packed_rows[to as usize]), Some(owner_idx));
             }
-            if kind == EdgeType::Uses && imports[from as usize] {
-                context.link(owners[from as usize], owners[to as usize]);
+            if kind == EdgeType::Uses && (from_packed & IMPORT_BIT) != 0 {
+                context.link(from_owner, unpack_owner(packed_rows[to as usize]));
             }
             Ok(())
         })?;
@@ -1505,14 +1571,15 @@ fn source_import_context_paths_in_memory(
     let mut owners = FxHashMap::default();
     graph.backend().for_each_node(|node| {
         if let Some(raw) = node.file_path.as_deref() {
+            let file = context.intern(raw);
             if let Some(index) = go.as_mut()
-                && raw.ends_with(".go")
-                && let Some(file) = context.intern(raw)
+                && let Some(file_idx) = file
+                && context.is_go_file[file_idx]
             {
                 match node.node_type {
-                    NodeType::File => index.package(&mut context, file),
+                    NodeType::File => index.package(&mut context, file_idx),
                     NodeType::Function => index.method(
-                        file,
+                        file_idx,
                         node.name.as_str(),
                         node.signature.as_deref(),
                         node.get_property("interface_method") == Some("true"),
@@ -1521,17 +1588,14 @@ fn source_import_context_paths_in_memory(
                     _ => {}
                 }
             }
-            owners.insert(
-                node.id,
-                (context.intern(raw), node.node_type == NodeType::Import),
-            );
+            owners.insert(node.id, (file, node.node_type == NodeType::Import));
         }
     })?;
     graph.backend().for_each_edge(|edge| {
         if edge.edge_type == EdgeType::Extends
             && go.is_some()
             && let Some(&(Some(file), _)) = owners.get(&edge.from)
-            && context.files[file].ends_with(".go")
+            && context.is_go_file[file]
         {
             context.link(owners.get(&edge.to).and_then(|&(f, _)| f), Some(file));
         }

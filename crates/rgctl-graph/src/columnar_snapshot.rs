@@ -1149,6 +1149,16 @@ impl ColumnarGraphMmap {
         Ok(self.node_row_at(idx)?.node_type & NODE_PACKAGE_INITIALIZER_BIT != 0)
     }
 
+    /// Single-read hot-column check for callable bodies (`Function` or executable
+    /// package initializer).
+    pub fn is_callable_body_at(&self, idx: usize) -> Result<bool> {
+        let bits = self.node_row_at(idx)?.node_type;
+        if bits & NODE_PACKAGE_INITIALIZER_BIT != 0 {
+            return Ok(true);
+        }
+        Ok(node_type_from_u16(bits & NODE_TYPE_MASK)? == NodeType::Function)
+    }
+
     /// Normalized visibility bits packed in the `NodeRow.node_type` high bits
     /// (hot column read — no `NodeExtension` decode). Snapshots written
     /// before v4 carry zero bits, i.e. [`SymbolVisibility::Unknown`].
@@ -1212,12 +1222,13 @@ impl ColumnarGraphMmap {
         let Some(bytes) = self.extension_bytes_at(idx)? else {
             return Ok(None);
         };
+        let malformed = || Error::SerdeError("node extension prefix out of range".into());
         let mut offset = 0;
-        borrowed_optional_string(bytes, &mut offset)?; // qualified name
+        skip_bincode_opt_str(bytes, &mut offset, bytes.len()).ok_or_else(malformed)?; // qualified name
         if self.format_version >= 3 {
-            borrowed_optional_string(bytes, &mut offset)?;
+            skip_bincode_opt_str(bytes, &mut offset, bytes.len()).ok_or_else(malformed)?;
         }
-        borrowed_optional_string(bytes, &mut offset)?; // return type
+        skip_bincode_opt_str(bytes, &mut offset, bytes.len()).ok_or_else(malformed)?; // return type
         borrowed_optional_string(bytes, &mut offset)
     }
 
@@ -1232,6 +1243,63 @@ impl ColumnarGraphMmap {
         let mut offset = 0;
         borrowed_optional_string(bytes, &mut offset)?;
         borrowed_optional_string(bytes, &mut offset)
+    }
+
+    /// Query two `(key, prefix)` property predicates in a single cold-extension pass.
+    pub fn node_two_properties_start_with(
+        &self,
+        idx: usize,
+        first: (&str, &str),
+        second: (&str, &str),
+    ) -> Result<(bool, bool)> {
+        if self.format_version < 3 {
+            let node = self.materialize_node_at(idx)?;
+            return Ok((
+                node.get_property(first.0)
+                    .is_some_and(|s| s.starts_with(first.1)),
+                node.get_property(second.0)
+                    .is_some_and(|s| s.starts_with(second.1)),
+            ));
+        }
+        let Some(bytes) = self.extension_bytes_at(idx)? else {
+            return Ok((false, false));
+        };
+        let malformed = || Error::SerdeError("node extension property out of range".into());
+        let props = split_v3_extension_slices(bytes)
+            .ok_or_else(malformed)?
+            .props_and_labels;
+        let count = u64::from_le_bytes(
+            props
+                .get(..8)
+                .ok_or_else(malformed)?
+                .try_into()
+                .map_err(|_| malformed())?,
+        );
+        let mut offset = 8;
+        let mut hit_first = false;
+        let mut hit_second = false;
+        let mut found_first = false;
+        let mut found_second = false;
+        for _ in 0..count {
+            let mut field = || {
+                let start = offset + 8;
+                skip_bincode_str(props, &mut offset, props.len())?;
+                props.get(start..offset)
+            };
+            let name = field().ok_or_else(malformed)?;
+            let value = field().ok_or_else(malformed)?;
+            if !found_first && name == first.0.as_bytes() {
+                hit_first = value.starts_with(first.1.as_bytes());
+                found_first = true;
+            } else if !found_second && name == second.0.as_bytes() {
+                hit_second = value.starts_with(second.1.as_bytes());
+                found_second = true;
+            }
+            if found_first && found_second {
+                break;
+            }
+        }
+        Ok((hit_first, hit_second))
     }
 
     /// Query one property without hydrating the parameter map, labels or node.

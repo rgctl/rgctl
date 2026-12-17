@@ -470,7 +470,7 @@ impl CfgPdgArchiveMmap {
         if let Some(eager) = &self.eager {
             return eager.records.keys().copied().collect();
         }
-        let mut ids = Vec::with_capacity(self.toc_count);
+        let mut ids = Vec::with_capacity(self.toc_count.div_ceil(2));
         for i in 0..self.toc_count {
             if let Ok(entry) = self.toc_entry_at(i)
                 && entry.is_primary()
@@ -481,20 +481,97 @@ impl CfgPdgArchiveMmap {
         ids
     }
 
+    /// Visit primary TOC entries (`(function_id, byte_offset, byte_len)`) without
+    /// allocating a full `Vec<Uuid>` or deserializing payloads.
+    pub fn for_each_primary_toc_entry(&self, mut f: impl FnMut(Uuid, u64, u32)) {
+        if let Some(eager) = &self.eager {
+            for &id in eager.records.keys() {
+                f(id, 0, 0);
+            }
+            return;
+        }
+        for i in 0..self.toc_count {
+            if let Ok(entry) = self.toc_entry_at(i)
+                && entry.is_primary()
+            {
+                f(entry.function_id(), entry.offset, entry.len);
+            }
+        }
+    }
+
+    /// Rewrite only the 4-field header of a serialized [`CfgPdgRecord`] at `(offset, len)`
+    /// (`function_id` → `new_id`, `file_path` → `"{repo_prefix}/{file}"`) and copy the
+    /// untouched CFG+PDG bincode tail verbatim into `out`, returning the new stable alias UUID.
+    ///
+    /// Avoids deserializing the CFG/PDG graphs and rebuilding PDG derived indexes during `rgctl merge`.
+    pub fn rewrite_record_header_at(
+        &self,
+        offset: u64,
+        len: u32,
+        expected_old_id: Uuid,
+        new_id: Uuid,
+        repo_prefix: &str,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<Uuid>> {
+        let raw_cow: Cow<'_, [u8]> = if let Some(eager) = &self.eager {
+            let Some(record) = eager.records.get(&expected_old_id) else {
+                return Ok(None);
+            };
+            Cow::Owned(bincode::serialize(record).map_err(serde_err)?)
+        } else {
+            let start = offset as usize;
+            let end = start
+                .checked_add(len as usize)
+                .ok_or_else(|| Error::SerdeError("cfg_pdg record length overflow".into()))?;
+            if end > self.mmap.len() {
+                return Err(Error::SerdeError("cfg_pdg record truncated".into()));
+            }
+            Cow::Borrowed(&self.mmap[start..end])
+        };
+        let raw = raw_cow.as_ref();
+        let mut cursor = std::io::Cursor::new(raw);
+        let mut header: CfgPdgRecordHeader =
+            bincode::deserialize_from(&mut cursor).map_err(serde_err)?;
+        if header.function_id != expected_old_id {
+            return Ok(None);
+        }
+        let Some(file) = header.file_path.as_deref() else {
+            return Ok(None);
+        };
+        let new_path = format!("{repo_prefix}/{file}");
+        let alias = stable_record_uuid(&new_path, &header.function_name, &header.code_hash);
+        header.function_id = new_id;
+        header.file_path = Some(new_path);
+        let tail_start = cursor.position() as usize;
+        out.clear();
+        out.reserve(raw.len() + repo_prefix.len() + 1);
+        bincode::serialize_into(&mut *out, &header).map_err(serde_err)?;
+        out.extend_from_slice(&raw[tail_start..]);
+        Ok(Some(alias))
+    }
+
     fn toc_lookup(&self, function_id: Uuid) -> Option<TocEntry> {
         if self.toc_count == 0 {
             return None;
         }
+        let toc_end = self.mmap.len().saturating_sub(TOC_TRAILER_SIZE);
         let target = function_id.as_bytes();
         let mut lo = 0usize;
         let mut hi = self.toc_count;
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            let entry = self.toc_entry_at(mid).ok()?;
-            match entry.uuid.cmp(target) {
+            let start = self
+                .toc_offset
+                .checked_add(mid.checked_mul(TOC_ENTRY_SIZE)?)?;
+            if start + TOC_ENTRY_SIZE > toc_end {
+                return None;
+            }
+            match self.mmap[start..start + 16].cmp(target) {
                 std::cmp::Ordering::Less => lo = mid + 1,
                 std::cmp::Ordering::Greater => hi = mid,
-                std::cmp::Ordering::Equal => return Some(entry),
+                std::cmp::Ordering::Equal => {
+                    return TocEntry::read_from(&self.mmap[start..start + TOC_ENTRY_SIZE]).ok();
+                }
             }
         }
         None
@@ -664,17 +741,27 @@ pub fn ensure_cfg_pdg_for_source(opts: EnsureCfgPdgOpts<'_>) -> Result<CfgPdgRec
     Ok(record)
 }
 
-/// Peek record identity fields without restoring PDG indexes (write-path only).
+/// Prefix of [`CfgPdgRecord`] matching its exact bincode layout before `cfg` and `pdg`.
+#[derive(Serialize, Deserialize)]
+struct CfgPdgRecordHeader {
+    function_id: Uuid,
+    code_hash: String,
+    function_name: String,
+    file_path: Option<String>,
+}
+
+/// Peek record identity fields without deserializing CFG/PDG or restoring PDG indexes.
 fn stable_alias_uuid_from_payload(bytes: &[u8]) -> Option<Uuid> {
-    let record: CfgPdgRecord = bincode::deserialize(bytes).ok()?;
-    let path = record.file_path.as_deref()?;
-    if path.is_empty() || record.function_name.is_empty() || record.code_hash.is_empty() {
+    let mut cursor = std::io::Cursor::new(bytes);
+    let header: CfgPdgRecordHeader = bincode::deserialize_from(&mut cursor).ok()?;
+    let path = header.file_path.as_deref()?;
+    if path.is_empty() || header.function_name.is_empty() || header.code_hash.is_empty() {
         return None;
     }
     Some(stable_record_uuid(
         path,
-        &record.function_name,
-        &record.code_hash,
+        &header.function_name,
+        &header.code_hash,
     ))
 }
 

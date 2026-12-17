@@ -44,8 +44,10 @@ pub struct BlastEngineSnapshot {
     pub scc_count: usize,
     /// SCC DAG edges (from_idx, to_idx).
     pub dag_edges: Vec<(usize, usize)>,
-    /// Original (callee, caller) pairs in sorted order.
-    pub incoming_calls: Vec<(Uuid, Uuid)>,
+    /// Compact CSR offsets indexed by dense node position in `scc_members` flatten order.
+    pub incoming_offsets: Vec<u32>,
+    /// Compact CSR caller dense node indices (4 B/edge vs 32 B/edge UUID pairs).
+    pub incoming_callers: Vec<u32>,
     /// Member UUIDs per SCC.
     pub scc_members: Vec<Vec<Uuid>>,
     /// Display name per SCC.
@@ -58,6 +60,36 @@ pub struct BlastEngineSnapshot {
     /// v4 sparse compressed reachability rows.
     #[serde(default)]
     pub reachability_rows: Vec<ReachabilityRow>,
+}
+
+/// Borrowed mirror of [`BlastEngineSnapshot`] for zero-clone serialization.
+#[derive(Serialize)]
+pub(crate) struct BlastEngineSnapshotRef<'a> {
+    pub graph_digest: &'a str,
+    pub scc_count: usize,
+    pub dag_edges: &'a [(usize, usize)],
+    pub incoming_offsets: &'a [u32],
+    pub incoming_callers: &'a [u32],
+    pub scc_members: &'a [Vec<Uuid>],
+    pub scc_names: &'a [String],
+    pub node_to_scc: &'a [(Uuid, usize)],
+    pub reachability_words: &'a [Vec<u64>],
+    pub reachability_rows: &'a [ReachabilityRow],
+}
+
+impl BlastEngineSnapshotRef<'_> {
+    pub(crate) fn write_to_path(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let payload = bincode::serialize(self).map_err(serde_err)?;
+        let mut file = File::create(path)?;
+        file.write_all(&BLAST_SNAPSHOT_MAGIC)?;
+        file.write_all(&BLAST_SNAPSHOT_VERSION.to_le_bytes())?;
+        file.write_all(&(payload.len() as u64).to_le_bytes())?;
+        file.write_all(&payload)?;
+        Ok(())
+    }
 }
 
 impl BlastEngineSnapshot {

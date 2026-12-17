@@ -265,22 +265,16 @@ impl ControlFlowGraph {
         self.operands.local_uses.iter().all(|u| {
             statement(u.statement).is_some_and(|s| {
                 self.operands
-                    .local_slots
-                    .get(u.slot.0 as usize)
-                    .and_then(|&n| self.operands.operand_name(n))
+                    .local_slot_name(u.slot)
                     .is_some_and(|key| s.used_vars.iter().any(|v| v == key))
             })
         }) && self.operands.local_writes.iter().all(|w| {
             statement(w.statement).is_some_and(|s| {
-                self.operands
-                    .local_slots
-                    .get(w.slot.0 as usize)
-                    .and_then(|&n| self.operands.operand_name(n))
-                    .is_some_and(|key| {
-                        s.defined_vars
-                            .iter()
-                            .any(|v| matches!(v, DefVar::Local(name) if name == key))
-                    })
+                self.operands.local_slot_name(w.slot).is_some_and(|key| {
+                    s.defined_vars
+                        .iter()
+                        .any(|v| matches!(v, DefVar::Local(name) if name == key))
+                })
             })
         })
     }

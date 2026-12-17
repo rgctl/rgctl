@@ -45,8 +45,14 @@ pub struct BlastRadiusEngine {
     node_to_scc: HashMap<Uuid, NodeIndex>,
     /// SCC index → original node UUIDs mapping
     scc_members: Vec<Vec<Uuid>>,
-    /// Original Calls edges sorted by (callee, caller), including intra-SCC edges.
-    incoming_calls: Vec<(Uuid, Uuid)>,
+    /// Dense node index (`0..total_members` in `scc_members` flatten order) → UUID.
+    dense_to_uuid: Vec<Uuid>,
+    /// Node UUID → dense node index for O(1) incoming CSR lookup.
+    node_to_dense: rustc_hash::FxHashMap<Uuid, u32>,
+    /// Compact CSR offsets (`len = dense_to_uuid.len() + 1`) for direct incoming `Calls`.
+    incoming_offsets: Vec<u32>,
+    /// Compact CSR caller dense node indices (4 B/edge vs 32 B/edge UUID pairs).
+    incoming_callers: Vec<u32>,
     /// Precomputed reachability (eager at build time; lazy after snapshot load).
     reachability: ReachabilityStore,
     /// Total number of SCCs
@@ -114,23 +120,36 @@ impl BlastRadiusEngine {
 
         // Step 2: Dense node → SCC mapping (index == NodeIndex).
         let mut node_to_scc_idx = vec![usize::MAX; node_count];
+        let mut node_to_dense_idx = vec![u32::MAX; node_count];
         let mut scc_members: Vec<Vec<Uuid>> = vec![Vec::new(); scc_count];
+        let mut dense_to_uuid: Vec<Uuid> = Vec::with_capacity(node_count);
 
         for (scc_id, component) in sccs.iter().enumerate() {
             for &node_u32 in component {
                 let node_idx = NodeIndex::new(node_u32 as usize);
                 node_to_scc_idx[node_u32 as usize] = scc_id;
                 if let Some(uuid) = view.get_uuid(node_idx) {
+                    let dense_id = dense_to_uuid.len() as u32;
+                    node_to_dense_idx[node_u32 as usize] = dense_id;
+                    dense_to_uuid.push(uuid);
                     scc_members[scc_id].push(uuid);
                 }
             }
         }
 
-        // Step 3: Build UUID → SCC mapping
-        let mut node_to_scc: HashMap<Uuid, NodeIndex> = HashMap::new();
+        // Step 3: Build UUID → SCC and UUID → dense mappings
+        let mut node_to_scc: HashMap<Uuid, NodeIndex> = HashMap::with_capacity(dense_to_uuid.len());
+        let mut node_to_dense: rustc_hash::FxHashMap<Uuid, u32> =
+            rustc_hash::FxHashMap::with_capacity_and_hasher(
+                dense_to_uuid.len(),
+                Default::default(),
+            );
+        let mut next_dense = 0u32;
         for (scc_id, members) in scc_members.iter().enumerate() {
             for &uuid in members {
                 node_to_scc.insert(uuid, NodeIndex::new(scc_id));
+                node_to_dense.insert(uuid, next_dense);
+                next_dense += 1;
             }
         }
 
@@ -173,10 +192,9 @@ impl BlastRadiusEngine {
             scc_node_indices.push(idx);
         }
 
-        // Step 5: Add call edges between SCCs
-        let mut added_edges: HashMap<(usize, usize), ()> = HashMap::new();
-
-        let mut incoming_calls = Vec::new();
+        // Step 5: Add call edges between SCCs and collect compact (to_dense, from_dense) pairs
+        let mut added_edges: rustc_hash::FxHashSet<(usize, usize)> = Default::default();
+        let mut incoming_pairs: Vec<(u32, u32)> = Vec::new();
         view.for_each_edge(|src, dst, ty| {
             if ty != EdgeType::Calls {
                 return;
@@ -187,20 +205,27 @@ impl BlastRadiusEngine {
                 return;
             }
 
-            if src != dst
-                && let (Some(from), Some(to)) = (view.get_uuid(src), view.get_uuid(dst))
-            {
-                incoming_calls.push((to, from));
+            if src != dst {
+                let from_d = node_to_dense_idx[src.index()];
+                let to_d = node_to_dense_idx[dst.index()];
+                if from_d != u32::MAX && to_d != u32::MAX {
+                    incoming_pairs.push((to_d, from_d));
+                }
             }
-            if from_scc != to_scc {
-                let edge_key = (from_scc, to_scc);
-                added_edges.entry(edge_key).or_insert_with(|| {
-                    dag.add_edge(scc_node_indices[from_scc], scc_node_indices[to_scc], ());
-                });
+            if from_scc != to_scc && added_edges.insert((from_scc, to_scc)) {
+                dag.add_edge(scc_node_indices[from_scc], scc_node_indices[to_scc], ());
             }
         })?;
-        incoming_calls.sort_unstable();
-        incoming_calls.dedup();
+        incoming_pairs.sort_unstable();
+        incoming_pairs.dedup();
+        let mut incoming_offsets = vec![0u32; dense_to_uuid.len() + 1];
+        for &(to_d, _) in &incoming_pairs {
+            incoming_offsets[to_d as usize + 1] += 1;
+        }
+        for i in 1..incoming_offsets.len() {
+            incoming_offsets[i] += incoming_offsets[i - 1];
+        }
+        let incoming_callers: Vec<u32> = incoming_pairs.into_iter().map(|(_, from)| from).collect();
 
         tracing::info!(
             dag_nodes = dag.node_count(),
@@ -258,7 +283,10 @@ impl BlastRadiusEngine {
             dag,
             node_to_scc,
             scc_members,
-            incoming_calls,
+            dense_to_uuid,
+            node_to_dense,
+            incoming_offsets,
+            incoming_callers,
             reachability,
             scc_count,
         })
@@ -323,12 +351,23 @@ impl BlastRadiusEngine {
             }
         }
 
-        let start = self.incoming_calls.partition_point(|(to, _)| *to < func_id);
-        let direct_caller_ids: Vec<_> = self.incoming_calls[start..]
-            .iter()
-            .take_while(|(to, _)| *to == func_id)
-            .map(|(_, from)| *from)
-            .collect();
+        let mut direct_caller_ids: Vec<Uuid> = self
+            .node_to_dense
+            .get(&func_id)
+            .and_then(|&dense| {
+                let idx = dense as usize;
+                let start = *self.incoming_offsets.get(idx)? as usize;
+                let end = *self.incoming_offsets.get(idx + 1)? as usize;
+                self.incoming_callers.get(start..end)
+            })
+            .map(|callers| {
+                callers
+                    .iter()
+                    .filter_map(|&caller| self.dense_to_uuid.get(caller as usize).copied())
+                    .collect()
+            })
+            .unwrap_or_default();
+        direct_caller_ids.sort_unstable();
 
         let impact_count = impact_zone_ids.len();
         let direct_count = direct_caller_ids.len();
@@ -454,7 +493,8 @@ impl BlastRadiusEngine {
                     (a.index(), b.index())
                 })
                 .collect(),
-            incoming_calls: self.incoming_calls.clone(),
+            incoming_offsets: self.incoming_offsets.clone(),
+            incoming_callers: self.incoming_callers.clone(),
             scc_members: self.scc_members.clone(),
             scc_names: self
                 .dag
@@ -469,6 +509,67 @@ impl BlastRadiusEngine {
             reachability_words: Vec::new(),
             reachability_rows,
         }
+    }
+
+    /// Serialize directly to `path` without cloning `incoming_callers` or `scc_members`.
+    pub fn write_engine_snapshot(&self, graph_digest: &str, path: &std::path::Path) -> Result<()> {
+        use crate::blast_engine_snapshot::{
+            BlastEngineSnapshotRef, ReachabilityRow, bitset_to_words, compress_words,
+            words_popcount,
+        };
+        use rayon::prelude::*;
+
+        let reachability_rows: Vec<ReachabilityRow> =
+            if let Some(eager) = self.reachability.eager_slice() {
+                eager
+                    .par_iter()
+                    .enumerate()
+                    .filter_map(|(idx, bs)| {
+                        let words = bitset_to_words(bs, self.scc_count);
+                        if words_popcount(&words) <= 1 {
+                            return None;
+                        }
+                        let compressed = compress_words(&words).ok()?;
+                        Some(ReachabilityRow {
+                            scc_idx: idx as u32,
+                            compressed,
+                        })
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+        let dag_edges: Vec<(usize, usize)> = self
+            .dag
+            .edge_indices()
+            .map(|e| {
+                let (a, b) = self.dag.edge_endpoints(e).unwrap();
+                (a.index(), b.index())
+            })
+            .collect();
+        let scc_names: Vec<String> = self
+            .dag
+            .node_weights()
+            .map(|n| n.name.to_string())
+            .collect();
+        let node_to_scc: Vec<(Uuid, usize)> = self
+            .node_to_scc
+            .iter()
+            .map(|(uuid, idx)| (*uuid, idx.index()))
+            .collect();
+        let snap_ref = BlastEngineSnapshotRef {
+            graph_digest,
+            scc_count: self.scc_count,
+            dag_edges: &dag_edges,
+            incoming_offsets: &self.incoming_offsets,
+            incoming_callers: &self.incoming_callers,
+            scc_members: &self.scc_members,
+            scc_names: &scc_names,
+            node_to_scc: &node_to_scc,
+            reachability_words: &[],
+            reachability_rows: &reachability_rows,
+        };
+        snap_ref.write_to_path(path)
     }
 
     /// Reconstruct engine without running SCC decomposition.
@@ -495,9 +596,21 @@ impl BlastRadiusEngine {
             dag.add_edge(NodeIndex::new(*from), NodeIndex::new(*to), ());
         }
 
-        let mut node_to_scc = HashMap::new();
+        let mut node_to_scc = HashMap::with_capacity(snapshot.node_to_scc.len());
         for (uuid, scc_id) in &snapshot.node_to_scc {
             node_to_scc.insert(*uuid, NodeIndex::new(*scc_id));
+        }
+
+        let total_members: usize = snapshot.scc_members.iter().map(Vec::len).sum();
+        let mut dense_to_uuid = Vec::with_capacity(total_members);
+        let mut node_to_dense: rustc_hash::FxHashMap<Uuid, u32> =
+            rustc_hash::FxHashMap::with_capacity_and_hasher(total_members, Default::default());
+        for members in &snapshot.scc_members {
+            for &uuid in members {
+                let dense = dense_to_uuid.len() as u32;
+                dense_to_uuid.push(uuid);
+                node_to_dense.insert(uuid, dense);
+            }
         }
 
         let reachability = ReachabilityStore::from_snapshot(&snapshot)?;
@@ -506,7 +619,10 @@ impl BlastRadiusEngine {
             dag,
             node_to_scc,
             scc_members: snapshot.scc_members,
-            incoming_calls: snapshot.incoming_calls,
+            dense_to_uuid,
+            node_to_dense,
+            incoming_offsets: snapshot.incoming_offsets,
+            incoming_callers: snapshot.incoming_callers,
             reachability,
             scc_count: snapshot.scc_count,
         })
