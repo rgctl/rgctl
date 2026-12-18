@@ -173,7 +173,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          lfs: true
           ref: ${{ needs.prepare.outputs.checkout_ref }}
 
       - name: Install Rust toolchain
@@ -331,7 +330,6 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          lfs: true
           ref: ${{ needs.prepare.outputs.checkout_ref }}
 
       - name: Download all platform archives

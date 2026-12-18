@@ -30,7 +30,6 @@ Everything you need to install rgctl (`rgctl`), choose the right operating mode,
 | **OS** | macOS (Apple Silicon or Intel), Linux (x86_64 or ARM64), Windows (x86_64 or ARM64) |
 | **Rust 1.85+** | Only for building from source ([rustup.rs](https://rustup.rs/)). Pre-built binaries need no Rust toolchain. |
 | **Git** | For cloning the repository (source builds) |
-| **Git LFS** | Optional. Only required if you use `semantic index --embedder code-daemon` (~206 MB ONNX weights). The default `vocab` embedder needs no LFS. |
 
 Disk space: the `.rgctl/` artifacts directory typically uses 50-500 MB depending on repository size and enabled features.
 
@@ -115,9 +114,7 @@ cargo build --release --bin rgctl --no-default-features
 
 **Optional ONNX weights** (only for `--embedder code-daemon`):
 
-```bash
-git lfs pull   # ~206 MB; skip if using the default vocab embedder
-```
+Downloaded automatically on first use from Hugging Face (`faxenoff/code-daemon-embed-v1`) with SHA-256 verification and cached locally under your user cache directory (override with `RGCTL_MODEL_CACHE_DIR`, or pass `--model <path>` for offline environments). The default `vocab` embedder works completely offline with no downloads.
 
 ---
 
@@ -305,7 +302,7 @@ rgctl -f json semantic query "checkout flow"  # search
 |----------|---------|-------------|---------|
 | `vocab` (default) | `semantic index` | None | Good (compiled token table) |
 | `hash` | `semantic index --embedder hash` | None | Fast, lower quality (CI/testing) |
-| `code-daemon` | `semantic index --embedder code-daemon` | Git LFS (~206 MB ONNX) | Best |
+| `code-daemon` | `semantic index --embedder code-daemon` | Runtime download (~206 MB ONNX, cached locally) | Best |
 
 For document section search: `semantic index --scope docs --embedder hash`.
 
