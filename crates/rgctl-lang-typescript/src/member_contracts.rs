@@ -139,6 +139,7 @@ fn generic_bounds(root: Node<'_>, source: &[u8]) -> HashMap<u32, HashMap<String,
 
 pub(crate) struct CallContracts {
     types: HashMap<String, Option<usize>>,
+    fields: HashMap<usize, HashMap<Box<str>, Box<str>>>,
     slots: HashMap<Slot, Vec<usize>>,
     callers: HashMap<String, Vec<usize>>,
     parameters: HashMap<(usize, String), String>,
@@ -147,6 +148,37 @@ pub(crate) struct CallContracts {
     top_level_named: HashMap<String, Vec<usize>>,
     prototype_methods:
         HashMap<(String, String), Option<(String, rgctl_plugin_api::QualifiedNameOrigin)>>,
+}
+
+enum TsChainTarget {
+    Local(usize),
+    External(rgctl_plugin_api::ReceiverTypeLookup),
+}
+
+fn clean_ts_type_name(raw: &str) -> Option<&str> {
+    let mut s = raw.trim();
+    if s.contains('|') {
+        let mut chosen = None;
+        for part in s.split('|').map(str::trim) {
+            if part.is_empty() || matches!(part, "null" | "undefined") {
+                continue;
+            }
+            if chosen.is_some() {
+                return None;
+            }
+            chosen = Some(part);
+        }
+        s = chosen?;
+    }
+    if let Some(lt) = s.find('<') {
+        s = s[..lt].trim();
+    }
+    let s = s.trim_end_matches(['?', '!']).trim();
+    let tail = s.rsplit('.').next().unwrap_or(s);
+    if !rgctl_plugin_helpers::is_user_type_name(tail) {
+        return None;
+    }
+    Some(s)
 }
 
 impl CallContracts {
@@ -159,8 +191,23 @@ impl CallContracts {
         let types = type_names(symbols);
         let bounds = generic_bounds(root, source);
         let prototype_methods = collect_prototype_methods(root, source, symbols);
+        let mut fields = HashMap::<usize, HashMap<Box<str>, Box<str>>>::new();
+        for (i, symbol) in symbols.iter().enumerate().filter(|(_, s)| is_type(s)) {
+            if symbol.fields.is_empty() {
+                continue;
+            }
+            let entry = fields.entry(i).or_default();
+            for field in &symbol.fields {
+                if let Some(raw_ty) = field.field_type.as_deref()
+                    && let Some(clean) = clean_ts_type_name(raw_ty)
+                {
+                    entry.insert(field.name.as_str().into(), clean.into());
+                }
+            }
+        }
         let mut index = Self {
             types,
+            fields,
             slots: HashMap::new(),
             callers: HashMap::new(),
             parameters: HashMap::new(),
@@ -432,6 +479,7 @@ impl CallContracts {
                 })
             };
             let selected_type = typed.and_then(|ty| self.types.get(ty.trim()).copied().flatten());
+            let mut external_lookup: Option<rgctl_plugin_api::ReceiverTypeLookup> = None;
             let (owner, static_member) = if let Some(owner) = selected_type {
                 (Some(owner), false)
             } else if object.kind() == "identifier" && binding.is_none() {
@@ -447,6 +495,15 @@ impl CallContracts {
                             .is_some_and(|d| d.starts_with("static:"))
                     }),
                 )
+            } else if object.kind() == "member_expression" {
+                match self.resolve_member_chain(object, source, caller, symbols, values) {
+                    Some(TsChainTarget::Local(owner)) => (Some(owner), false),
+                    Some(TsChainTarget::External(lookup)) => {
+                        external_lookup = Some(lookup);
+                        (None, false)
+                    }
+                    None => (None, false),
+                }
             } else if let Some(owner) =
                 self.infer_fluent_owner(object, source, caller, symbols, values)
             {
@@ -455,6 +512,18 @@ impl CallContracts {
                 (None, false)
             };
             let Some(owner) = owner else {
+                if let Some(lookup) = external_lookup {
+                    relation.call_binding = CallBinding::Receiver;
+                    relation.to = name.into();
+                    relation.to_qualified_hint = None;
+                    relation.to_type_hint = None;
+                    relation.to_identity_discriminator = None;
+                    relation.lexical_callable_target = false;
+                    relation.indirect_call = false;
+                    relation.dispatch = None;
+                    relation.receiver_type_lookup = Some(Box::new(lookup));
+                    continue;
+                }
                 if !self.prototype_methods.is_empty()
                     && object.kind() == "this"
                     && let Some(caller_idx) = caller
@@ -516,6 +585,119 @@ impl CallContracts {
                 relation.lexical_callable_target = false;
             }
         }
+    }
+
+    fn resolve_member_chain(
+        &self,
+        object: Node<'_>,
+        source: &[u8],
+        caller: Option<usize>,
+        symbols: &[Symbol],
+        values: &BindingVisibility<'_>,
+    ) -> Option<TsChainTarget> {
+        let mut fields = [""; 16];
+        let mut field_len = 0usize;
+        let mut base = object;
+        for _ in 0..16 {
+            while matches!(
+                base.kind(),
+                "parenthesized_expression" | "non_null_expression" | "await_expression"
+            ) {
+                base = base.named_child(0)?;
+            }
+            if base.kind() != "member_expression" {
+                break;
+            }
+            let prop = base.child_by_field_name("property")?;
+            if !matches!(
+                prop.kind(),
+                "property_identifier" | "private_property_identifier"
+            ) {
+                return None;
+            }
+            let field_name = prop.utf8_text(source).ok()?.trim();
+            if field_name.is_empty() {
+                return None;
+            }
+            fields[field_len] = field_name;
+            field_len += 1;
+            base = base.child_by_field_name("object")?;
+        }
+        if field_len == 0 || base.kind() == "member_expression" {
+            return None;
+        }
+        let fields = &mut fields[..field_len];
+        fields.reverse();
+
+        // Resolve chain root to either a same-file owner index or an external type name.
+        enum Root<'a> {
+            Local(usize),
+            External(&'a str),
+        }
+        let root = if base.kind() == "this" {
+            let owner = caller
+                .and_then(|i| symbols[i].dispatch_owner.as_deref())
+                .and_then(|o| self.types.get(o).copied().flatten())?;
+            Root::Local(owner)
+        } else if base.kind() == "identifier" {
+            let ident = base.utf8_text(source).ok()?.trim();
+            let b = values.binding_at(ident, base.start_byte())?;
+            let i = caller?;
+            let sym = &symbols[i];
+            let formal = Some(b.visibility.0 as u32) == sym.start_byte
+                && Some(b.visibility.1 as u32) == sym.end_byte;
+            if !formal {
+                return None;
+            }
+            let raw_ty = self.parameters.get(&(i, ident.to_owned()))?;
+            let clean = clean_ts_type_name(raw_ty)?;
+            if let Some(owner) = self.types.get(clean).copied().flatten() {
+                Root::Local(owner)
+            } else {
+                Root::External(clean)
+            }
+        } else if let Some(owner) = self.infer_fluent_owner(base, source, caller, symbols, values) {
+            Root::Local(owner)
+        } else if base.kind() == "new_expression" {
+            let ctor = base.child_by_field_name("constructor")?;
+            let raw = ctor.utf8_text(source).ok()?.trim();
+            let clean = clean_ts_type_name(raw)?;
+            if let Some(owner) = self.types.get(clean).copied().flatten() {
+                Root::Local(owner)
+            } else {
+                Root::External(clean)
+            }
+        } else {
+            return None;
+        };
+
+        let mut current = match root {
+            Root::Local(owner) => owner,
+            Root::External(type_name) => {
+                return Some(TsChainTarget::External(
+                    rgctl_plugin_api::ReceiverTypeLookup {
+                        scopes: vec![vec![type_name.into()]],
+                        field_chain: fields.iter().map(|f| (*f).into()).collect(),
+                    },
+                ));
+            }
+        };
+
+        for (idx, &field_name) in fields.iter().enumerate() {
+            let next_type = self.fields.get(&current)?.get(field_name)?.as_ref();
+            if let Some(next_owner) = self.types.get(next_type).copied().flatten() {
+                current = next_owner;
+            } else {
+                let remaining = fields[idx + 1..].iter().map(|f| (*f).into()).collect();
+                return Some(TsChainTarget::External(
+                    rgctl_plugin_api::ReceiverTypeLookup {
+                        scopes: vec![vec![next_type.into()]],
+                        field_chain: remaining,
+                    },
+                ));
+            }
+        }
+        Some(TsChainTarget::Local(current))
     }
 
     fn annotate_named(

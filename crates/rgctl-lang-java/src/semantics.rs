@@ -101,6 +101,7 @@ pub(crate) struct ReceiverBindings {
     names: HashMap<Box<str>, Ranges>,
     type_bounds: HashMap<Box<str>, Ranges>,
     owners: HashMap<usize, TypeScope>,
+    owner_by_name: HashMap<Box<str>, usize>,
     sites: HashMap<usize, usize>,
 }
 
@@ -160,11 +161,17 @@ impl ReceiverBindings {
                 result.owners.insert(
                     node.id(),
                     TypeScope {
-                        name: qualified,
+                        name: qualified.clone(),
                         record: kind == "record_declaration",
                         fields: HashMap::new(),
                     },
                 );
+                if !qualified.is_empty() {
+                    result.owner_by_name.insert(qualified.into(), node.id());
+                }
+                if !name.is_empty() {
+                    result.owner_by_name.entry(name.into()).or_insert(node.id());
+                }
             }
             if matches!(
                 kind,
@@ -404,6 +411,22 @@ impl ReceiverBindings {
             .get(self.sites.get(&site.id())?)?
             .fields
             .get(name)
+            .map(Option::as_deref)
+    }
+    pub(crate) fn field_type_by_owner(
+        &self,
+        owner_name: &str,
+        field_name: &str,
+    ) -> Option<Option<&str>> {
+        let simple = owner_name.rsplit('.').next().unwrap_or(owner_name);
+        let id = self
+            .owner_by_name
+            .get(owner_name)
+            .or_else(|| self.owner_by_name.get(simple))?;
+        self.owners
+            .get(id)?
+            .fields
+            .get(field_name)
             .map(Option::as_deref)
     }
     pub(crate) fn owner_name(&self, site: Node<'_>) -> Option<&str> {

@@ -173,3 +173,45 @@ fn infer_pair_root_prefixes_ignores_moved_file_in_same_checkout() {
         "moved file within same checkout must not trigger root stripping: {base_roots:?} vs {head_roots:?}"
     );
 }
+
+#[test]
+fn infer_pair_root_prefixes_uses_file_nodes_not_config_keys() {
+    let tmp = TempDir::new().unwrap();
+    let base_path = tmp.path().join("base.bin");
+    let head_path = tmp.path().join("head.bin");
+
+    let build_with_config_keys = |path: &std::path::Path, file_root: &str, cfg_root: &str| {
+        let mut b = MemoryBackend::new();
+        for rel in ["src/a.rs", "src/b.rs"] {
+            let fp = format!("{file_root}/{rel}");
+            b.insert_node(Node::new(NodeType::File, fp.as_str()).with_file_path(fp.as_str()))
+                .unwrap();
+        }
+        // Plant misleading ConfigKey nodes under a completely different root so the
+        // old `NodeType::File as u16` (= 8 == ConfigKey on disk) bug would pick them.
+        for key in ["app.port", "app.host"] {
+            let fp = format!("{cfg_root}/application.properties");
+            b.insert_node(Node::new(NodeType::ConfigKey, key).with_file_path(fp.as_str()))
+                .unwrap();
+        }
+        crate::write_columnar_from_backend(&b, path).unwrap();
+    };
+
+    build_with_config_keys(&base_path, "/worktree-alpha/repo", "/unrelated-base");
+    build_with_config_keys(&head_path, "/worktree-beta/repo", "/unrelated-head");
+
+    let base = SnapshotNodeStore::open(&base_path).unwrap();
+    let head = SnapshotNodeStore::open(&head_path).unwrap();
+    let (base_roots, head_roots) =
+        infer_pair_root_prefixes(base.columnar().unwrap(), head.columnar().unwrap()).unwrap();
+    assert_eq!(
+        base_roots,
+        vec!["/worktree-alpha".to_string()],
+        "expected /worktree-alpha from File nodes (not ConfigKey /unrelated-base)"
+    );
+    assert_eq!(
+        head_roots,
+        vec!["/worktree-beta".to_string()],
+        "expected /worktree-beta from File nodes (not ConfigKey /unrelated-head)"
+    );
+}

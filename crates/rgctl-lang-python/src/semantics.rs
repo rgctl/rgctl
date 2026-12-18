@@ -279,11 +279,61 @@ pub(crate) fn call_binding(call: Node<'_>) -> rgctl_plugin_api::CallBinding {
 pub(crate) struct ReceiverBindings<'a> {
     classes: std::collections::HashMap<&'a str, Option<&'a rgctl_plugin_api::Symbol>>,
     fields: std::collections::HashMap<&'a str, std::collections::HashSet<&'a str>>,
+    field_types: std::collections::HashMap<&'a str, std::collections::HashMap<&'a str, Box<str>>>,
     methods: std::collections::HashSet<u32>,
     constructed_fields: std::collections::HashMap<
         &'a str,
         std::collections::HashMap<String, Option<&'a rgctl_plugin_api::Symbol>>,
     >,
+}
+
+enum PyChainTarget<'a> {
+    Local(&'a rgctl_plugin_api::Symbol),
+    External(rgctl_plugin_api::ReceiverTypeLookup),
+}
+
+fn clean_python_type_name(raw: &str) -> Option<&str> {
+    let mut s = raw.trim().trim_matches(['"', '\'']);
+    for _ in 0..8 {
+        s = s.trim();
+        if let Some(rest) = s
+            .strip_prefix("Optional[")
+            .and_then(|r| r.strip_suffix(']'))
+        {
+            s = rest.trim().trim_matches(['"', '\'']);
+            continue;
+        }
+        if let Some(rest) = s
+            .strip_prefix("Annotated[")
+            .and_then(|r| r.strip_suffix(']'))
+        {
+            s = rest.split(',').next()?.trim().trim_matches(['"', '\'']);
+            continue;
+        }
+        if s.contains('|') {
+            let mut chosen = None;
+            for part in s.split('|').map(|p| p.trim().trim_matches(['"', '\''])) {
+                if part.is_empty() || part == "None" {
+                    continue;
+                }
+                if chosen.is_some() {
+                    return None;
+                }
+                chosen = Some(part);
+            }
+            s = chosen?;
+            continue;
+        }
+        if let Some(lb) = s.find('[') {
+            s = s[..lb].trim();
+        }
+        break;
+    }
+    let tail = s.rsplit('.').next().unwrap_or(s);
+    if !rgctl_plugin_helpers::is_user_type_name(tail) {
+        return None;
+    }
+    Some(s)
 }
 impl<'a> ReceiverBindings<'a> {
     pub(crate) fn new(
@@ -321,9 +371,27 @@ impl<'a> ReceiverBindings<'a> {
                 )
             })
             .collect();
+        let mut field_types: std::collections::HashMap<
+            &'a str,
+            std::collections::HashMap<&'a str, Box<str>>,
+        > = std::collections::HashMap::new();
+        for s in symbols.iter().filter(|s| {
+            s.symbol_type == rgctl_plugin_api::SymbolType::Class && !s.fields.is_empty()
+        }) {
+            let owner_key = s.qualified_name.as_deref().unwrap_or(&s.name);
+            let entry = field_types.entry(owner_key).or_default();
+            for f in &s.fields {
+                if let Some(raw_ty) = f.field_type.as_deref()
+                    && let Some(clean) = clean_python_type_name(raw_ty)
+                {
+                    entry.insert(f.name.as_str(), clean.into());
+                }
+            }
+        }
         let mut index = Self {
             classes,
             fields,
+            field_types,
             methods: std::collections::HashSet::new(),
             constructed_fields: std::collections::HashMap::new(),
         };
@@ -554,6 +622,11 @@ impl<'a> ReceiverBindings<'a> {
             .and_then(|q| q.rsplit_once('.').map(|(owner, _)| owner))
             .and_then(|owner| self.classes.get(owner))
             .and_then(|entry| *entry);
+        let chain_target = if object.kind() == "attribute" {
+            self.resolve_attribute_chain(object, source, values, caller, lexical_owner)
+        } else {
+            None
+        };
         for relation in relations
             .iter_mut()
             .filter(|r| r.relation_type == rgctl_plugin_api::RelationType::Calls)
@@ -575,24 +648,26 @@ impl<'a> ReceiverBindings<'a> {
                         .get(owner.qualified_name.as_deref().unwrap_or(&owner.name))
                         .is_some_and(|fields| selector.is_some_and(|name| fields.contains(name)))
                 });
-            let declared = if self_parameter && lexical_owner.is_some() && !field_value {
-                if object.kind() == "identifier" {
+            let declared = if object.kind() == "identifier" {
+                if self_parameter && lexical_owner.is_some() && !field_value {
                     lexical_owner
                 } else {
-                    lexical_owner.and_then(|owner| {
-                        let field = object
-                            .child_by_field_name("attribute")?
-                            .utf8_text(source)
-                            .ok()?;
-                        self.constructed_fields
-                            .get(owner.qualified_name.as_deref().unwrap_or(&owner.name))?
-                            .get(field)
-                            .copied()
-                            .flatten()
-                    })
+                    None
                 }
             } else {
-                None
+                match chain_target.as_ref() {
+                    Some(PyChainTarget::Local(sym)) => Some(*sym),
+                    Some(PyChainTarget::External(lookup)) => {
+                        relation.receiver_type_lookup = Some(Box::new(lookup.clone()));
+                        if let Some(sel) = selector {
+                            relation.to = sel.to_owned();
+                        }
+                        relation.to_qualified_hint = None;
+                        relation.to_type_hint = None;
+                        continue;
+                    }
+                    None => None,
+                }
             };
             if let Some(declared) = declared.filter(|declared| {
                 !self
@@ -611,6 +686,123 @@ impl<'a> ReceiverBindings<'a> {
                 }));
             }
         }
+    }
+
+    fn resolve_attribute_chain(
+        &self,
+        object: Node<'_>,
+        source: &[u8],
+        values: &rgctl_plugin_api::BindingVisibility<'_>,
+        caller: &rgctl_plugin_api::Symbol,
+        lexical_owner: Option<&'a rgctl_plugin_api::Symbol>,
+    ) -> Option<PyChainTarget<'a>> {
+        let mut fields = [""; 16];
+        let mut field_len = 0usize;
+        let mut base = object;
+        for _ in 0..16 {
+            while base.kind() == "parenthesized_expression" {
+                base = base.named_child(0)?;
+            }
+            if base.kind() != "attribute" {
+                break;
+            }
+            let attr = base
+                .child_by_field_name("attribute")?
+                .utf8_text(source)
+                .ok()?
+                .trim();
+            if attr.is_empty() {
+                return None;
+            }
+            fields[field_len] = attr;
+            field_len += 1;
+            base = base.child_by_field_name("object")?;
+        }
+        if field_len == 0 || base.kind() != "identifier" {
+            return None;
+        }
+        let fields = &mut fields[..field_len];
+        fields.reverse();
+
+        let base_name = base.utf8_text(source).ok()?.trim();
+        let is_self_param = self
+            .methods
+            .contains(&caller.start_byte.unwrap_or(u32::MAX))
+            && matches!(base_name, "self" | "cls")
+            && caller
+                .parameters
+                .first()
+                .is_some_and(|p| p.name == base_name)
+            && values
+                .binding_at(base_name, base.start_byte())
+                .is_some_and(|binding| {
+                    binding.function.and_then(|at| u32::try_from(at).ok()) == caller.start_byte
+                        && binding.identifier == Some(binding.declaration)
+                });
+
+        let mut current: &'a rgctl_plugin_api::Symbol = if is_self_param {
+            lexical_owner?
+        } else {
+            // Explicitly PEP-484 annotated formal parameter (must be unshadowed).
+            let binding = values.binding_at(base_name, base.start_byte())?;
+            if binding.function.and_then(|at| u32::try_from(at).ok()) != caller.start_byte
+                || u32::try_from(binding.visibility.0).ok() != caller.start_byte
+                || u32::try_from(binding.visibility.1).ok() != caller.end_byte
+            {
+                return None;
+            }
+            let raw_ty = caller
+                .parameters
+                .iter()
+                .find(|p| p.name == base_name)
+                .and_then(|p| p.param_type.as_deref())?;
+            let clean = clean_python_type_name(raw_ty)?;
+            if let Some(local_class) = self.classes.get(clean).copied().flatten() {
+                local_class
+            } else {
+                return Some(PyChainTarget::External(
+                    rgctl_plugin_api::ReceiverTypeLookup {
+                        scopes: vec![vec![clean.into()]],
+                        field_chain: fields.iter().map(|f| (*f).into()).collect(),
+                    },
+                ));
+            }
+        };
+
+        for (idx, &field_name) in fields.iter().enumerate() {
+            let owner_key = current.qualified_name.as_deref().unwrap_or(&current.name);
+            if let Some(constructed) = self
+                .constructed_fields
+                .get(owner_key)
+                .and_then(|m| m.get(field_name))
+                .copied()
+                .flatten()
+            {
+                current = constructed;
+                continue;
+            }
+            if let Some(next_ty) = self
+                .field_types
+                .get(owner_key)
+                .and_then(|m| m.get(field_name))
+                .map(AsRef::as_ref)
+            {
+                if let Some(local_class) = self.classes.get(next_ty).copied().flatten() {
+                    current = local_class;
+                    continue;
+                }
+                let remaining = fields[idx + 1..].iter().map(|f| (*f).into()).collect();
+                return Some(PyChainTarget::External(
+                    rgctl_plugin_api::ReceiverTypeLookup {
+                        scopes: vec![vec![next_ty.into()]],
+                        field_chain: remaining,
+                    },
+                ));
+            }
+            return None;
+        }
+
+        Some(PyChainTarget::Local(current))
     }
 }
 

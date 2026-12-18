@@ -243,9 +243,8 @@ impl MemoryBackend {
 
     /// Find node IDs by name (returns UUIDs, not cloned nodes).
     pub fn find_node_ids_by_name(&self, name: &str) -> Result<Vec<Uuid>> {
-        let name_arc = self.string_interner.intern(name)?;
         let index = read_lock(&self.node_name_index)?;
-        Ok(index.get(name_arc.as_ref()).cloned().unwrap_or_default())
+        Ok(index.get(name).cloned().unwrap_or_default())
     }
 
     /// Collect nodes for a set of IDs (single nodes-map lock).
@@ -259,19 +258,16 @@ impl MemoryBackend {
 
     /// Find node IDs by label (returns UUIDs, not cloned nodes).
     pub fn find_node_ids_by_label(&self, label: &str) -> Result<Vec<Uuid>> {
-        let label_arc = self.string_interner.intern(label)?;
         let index = read_lock(&self.node_label_index)?;
-        Ok(index.get(label_arc.as_ref()).cloned().unwrap_or_default())
+        Ok(index.get(label).cloned().unwrap_or_default())
     }
 
     /// Find node IDs by property key/value (returns UUIDs, not cloned nodes).
     pub fn find_node_ids_by_property(&self, key: &str, value: &str) -> Result<Vec<Uuid>> {
-        let key_arc = self.string_interner.intern(key)?;
-        let value_arc = self.string_interner.intern(value)?;
         let index = read_lock(&self.node_property_index)?;
         Ok(index
-            .get(key_arc.as_ref())
-            .and_then(|values| values.get(value_arc.as_ref()))
+            .get(key)
+            .and_then(|values| values.get(value))
             .cloned()
             .unwrap_or_default())
     }
@@ -341,71 +337,81 @@ impl MemoryBackend {
 
     /// Find nodes by name (indexed)
     pub fn find_nodes_by_name(&self, name: &str) -> Result<Vec<Node>> {
-        let name_arc = self.string_interner.intern(name)?;
-        let index = read_lock(&self.node_name_index)?;
-        if let Some(ids) = index.get(name_arc.as_ref()) {
-            let nodes = read_lock(&self.nodes)?;
-            Ok(ids.iter().filter_map(|id| nodes.get(id).cloned()).collect())
-        } else {
-            Ok(Vec::new())
+        let ids: Vec<Uuid> = {
+            let index = read_lock(&self.node_name_index)?;
+            index.get(name).cloned().unwrap_or_default()
+        };
+        if ids.is_empty() {
+            return Ok(Vec::new());
         }
+        let nodes = read_lock(&self.nodes)?;
+        Ok(ids.iter().filter_map(|id| nodes.get(id).cloned()).collect())
     }
 
     /// Find nodes by type (indexed)
     pub fn find_nodes_by_type(&self, node_type: NodeType) -> Result<Vec<Node>> {
-        let index = read_lock(&self.node_type_index)?;
-        if let Some(ids) = index.get(&node_type) {
-            let nodes = read_lock(&self.nodes)?;
-            Ok(ids.iter().filter_map(|id| nodes.get(id).cloned()).collect())
-        } else {
-            Ok(Vec::new())
+        let ids: Vec<Uuid> = {
+            let index = read_lock(&self.node_type_index)?;
+            index.get(&node_type).cloned().unwrap_or_default()
+        };
+        if ids.is_empty() {
+            return Ok(Vec::new());
         }
+        let nodes = read_lock(&self.nodes)?;
+        Ok(ids.iter().filter_map(|id| nodes.get(id).cloned()).collect())
     }
 
     /// Find nodes by label (indexed)
     pub fn find_nodes_by_label(&self, label: &str) -> Result<Vec<Node>> {
-        let label_arc = self.string_interner.intern(label)?;
-        let index = read_lock(&self.node_label_index)?;
-        if let Some(ids) = index.get(label_arc.as_ref()) {
-            let nodes = read_lock(&self.nodes)?;
-            Ok(ids.iter().filter_map(|id| nodes.get(id).cloned()).collect())
-        } else {
-            Ok(Vec::new())
+        let ids: Vec<Uuid> = {
+            let index = read_lock(&self.node_label_index)?;
+            index.get(label).cloned().unwrap_or_default()
+        };
+        if ids.is_empty() {
+            return Ok(Vec::new());
         }
+        let nodes = read_lock(&self.nodes)?;
+        Ok(ids.iter().filter_map(|id| nodes.get(id).cloned()).collect())
     }
 
     /// Find nodes by property key/value (indexed).
     pub fn find_nodes_by_property(&self, key: &str, value: &str) -> Result<Vec<Node>> {
-        let key_arc = self.string_interner.intern(key)?;
-        let value_arc = self.string_interner.intern(value)?;
-        let index = read_lock(&self.node_property_index)?;
-        if let Some(values) = index.get(key_arc.as_ref())
-            && let Some(ids) = values.get(value_arc.as_ref())
-        {
-            let nodes = read_lock(&self.nodes)?;
-            return Ok(ids.iter().filter_map(|id| nodes.get(id).cloned()).collect());
+        let ids: Vec<Uuid> = {
+            let index = read_lock(&self.node_property_index)?;
+            index
+                .get(key)
+                .and_then(|values| values.get(value))
+                .cloned()
+                .unwrap_or_default()
+        };
+        if ids.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(Vec::new())
+        let nodes = read_lock(&self.nodes)?;
+        Ok(ids.iter().filter_map(|id| nodes.get(id).cloned()).collect())
     }
 
     /// Find nodes whose names end with the given suffix (uses name index).
     pub fn find_nodes_by_name_suffix(&self, suffix: &str) -> Result<Vec<Node>> {
-        let index = read_lock(&self.node_name_index)?;
-        let nodes = read_lock(&self.nodes)?;
-        let mut results = Vec::new();
-        for (name, ids) in index.iter() {
-            if name.ends_with(suffix) {
-                for id in ids {
-                    if let Some(node) = nodes.get(id) {
-                        results.push(node.clone());
-                    }
+        let ids: Vec<Uuid> = {
+            let index = read_lock(&self.node_name_index)?;
+            let mut matched = Vec::new();
+            for (name, bucket) in index.iter() {
+                if name.ends_with(suffix) {
+                    matched.extend(bucket.iter().copied());
                 }
             }
+            matched
+        };
+        if ids.is_empty() {
+            return Ok(Vec::new());
         }
-        Ok(results)
+        let nodes = read_lock(&self.nodes)?;
+        Ok(ids.iter().filter_map(|id| nodes.get(id).cloned()).collect())
     }
 
-    /// Insert multiple nodes with a single nodes-map lock.
+    /// Insert multiple nodes with a single nodes-map lock (canonical lock order:
+    /// `nodes` -> secondary indexes; last-write-wins dedup with stale index cleanup).
     pub fn insert_nodes_batch(&mut self, nodes: Vec<Node>) -> Result<()> {
         if nodes.is_empty() {
             return Ok(());
@@ -417,36 +423,40 @@ impl MemoryBackend {
         trace!(node_count, "insert_nodes_batch starting");
 
         let intern_start = std::time::Instant::now();
-        let mut prepared = Vec::with_capacity(nodes.len());
-        let mut new_indices = Vec::with_capacity(nodes.len());
-        {
-            let store = read_lock(&self.nodes)?;
-            let mut seen = rustc_hash::FxHashSet::default();
-            for mut node in nodes {
-                self.intern_node(&mut node);
-                if !store.contains_key(&node.id) && seen.insert(node.id) {
-                    new_indices.push(prepared.len());
-                }
+        // Deduplicate within the batch (last-write-wins) so each Uuid is indexed once.
+        let mut prepared: Vec<Node> = Vec::with_capacity(nodes.len());
+        let mut pos_by_id: rustc_hash::FxHashMap<Uuid, usize> =
+            rustc_hash::FxHashMap::with_capacity_and_hasher(nodes.len(), Default::default());
+        for mut node in nodes {
+            self.intern_node(&mut node);
+            if let Some(&slot) = pos_by_id.get(&node.id) {
+                prepared[slot] = node;
+            } else {
+                let slot = prepared.len();
+                pos_by_id.insert(node.id, slot);
                 prepared.push(node);
             }
         }
         trace!(elapsed = ?intern_start.elapsed(), "insert_nodes_batch: string interning complete");
 
-        let index_start = std::time::Instant::now();
-        if new_indices.len() == prepared.len() {
-            self.index_nodes(&prepared)?;
-        } else if !new_indices.is_empty() {
-            self.index_nodes(new_indices.iter().map(|&i| &prepared[i]))?;
-        }
-        trace!(elapsed = ?index_start.elapsed(), "insert_nodes_batch: indexing complete");
-
         let store_start = std::time::Instant::now();
-        let mut store = write_lock(&self.nodes)?;
-        for node in prepared {
-            store.insert(node.id, node);
+        {
+            let mut store = write_lock(&self.nodes)?;
+            let mut replaced: Vec<Node> = Vec::new();
+            for node in &prepared {
+                if let Some(prev) = store.remove(&node.id) {
+                    replaced.push(prev);
+                }
+            }
+            for old in &replaced {
+                self.unindex_node(old)?;
+            }
+            self.index_nodes(&prepared)?;
+            for node in prepared {
+                store.insert(node.id, node);
+            }
         }
-        drop(store);
-        trace!(elapsed = ?store_start.elapsed(), "insert_nodes_batch: storing complete");
+        trace!(elapsed = ?store_start.elapsed(), "insert_nodes_batch: storing and indexing complete");
 
         self.invalidate_cache()?;
         trace!(elapsed = ?start.elapsed(), "insert_nodes_batch complete");
@@ -589,16 +599,18 @@ impl MemoryBackend {
 
     /// Find edges by type (indexed)
     pub fn find_edges_by_type(&self, edge_type: EdgeType) -> Result<Vec<Edge>> {
-        let index = read_lock(&self.edge_type_index)?;
-        let edges = read_lock(&self.edges)?;
-        if let Some(indices) = index.get(&edge_type) {
-            Ok(indices
-                .iter()
-                .filter_map(|&i| edges.get(i).cloned())
-                .collect())
-        } else {
-            Ok(Vec::new())
+        let indices: Vec<usize> = {
+            let index = read_lock(&self.edge_type_index)?;
+            index.get(&edge_type).cloned().unwrap_or_default()
+        };
+        if indices.is_empty() {
+            return Ok(Vec::new());
         }
+        let edges = read_lock(&self.edges)?;
+        Ok(indices
+            .iter()
+            .filter_map(|&i| edges.get(i).cloned())
+            .collect())
     }
 
     /// Get outgoing edges from a node
@@ -633,24 +645,27 @@ impl MemoryBackend {
 
     /// Get neighbors of a node (nodes connected by edges)
     pub fn get_neighbors(&self, node_id: Uuid) -> Result<Vec<Node>> {
-        let edges = read_lock(&self.edges)?;
-        let outgoing = read_lock(&self.outgoing_adj)?;
-        let incoming = read_lock(&self.incoming_adj)?;
-        let mut neighbor_ids: Vec<Uuid> = Vec::new();
-        if let Some(indices) = outgoing.get(&node_id) {
-            for &i in indices {
-                if let Some(edge) = edges.get(i) {
-                    neighbor_ids.push(edge.to);
+        let mut neighbor_ids: Vec<Uuid> = {
+            let edges = read_lock(&self.edges)?;
+            let outgoing = read_lock(&self.outgoing_adj)?;
+            let incoming = read_lock(&self.incoming_adj)?;
+            let mut ids = Vec::new();
+            if let Some(indices) = outgoing.get(&node_id) {
+                for &i in indices {
+                    if let Some(edge) = edges.get(i) {
+                        ids.push(edge.to);
+                    }
                 }
             }
-        }
-        if let Some(indices) = incoming.get(&node_id) {
-            for &i in indices {
-                if let Some(edge) = edges.get(i) {
-                    neighbor_ids.push(edge.from);
+            if let Some(indices) = incoming.get(&node_id) {
+                for &i in indices {
+                    if let Some(edge) = edges.get(i) {
+                        ids.push(edge.from);
+                    }
                 }
             }
-        }
+            ids
+        };
         neighbor_ids.sort_unstable();
         neighbor_ids.dedup();
 
@@ -995,35 +1010,40 @@ impl MemoryBackend {
     }
 
     fn unindex_node(&self, node: &Node) -> Result<()> {
-        let name_arc = self.string_interner.intern(&node.name)?;
-        if let Some(ids) = write_lock(&self.node_name_index)?.get_mut(name_arc.as_ref()) {
-            ids.retain(|&x| x != node.id);
-        }
-        if matches!(node.node_type, NodeType::Import | NodeType::Module)
-            && let Some(qualified) = node
-                .qualified_name
-                .as_deref()
-                .filter(|q| *q != node.name.as_str())
-            && let Some(ids) = write_lock(&self.node_name_index)?.get_mut(qualified)
         {
-            ids.retain(|&x| x != node.id);
+            let mut name_index = write_lock(&self.node_name_index)?;
+            if let Some(ids) = name_index.get_mut(node.name.as_str()) {
+                ids.retain(|&x| x != node.id);
+            }
+            if matches!(node.node_type, NodeType::Import | NodeType::Module)
+                && let Some(qualified) = node
+                    .qualified_name
+                    .as_deref()
+                    .filter(|q| *q != node.name.as_str())
+                && let Some(ids) = name_index.get_mut(qualified)
+            {
+                ids.retain(|&x| x != node.id);
+            }
         }
         if let Some(ids) = write_lock(&self.node_type_index)?.get_mut(&node.node_type) {
             ids.retain(|&x| x != node.id);
         }
-        for label in &node.labels {
-            let label_arc = self.string_interner.intern(label)?;
-            if let Some(ids) = write_lock(&self.node_label_index)?.get_mut(label_arc.as_ref()) {
-                ids.retain(|&x| x != node.id);
+        if !node.labels.is_empty() {
+            let mut label_index = write_lock(&self.node_label_index)?;
+            for label in &node.labels {
+                if let Some(ids) = label_index.get_mut(label.as_str()) {
+                    ids.retain(|&x| x != node.id);
+                }
             }
         }
-        for (key, value) in &node.properties {
-            let key_arc = self.string_interner.intern(key)?;
-            let value_arc = self.string_interner.intern(value)?;
-            if let Some(values) = write_lock(&self.node_property_index)?.get_mut(key_arc.as_ref())
-                && let Some(ids) = values.get_mut(value_arc.as_ref())
-            {
-                ids.retain(|&x| x != node.id);
+        if !node.properties.is_empty() {
+            let mut prop_index = write_lock(&self.node_property_index)?;
+            for (key, value) in &node.properties {
+                if let Some(values) = prop_index.get_mut(key.as_str())
+                    && let Some(ids) = values.get_mut(value.as_str())
+                {
+                    ids.retain(|&x| x != node.id);
+                }
             }
         }
         Ok(())
@@ -1061,8 +1081,14 @@ impl GraphBackend for MemoryBackend {
         let mut node = node;
         self.intern_node(&mut node);
         let id = node.id;
-        self.index_node(&node)?;
-        write_lock(&self.nodes)?.insert(id, node);
+        {
+            let mut store = write_lock(&self.nodes)?;
+            if let Some(prev) = store.remove(&id) {
+                self.unindex_node(&prev)?;
+            }
+            self.index_node(&node)?;
+            store.insert(id, node);
+        }
         self.invalidate_cache()?;
         Ok(())
     }

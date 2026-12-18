@@ -600,6 +600,57 @@ impl TypeScriptPlugin {
                         visibility,
                     });
                 }
+            } else if child.kind() == "method_definition"
+                && child
+                    .child_by_field_name("name")
+                    .and_then(|n| n.utf8_text(source).ok())
+                    == Some("constructor")
+                && let Some(params) = child.child_by_field_name("parameters")
+            {
+                let mut param_cursor = params.walk();
+                for param in params.named_children(&mut param_cursor) {
+                    if !matches!(param.kind(), "required_parameter" | "optional_parameter") {
+                        continue;
+                    }
+                    let mut pc = param.walk();
+                    let mut visibility = None;
+                    let mut has_readonly = false;
+                    let mut name = None;
+                    let mut field_type = None;
+                    for pchild in param.children(&mut pc) {
+                        match pchild.kind() {
+                            "accessibility_modifier" => {
+                                visibility = pchild.utf8_text(source).ok().map(str::to_string);
+                            }
+                            "readonly" => {
+                                has_readonly = true;
+                            }
+                            "identifier" => {
+                                name = pchild.utf8_text(source).ok().map(str::to_string);
+                            }
+                            "type_annotation" => {
+                                field_type = pchild
+                                    .utf8_text(source)
+                                    .ok()
+                                    .map(|s| s.trim_start_matches(':').trim().to_string());
+                            }
+                            _ => {}
+                        }
+                    }
+                    if (visibility.is_some() || has_readonly)
+                        && let Some(name) = name
+                        && !fields.iter().any(|f| f.name == name)
+                    {
+                        fields.push(Field {
+                            source_span: rgctl_plugin_helpers::field_source_span(
+                                param, source, &name,
+                            ),
+                            name,
+                            field_type,
+                            visibility,
+                        });
+                    }
+                }
             }
         }
 

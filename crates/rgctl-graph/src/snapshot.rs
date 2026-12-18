@@ -379,7 +379,9 @@ impl SnapshotNodeStore {
             let want = crate::columnar_snapshot::node_type_to_u16(node_type);
             let mut n = 0usize;
             for idx in 0..col.node_count() {
-                if col.node_row_at(idx)?.node_type == want {
+                if (col.node_row_at(idx)?.node_type & crate::columnar_snapshot::NODE_TYPE_MASK)
+                    == want
+                {
                     n += 1;
                 }
             }

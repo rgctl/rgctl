@@ -3886,7 +3886,7 @@ impl JavaPlugin {
                 .clone()
                 .unwrap_or_else(|| from_fn.name.clone());
 
-            let (to_type_hint, to_qualified_hint, unknown_receiver) = self.resolve_call_receiver(
+            let receiver = self.resolve_call_receiver(
                 node,
                 source,
                 extract_ctx,
@@ -3894,6 +3894,10 @@ impl JavaPlugin {
                 callee,
                 &same_file_types,
             );
+            let to_type_hint = receiver.to_type_hint;
+            let to_qualified_hint = receiver.to_qualified_hint;
+            let unknown_receiver = receiver.unknown_receiver;
+            let receiver_type_lookup = receiver.receiver_type_lookup;
 
             // Member syntax is classified before any same-name preselection.
             let call_binding = if node.child_by_field_name("object").is_some() {
@@ -3952,6 +3956,7 @@ impl JavaPlugin {
                 indirect_call: unknown_receiver,
                 call_binding,
                 dispatch,
+                receiver_type_lookup,
                 ..Default::default()
             });
             let call_signature = callable_identity::java::source_call_signature(
@@ -4026,7 +4031,7 @@ impl JavaPlugin {
         from_fn: &Symbol,
         callee: &str,
         same_file_types: &HashSet<String>,
-    ) -> (Option<String>, Option<String>, bool) {
+    ) -> JavaReceiverResolution {
         let owner_fqn = from_fn
             .qualified_name
             .as_deref()
@@ -4042,17 +4047,18 @@ impl JavaPlugin {
             // Bare call: static import member, else enclosing type.
             if let Some(owner) = extract_ctx.static_imports.get(callee) {
                 let simple = strip_java_type_sugar(owner);
-                return (
-                    Some(simple.clone()),
-                    Some(format!("{owner}.{callee}")),
-                    false,
-                );
+                return JavaReceiverResolution::resolved(simple, format!("{owner}.{callee}"));
             }
             let qh = owner_fqn
                 .as_ref()
                 .map(|o| format!("{o}.{callee}"))
                 .or_else(|| owner_simple.as_ref().map(|o| format!("{o}.{callee}")));
-            return (owner_simple.or(owner_fqn), qh, false);
+            return JavaReceiverResolution {
+                to_type_hint: owner_simple.or(owner_fqn),
+                to_qualified_hint: qh,
+                unknown_receiver: false,
+                receiver_type_lookup: None,
+            };
         };
 
         // Parentheses and fluent builder chains preserve the receiver type proof
@@ -4061,7 +4067,7 @@ impl JavaPlugin {
             match object.kind() {
                 "parenthesized_expression" => {
                     let Some(inner) = object.named_child(0) else {
-                        return (None, None, true);
+                        return JavaReceiverResolution::unknown();
                     };
                     object = inner;
                 }
@@ -4075,10 +4081,9 @@ impl JavaPlugin {
                         let fqn = extract_ctx
                             .resolve_type_fqn(raw, same_file_types)
                             .unwrap_or_else(|| strip_java_type_sugar(raw));
-                        return (
-                            Some(strip_java_type_sugar(&fqn)),
-                            Some(format!("{fqn}.{callee}")),
-                            false,
+                        return JavaReceiverResolution::resolved(
+                            strip_java_type_sugar(&fqn),
+                            format!("{fqn}.{callee}"),
                         );
                     }
                     break;
@@ -4088,10 +4093,9 @@ impl JavaPlugin {
                         let fqn = extract_ctx
                             .resolve_type_fqn(raw, same_file_types)
                             .unwrap_or_else(|| strip_java_type_sugar(raw));
-                        return (
-                            Some(strip_java_type_sugar(&fqn)),
-                            Some(format!("{fqn}.{callee}")),
-                            false,
+                        return JavaReceiverResolution::resolved(
+                            strip_java_type_sugar(&fqn),
+                            format!("{fqn}.{callee}"),
                         );
                     }
                     if let Some(method) = object
@@ -4110,7 +4114,7 @@ impl JavaPlugin {
             }
         }
         let Ok(obj_text) = object.utf8_text(source).map(str::trim) else {
-            return (None, None, false);
+            return JavaReceiverResolution::none();
         };
 
         if object.kind() == "this" || obj_text == "this" {
@@ -4118,41 +4122,32 @@ impl JavaPlugin {
                 .as_ref()
                 .map(|o| format!("{o}.{callee}"))
                 .or_else(|| owner_simple.as_ref().map(|o| format!("{o}.{callee}")));
-            return (owner_simple.or(owner_fqn), qh, false);
+            return JavaReceiverResolution {
+                to_type_hint: owner_simple.or(owner_fqn),
+                to_qualified_hint: qh,
+                unknown_receiver: false,
+                receiver_type_lookup: None,
+            };
         }
         if object.kind() == "super" || obj_text == "super" {
-            return (owner_simple.clone(), Some(format!("super.{callee}")), false);
+            return JavaReceiverResolution {
+                to_type_hint: owner_simple.clone(),
+                to_qualified_hint: Some(format!("super.{callee}")),
+                unknown_receiver: false,
+                receiver_type_lookup: None,
+            };
         }
 
-        // Explicit `this.field` bypasses all same-spelled lexical values.
+        // Field-access chains: `this.field.m()`, `this.a.b.m()`, `param.field.m()`, `a.b.c.m()`.
         if object.kind() == "field_access" {
-            if let Some(field) = object.child_by_field_name("field")
-                && let Ok(name) = field.utf8_text(source)
-                && object
-                    .child_by_field_name("object")
-                    .is_some_and(|receiver| receiver.kind() == "this")
-            {
-                return match extract_ctx.receiver_bindings.field_type(call, name) {
-                    Some(Some(raw)) => {
-                        let Some(raw) = extract_ctx
-                            .receiver_bindings
-                            .receiver_type(raw, call.start_byte())
-                        else {
-                            return (None, None, true);
-                        };
-                        let fqn = extract_ctx
-                            .resolve_type_fqn(raw, same_file_types)
-                            .unwrap_or_else(|| strip_java_type_sugar(raw));
-                        (
-                            Some(strip_java_type_sugar(&fqn)),
-                            Some(format!("{fqn}.{callee}")),
-                            false,
-                        )
-                    }
-                    Some(None) => (None, None, true),
-                    None => (None, None, false),
-                };
-            }
+            return self.resolve_field_chain_receiver(
+                call,
+                object,
+                source,
+                extract_ctx,
+                callee,
+                same_file_types,
+            );
         }
 
         if object.kind() == "identifier" {
@@ -4165,18 +4160,17 @@ impl JavaPlugin {
                         .receiver_bindings
                         .receiver_type(raw, call.start_byte())
                     else {
-                        return (None, None, true);
+                        return JavaReceiverResolution::unknown();
                     };
                     let fqn = extract_ctx
                         .resolve_type_fqn(raw, same_file_types)
                         .unwrap_or_else(|| strip_java_type_sugar(raw));
-                    return (
-                        Some(strip_java_type_sugar(&fqn)),
-                        Some(format!("{fqn}.{callee}")),
-                        false,
+                    return JavaReceiverResolution::resolved(
+                        strip_java_type_sugar(&fqn),
+                        format!("{fqn}.{callee}"),
                     );
                 }
-                Some(None) => return (None, None, true),
+                Some(None) => return JavaReceiverResolution::unknown(),
                 None => {}
             }
 
@@ -4192,11 +4186,204 @@ impl JavaPlugin {
                     .resolve_type_fqn(obj_text, same_file_types)
                     .unwrap_or_else(|| obj_text.to_string());
                 let simple = strip_java_type_sugar(&fqn);
-                return (Some(simple), Some(format!("{fqn}.{callee}")), false);
+                return JavaReceiverResolution::resolved(simple, format!("{fqn}.{callee}"));
             }
         }
 
-        (None, None, false)
+        JavaReceiverResolution::none()
+    }
+
+    fn resolve_field_chain_receiver(
+        &self,
+        call: Node,
+        object: Node,
+        source: &[u8],
+        extract_ctx: &ExtractCtx,
+        callee: &str,
+        same_file_types: &HashSet<String>,
+    ) -> JavaReceiverResolution {
+        let mut fields = [""; 16];
+        let mut field_len = 0usize;
+        let mut base = object;
+        for _ in 0..16 {
+            while base.kind() == "parenthesized_expression" {
+                let Some(inner) = base.named_child(0) else {
+                    return JavaReceiverResolution::unknown();
+                };
+                base = inner;
+            }
+            if base.kind() != "field_access" {
+                break;
+            }
+            let Some(field) = base
+                .child_by_field_name("field")
+                .and_then(|n| n.utf8_text(source).ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return JavaReceiverResolution::none();
+            };
+            let Some(inner) = base.child_by_field_name("object") else {
+                return JavaReceiverResolution::none();
+            };
+            fields[field_len] = field;
+            field_len += 1;
+            base = inner;
+        }
+        if field_len == 0 || base.kind() == "field_access" {
+            return JavaReceiverResolution::none();
+        }
+        let fields = &mut fields[..field_len];
+        fields.reverse();
+
+        // Resolve the chain root type and the index of the next unresolved field hop.
+        let (mut current_fqn, start_idx) = if base.kind() == "this" {
+            match extract_ctx.receiver_bindings.field_type(call, fields[0]) {
+                Some(Some(raw)) => {
+                    let Some(raw) = extract_ctx
+                        .receiver_bindings
+                        .receiver_type(raw, call.start_byte())
+                    else {
+                        return JavaReceiverResolution::unknown();
+                    };
+                    let fqn = extract_ctx
+                        .resolve_type_fqn(raw, same_file_types)
+                        .unwrap_or_else(|| strip_java_type_sugar(raw));
+                    (fqn, 1)
+                }
+                Some(None) => return JavaReceiverResolution::unknown(),
+                None => return JavaReceiverResolution::none(),
+            }
+        } else if base.kind() == "identifier" {
+            let Ok(base_text) = base.utf8_text(source).map(str::trim) else {
+                return JavaReceiverResolution::none();
+            };
+            let resolved = match extract_ctx
+                .receiver_bindings
+                .value_type(base_text, call.start_byte())
+            {
+                Some(known) => Some(known),
+                None => extract_ctx.receiver_bindings.field_type(call, base_text),
+            };
+            match resolved {
+                Some(Some(raw)) => {
+                    let Some(raw) = extract_ctx
+                        .receiver_bindings
+                        .receiver_type(raw, call.start_byte())
+                    else {
+                        return JavaReceiverResolution::unknown();
+                    };
+                    let fqn = extract_ctx
+                        .resolve_type_fqn(raw, same_file_types)
+                        .unwrap_or_else(|| strip_java_type_sugar(raw));
+                    (fqn, 0)
+                }
+                Some(None) => return JavaReceiverResolution::unknown(),
+                None => return JavaReceiverResolution::none(),
+            }
+        } else if matches!(
+            base.kind(),
+            "object_creation_expression" | "cast_expression"
+        ) {
+            let Some(raw) = base
+                .child_by_field_name("type")
+                .and_then(|ty| ty.utf8_text(source).ok())
+                .map(str::trim)
+                .filter(|ty| !ty.is_empty())
+            else {
+                return JavaReceiverResolution::none();
+            };
+            let fqn = extract_ctx
+                .resolve_type_fqn(raw, same_file_types)
+                .unwrap_or_else(|| strip_java_type_sugar(raw));
+            (fqn, 0)
+        } else {
+            return JavaReceiverResolution::none();
+        };
+
+        // Walk remaining field hops through same-file types, handing off to Pass 2 for cross-file hops.
+        for (offset, &field_name) in fields[start_idx..].iter().enumerate() {
+            let owner_simple = strip_java_type_sugar(&current_fqn);
+            match extract_ctx
+                .receiver_bindings
+                .field_type_by_owner(&owner_simple, field_name)
+            {
+                Some(Some(raw)) => {
+                    let Some(raw) = extract_ctx
+                        .receiver_bindings
+                        .receiver_type(raw, call.start_byte())
+                    else {
+                        return JavaReceiverResolution::unknown();
+                    };
+                    current_fqn = extract_ctx
+                        .resolve_type_fqn(raw, same_file_types)
+                        .unwrap_or_else(|| strip_java_type_sugar(raw));
+                }
+                Some(None) => return JavaReceiverResolution::unknown(),
+                None => {
+                    let remaining: Vec<Box<str>> = fields[start_idx + offset..]
+                        .iter()
+                        .map(|f| (*f).into())
+                        .collect();
+                    let mut scopes = vec![vec![current_fqn.clone().into()]];
+                    if owner_simple != current_fqn {
+                        scopes.push(vec![owner_simple.into()]);
+                    }
+                    return JavaReceiverResolution {
+                        to_type_hint: None,
+                        to_qualified_hint: None,
+                        unknown_receiver: false,
+                        receiver_type_lookup: Some(Box::new(
+                            rgctl_plugin_api::ReceiverTypeLookup {
+                                scopes,
+                                field_chain: remaining,
+                            },
+                        )),
+                    };
+                }
+            }
+        }
+
+        JavaReceiverResolution::resolved(
+            strip_java_type_sugar(&current_fqn),
+            format!("{current_fqn}.{callee}"),
+        )
+    }
+}
+
+struct JavaReceiverResolution {
+    to_type_hint: Option<String>,
+    to_qualified_hint: Option<String>,
+    unknown_receiver: bool,
+    receiver_type_lookup: Option<Box<rgctl_plugin_api::ReceiverTypeLookup>>,
+}
+
+impl JavaReceiverResolution {
+    fn none() -> Self {
+        Self {
+            to_type_hint: None,
+            to_qualified_hint: None,
+            unknown_receiver: false,
+            receiver_type_lookup: None,
+        }
+    }
+
+    fn unknown() -> Self {
+        Self {
+            to_type_hint: None,
+            to_qualified_hint: None,
+            unknown_receiver: true,
+            receiver_type_lookup: None,
+        }
+    }
+
+    fn resolved(to_type_hint: String, to_qualified_hint: String) -> Self {
+        Self {
+            to_type_hint: Some(to_type_hint),
+            to_qualified_hint: Some(to_qualified_hint),
+            unknown_receiver: false,
+            receiver_type_lookup: None,
+        }
     }
 }
 #[cfg(test)]

@@ -3585,3 +3585,690 @@ end
         );
     }
 }
+
+#[test]
+fn rust_struct_field_chain_dispatch_resolves_same_file_and_cross_file_calls() {
+    use rgctl_graph::SnapshotNodeStore;
+    use rgctl_graph::structured_query::{QueryFilters, StructuredQuery};
+    use std::fs;
+    use tempfile::TempDir;
+
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"field_dispatch_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/semantics.rs"),
+        r#"
+pub struct ReceiverBindings;
+impl ReceiverBindings {
+    pub fn receiver_type(&self, name: &str) -> Option<&str> {
+        Some(name)
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/context.rs"),
+        r#"
+use crate::semantics::ReceiverBindings;
+
+pub struct OuterCtx {
+    pub inner: Box<InnerCtx>,
+}
+
+pub struct InnerCtx {
+    pub bindings: ReceiverBindings,
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/plugin.rs"),
+        r#"
+use crate::context::OuterCtx;
+use crate::semantics::ReceiverBindings;
+
+pub struct SameFileCtx {
+    pub receiver_bindings: ReceiverBindings,
+}
+
+impl SameFileCtx {
+    pub fn from_self_field(&self) -> Option<&str> {
+        self.receiver_bindings.receiver_type("a")
+    }
+}
+
+pub fn from_param_field(ctx: &SameFileCtx) -> Option<&str> {
+    ctx.receiver_bindings.receiver_type("b")
+}
+
+pub fn from_cross_file_chain(outer: &OuterCtx) -> Option<&str> {
+    outer.inner.bindings.receiver_type("c")
+}
+
+pub fn negative_unknown_field(ctx: &SameFileCtx) {
+    ctx.nonexistent_field.receiver_type("d");
+}
+"#,
+    )
+    .unwrap();
+
+    let out_dir = TempDir::new().unwrap();
+    let snap_path = out_dir.path().join("graph.snapshot.bin");
+    let pipeline = rgctl_pipeline::ProcessingPipeline::with_config(
+        std::sync::Arc::new(rgctl_languages::default_registry()),
+        rgctl_pipeline::PipelineConfig::default(),
+    );
+    pipeline
+        .process_repository_to_snapshot(root, &snap_path, Some(out_dir.path()))
+        .unwrap();
+
+    let store = SnapshotNodeStore::open(&snap_path).unwrap();
+    let sq = StructuredQuery::new(&store);
+    let callers = sq
+        .call_neighbors(
+            "receiver_type",
+            true,
+            1,
+            &QueryFilters {
+                file_glob: Some("src/semantics.rs".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let names: Vec<&str> = callers.neighbors.iter().map(|n| n.name.as_str()).collect();
+    assert!(
+        names.contains(&"from_self_field"),
+        "expected self.field.method() caller, got: {names:?}"
+    );
+    assert!(
+        names.contains(&"from_param_field"),
+        "expected param.field.method() caller, got: {names:?}"
+    );
+    assert!(
+        names.contains(&"from_cross_file_chain"),
+        "expected cross-file outer.inner.bindings.method() caller, got: {names:?}"
+    );
+    assert!(
+        !names.contains(&"negative_unknown_field"),
+        "unknown field must remain fail-closed without false-positive edges: {names:?}"
+    );
+
+    // Multi-crate collision check: two crates both define `semantics::ReceiverBindings`,
+    // and crate_a accesses `extract_ctx.receiver_bindings.receiver_type(...)` via a
+    // `crate::semantics::ReceiverBindings` field type.
+    let ws = TempDir::new().unwrap();
+    let ws_root = ws.path();
+    fs::create_dir_all(ws_root.join("crates/crate_a/src")).unwrap();
+    fs::create_dir_all(ws_root.join("crates/crate_b/src")).unwrap();
+    fs::write(
+        ws_root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/crate_a\", \"crates/crate_b\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        ws_root.join("crates/crate_a/Cargo.toml"),
+        "[package]\nname = \"crate_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws_root.join("crates/crate_b/Cargo.toml"),
+        "[package]\nname = \"crate_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws_root.join("crates/crate_a/src/lib.rs"),
+        "mod semantics;\nmod plugin;\n",
+    )
+    .unwrap();
+    fs::write(
+        ws_root.join("crates/crate_b/src/lib.rs"),
+        "mod semantics;\n",
+    )
+    .unwrap();
+    for cr in ["crate_a", "crate_b"] {
+        fs::write(
+            ws_root.join(format!("crates/{cr}/src/semantics.rs")),
+            "pub struct ReceiverBindings;\nimpl ReceiverBindings { pub fn receiver_type(&self) -> usize { 1 } }\n",
+        )
+        .unwrap();
+    }
+    fs::write(
+        ws_root.join("crates/crate_a/src/plugin.rs"),
+        r#"
+pub struct ExtractCtx {
+    receiver_bindings: crate::semantics::ReceiverBindings,
+}
+pub fn resolve_in_crate_a(extract_ctx: &ExtractCtx) -> usize {
+    extract_ctx.receiver_bindings.receiver_type()
+}
+"#,
+    )
+    .unwrap();
+
+    let ws_out = TempDir::new().unwrap();
+    let ws_snap = ws_out.path().join("graph.snapshot.bin");
+    pipeline
+        .process_repository_to_snapshot(ws_root, &ws_snap, Some(ws_out.path()))
+        .unwrap();
+    let ws_store = SnapshotNodeStore::open(&ws_snap).unwrap();
+    let ws_sq = StructuredQuery::new(&ws_store);
+    let crate_a_callers = ws_sq
+        .call_neighbors(
+            "receiver_type",
+            true,
+            1,
+            &QueryFilters {
+                file_glob: Some("crates/crate_a/src/semantics.rs".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        crate_a_callers
+            .neighbors
+            .iter()
+            .any(|n| n.name == "resolve_in_crate_a"),
+        "expected crate_a::plugin::resolve_in_crate_a to resolve crate::semantics::ReceiverBindings uniquely, got: {:?}",
+        crate_a_callers
+            .neighbors
+            .iter()
+            .map(|n| &n.name)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn tier1_field_chain_receiver_dispatch_parity() {
+    use rgctl_graph::{QueryFilters, SnapshotNodeStore, StructuredQuery};
+    use rgctl_pipeline::{PipelineConfig, ProcessingPipeline};
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn run_parity_case(
+        label: &str,
+        files: &[(&str, &str)],
+        target_method: &str,
+        target_file_glob: &str,
+        expected_callers: &[&str],
+        forbidden_callers: &[&str],
+    ) {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        for (rel, content) in files {
+            let full = root.join(rel);
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&full, content).unwrap();
+        }
+        let out_dir = TempDir::new().unwrap();
+        let snap = out_dir.path().join("graph.snapshot.bin");
+        let mut cfg = PipelineConfig::default();
+        cfg.show_progress = false;
+        cfg.thread_count = Some(2);
+        let pipeline = ProcessingPipeline::with_config(
+            std::sync::Arc::new(rgctl_languages::default_registry()),
+            cfg,
+        );
+        pipeline
+            .process_repository_to_snapshot(root, &snap, Some(out_dir.path()))
+            .unwrap();
+
+        let store = SnapshotNodeStore::open(&snap).unwrap();
+        let sq = StructuredQuery::new(&store);
+        let callers = sq
+            .call_neighbors(
+                target_method,
+                true,
+                1,
+                &QueryFilters {
+                    file_glob: Some(target_file_glob.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let names: Vec<&str> = callers.neighbors.iter().map(|n| n.name.as_str()).collect();
+        for exp in expected_callers {
+            assert!(
+                names.contains(exp),
+                "[{label}] expected `{exp}` in callers of `{target_method}`, got: {names:?}"
+            );
+        }
+        for bad in forbidden_callers {
+            assert!(
+                !names.contains(bad),
+                "[{label}] forbidden `{bad}` (fail-closed) appeared in callers of `{target_method}`, got: {names:?}"
+            );
+        }
+    }
+
+    // 1. Java: this.a.b.m(), param.field.m(), cross-file outer.inner.m(), fail-closed unknown
+    run_parity_case(
+        "java",
+        &[
+            (
+                "com/acme/Repo.java",
+                r#"package com.acme;
+public class Repo {
+    public void persist() {}
+}
+"#,
+            ),
+            (
+                "com/acme/Service.java",
+                r#"package com.acme;
+public class Service {
+    public Repo repo;
+}
+"#,
+            ),
+            (
+                "com/acme/App.java",
+                r#"package com.acme;
+public class App {
+    private Service svc;
+    public void fromThisChain() { this.svc.repo.persist(); }
+    public void fromParamField(Service s) { s.repo.persist(); }
+    public void negativeUnknown(Service s) { s.missing.persist(); }
+}
+"#,
+            ),
+        ],
+        "persist",
+        "*Repo.java",
+        &["fromThisChain", "fromParamField"],
+        &["negativeUnknown"],
+    );
+
+    // 2. C#: this.a.b.M(), param.field.M(), cross-file outer.inner.M(), fail-closed unknown
+    run_parity_case(
+        "csharp",
+        &[
+            (
+                "Repo.cs",
+                r#"namespace Acme;
+public class Repo {
+    public void Persist() {}
+}
+"#,
+            ),
+            (
+                "Service.cs",
+                r#"namespace Acme;
+public class Service {
+    public Repo Repo { get; set; }
+}
+"#,
+            ),
+            (
+                "App.cs",
+                r#"namespace Acme;
+public class App {
+    private readonly Service _svc;
+    public void FromThisChain() { this._svc.Repo.Persist(); }
+    public void FromParamField(Service s) { s.Repo.Persist(); }
+    public void NegativeUnknown(Service s) { s.Missing.Persist(); }
+}
+"#,
+            ),
+        ],
+        "Persist",
+        "*Repo.cs",
+        &["FromThisChain", "FromParamField"],
+        &["NegativeUnknown"],
+    );
+
+    // 3. TypeScript: this.a.b.m(), param.field.m(), constructor param property, cross-file, fail-closed
+    run_parity_case(
+        "typescript",
+        &[
+            (
+                "src/repo.ts",
+                r#"export class Repo {
+    persist(): void {}
+}
+"#,
+            ),
+            (
+                "src/service.ts",
+                r#"import { Repo } from './repo';
+export class Service {
+    constructor(public readonly repo: Repo) {}
+}
+"#,
+            ),
+            (
+                "src/app.ts",
+                r#"import { Service } from './service';
+export class App {
+    private svc: Service;
+    fromThisChain(): void { this.svc.repo.persist(); }
+    fromParamField(s: Service): void { s.repo.persist(); }
+    negativeUnknown(s: Service): void { s.missing.persist(); }
+}
+"#,
+            ),
+        ],
+        "persist",
+        "*repo.ts",
+        &["fromThisChain", "fromParamField"],
+        &["negativeUnknown"],
+    );
+
+    // 4. Kotlin: this.a.b.m(), param.field.m(), primary ctor & body property, cross-file, fail-closed
+    run_parity_case(
+        "kotlin",
+        &[
+            (
+                "com/acme/Repo.kt",
+                r#"package com.acme
+class Repo {
+    fun persist() {}
+}
+"#,
+            ),
+            (
+                "com/acme/Service.kt",
+                r#"package com.acme
+class Service(val repo: Repo)
+"#,
+            ),
+            (
+                "com/acme/App.kt",
+                r#"package com.acme
+class App {
+    val svc: Service = Service(Repo())
+    fun fromThisChain() { this.svc.repo.persist() }
+    fun fromParamField(s: Service) { s.repo.persist() }
+    fun negativeUnknown(s: Service) { s.missing.persist() }
+}
+"#,
+            ),
+        ],
+        "persist",
+        "*Repo.kt",
+        &["fromThisChain", "fromParamField"],
+        &["negativeUnknown"],
+    );
+
+    // 5. Python: self.a.b.m(), param.field.m(), PEP 484 annotated class/param, cross-file, fail-closed
+    run_parity_case(
+        "python",
+        &[
+            (
+                "repo.py",
+                r#"class Repo:
+    def persist(self):
+        return 1
+"#,
+            ),
+            (
+                "service.py",
+                r#"from repo import Repo
+
+class Service:
+    repo: Repo
+"#,
+            ),
+            (
+                "app.py",
+                r#"from service import Service
+
+class App:
+    svc: Service
+
+    def from_self_chain(self):
+        return self.svc.repo.persist()
+
+    def from_param_field(self, s: Service):
+        return s.repo.persist()
+
+    def negative_unknown(self, s: Service):
+        return s.missing.persist()
+"#,
+            ),
+        ],
+        "persist",
+        "*repo.py",
+        &["from_self_chain", "from_param_field"],
+        &["negative_unknown"],
+    );
+
+    // 6. C++: this->a->b->m(), param->field->m(), unique_ptr/pointer, cross-file, fail-closed
+    run_parity_case(
+        "cpp",
+        &[
+            (
+                "include/repo.hpp",
+                r#"namespace acme {
+struct Repo {
+    void persist() {}
+};
+}
+"#,
+            ),
+            (
+                "include/service.hpp",
+                r#"#include "repo.hpp"
+namespace acme {
+struct Service {
+    Repo* repo;
+};
+}
+"#,
+            ),
+            (
+                "src/app.cpp",
+                r#"#include "service.hpp"
+namespace acme {
+struct App {
+    Service* svc;
+    void from_this_chain() { this->svc->repo->persist(); }
+    void from_param_field(Service* s) { s->repo->persist(); }
+    void negative_unknown(Service* s) { s->missing->persist(); }
+};
+}
+"#,
+            ),
+        ],
+        "persist",
+        "*repo.hpp",
+        &["from_this_chain", "from_param_field"],
+        &["negative_unknown"],
+    );
+}
+
+#[test]
+fn rust_split_impl_blocks_resolve_self_calls_in_both_directions_and_stay_crate_scoped() {
+    // Issue #331: `impl Type` blocks split across sibling files inside a Rust crate
+    // must attach all methods to the canonical `Type` and resolve `self.method()` and
+    // `self.field.method()` calls in both directions without cross-crate collisions.
+    use rgctl_graph::{QueryFilters, SnapshotNodeStore, StructuredQuery};
+    use rgctl_pipeline::{PipelineConfig, ProcessingPipeline};
+    use std::fs;
+    use tempfile::TempDir;
+
+    let ws = TempDir::new().unwrap();
+    let root = ws.path();
+    fs::create_dir_all(root.join("crates/crate_a/src")).unwrap();
+    fs::create_dir_all(root.join("crates/crate_b/src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/crate_a\", \"crates/crate_b\"]\n",
+    )
+    .unwrap();
+    for cr in ["crate_a", "crate_b"] {
+        fs::write(
+            root.join(format!("crates/{cr}/Cargo.toml")),
+            format!("[package]\nname = \"{cr}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        )
+        .unwrap();
+    }
+
+    // crate_a: Engine struct in engine.rs, split `impl Engine` in engine_dispatch.rs,
+    // plus a field `helper: Helper` called via `self.helper.run()` from the split impl.
+    fs::write(
+        root.join("crates/crate_a/src/lib.rs"),
+        "mod engine;\nmod engine_dispatch;\nmod helper;\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/crate_a/src/helper.rs"),
+        "pub struct Helper;\nimpl Helper { pub fn run(&self) -> usize { 1 } }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/crate_a/src/engine.rs"),
+        r#"
+use crate::helper::Helper;
+
+pub struct Engine {
+    pub(crate) helper: Helper,
+}
+
+impl Engine {
+    pub fn intern_id(&self) -> usize { 7 }
+
+    pub fn add_symbol(&self) -> usize {
+        self.index_dispatch_symbol()
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/crate_a/src/engine_dispatch.rs"),
+        r#"
+use crate::engine::Engine;
+
+impl Engine {
+    pub(crate) fn index_dispatch_symbol(&self) -> usize {
+        self.intern_id() + self.helper.run()
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    // crate_b: colliding `struct Engine` with same method names to prove crate isolation.
+    fs::write(root.join("crates/crate_b/src/lib.rs"), "mod engine;\n").unwrap();
+    fs::write(
+        root.join("crates/crate_b/src/engine.rs"),
+        r#"
+pub struct Engine;
+impl Engine {
+    pub fn intern_id(&self) -> usize { 99 }
+    pub fn index_dispatch_symbol(&self) -> usize { 100 }
+}
+"#,
+    )
+    .unwrap();
+
+    let out_dir = TempDir::new().unwrap();
+    let snap = out_dir.path().join("graph.snapshot.bin");
+    let mut cfg = PipelineConfig::default();
+    cfg.show_progress = false;
+    cfg.thread_count = Some(2);
+    let pipeline = ProcessingPipeline::with_config(
+        std::sync::Arc::new(rgctl_languages::default_registry()),
+        cfg,
+    );
+    pipeline
+        .process_repository_to_snapshot(root, &snap, Some(out_dir.path()))
+        .unwrap();
+
+    let store = SnapshotNodeStore::open(&snap).unwrap();
+    let sq = StructuredQuery::new(&store);
+
+    // 1. Primary file -> split impl file (`engine.rs::add_symbol` -> `engine_dispatch.rs::index_dispatch_symbol`)
+    let dispatch_callers = sq
+        .call_neighbors(
+            "index_dispatch_symbol",
+            true,
+            1,
+            &QueryFilters {
+                file_glob: Some("crates/crate_a/src/engine_dispatch.rs".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let dispatch_names: Vec<&str> = dispatch_callers
+        .neighbors
+        .iter()
+        .map(|n| n.name.as_str())
+        .collect();
+    assert!(
+        dispatch_names.contains(&"add_symbol"),
+        "expected engine.rs::add_symbol in callers of split-impl index_dispatch_symbol, got: {dispatch_names:?}"
+    );
+
+    // 2. Split impl file -> primary file (`engine_dispatch.rs::index_dispatch_symbol` -> `engine.rs::intern_id`)
+    let intern_callers = sq
+        .call_neighbors(
+            "intern_id",
+            true,
+            1,
+            &QueryFilters {
+                file_glob: Some("crates/crate_a/src/engine.rs".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let intern_names: Vec<&str> = intern_callers
+        .neighbors
+        .iter()
+        .map(|n| n.name.as_str())
+        .collect();
+    assert!(
+        intern_names.contains(&"index_dispatch_symbol"),
+        "expected split-impl index_dispatch_symbol in callers of crate_a::Engine::intern_id, got: {intern_names:?}"
+    );
+
+    // 3. `self.field.method()` inside the split impl file (`self.helper.run()`)
+    let helper_callers = sq
+        .call_neighbors(
+            "run",
+            true,
+            1,
+            &QueryFilters {
+                file_glob: Some("crates/crate_a/src/helper.rs".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let helper_names: Vec<&str> = helper_callers
+        .neighbors
+        .iter()
+        .map(|n| n.name.as_str())
+        .collect();
+    assert!(
+        helper_names.contains(&"index_dispatch_symbol"),
+        "expected split-impl self.helper.run() to resolve Helper::run, got: {helper_names:?}"
+    );
+
+    // 4. Crate isolation: crate_b::Engine::intern_id must have ZERO callers from crate_a.
+    let crate_b_callers = sq
+        .call_neighbors(
+            "intern_id",
+            true,
+            1,
+            &QueryFilters {
+                file_glob: Some("crates/crate_b/src/engine.rs".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        crate_b_callers.neighbors.is_empty(),
+        "crate_b::Engine::intern_id must not receive callers from crate_a: {:?}",
+        crate_b_callers.neighbors
+    );
+}

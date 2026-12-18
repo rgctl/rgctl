@@ -934,6 +934,7 @@ pub fn extract_all_single_pass(
     }
 
     let call_file_index = CallFileIndex::new(file_path, &ctx.symbols);
+    let field_chains = crate::semantics::CppFieldChains::new(&ctx.symbols);
     let import_index = rgctl_plugin_api::ImportCallIndex::new(&ctx.symbols);
     let import_visibility = lexical_targets.value_visibility();
     let mut import_calls = Vec::new();
@@ -971,6 +972,13 @@ pub fn extract_all_single_pass(
                     }
                 }
             }
+            field_chains.annotate(
+                pending.node,
+                source,
+                from_fn,
+                pending.scope.as_deref(),
+                &mut relations[before..],
+            );
         }
         rgctl_plugin_helpers::callable_identity::call(
             pending.node,

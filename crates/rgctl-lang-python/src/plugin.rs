@@ -464,8 +464,14 @@ impl PythonPlugin {
             if let Some(left) = node.child_by_field_name("left") {
                 if let Some(name) = crate::depth::self_or_cls_attr_name(left, source) {
                     let field_type = node
-                        .child_by_field_name("right")
-                        .and_then(|r| infer_field_type_from_rhs(r, source));
+                        .child_by_field_name("type")
+                        .and_then(|t| t.utf8_text(source).ok())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            node.child_by_field_name("right")
+                                .and_then(|r| infer_field_type_from_rhs(r, source))
+                        });
                     crate::depth::push_field(fields, seen, name, field_type, node, source);
                 }
             } else {
