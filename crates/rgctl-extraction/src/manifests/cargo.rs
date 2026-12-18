@@ -4,6 +4,17 @@ use super::{DependencyDeclaration, loc};
 use std::path::Path;
 use toml_edit::{DocumentMut, Item, Value};
 
+pub fn extract_package_name(source: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(source).ok()?;
+    let doc = text.parse::<DocumentMut>().ok()?;
+    doc.get("package")
+        .and_then(|p| p.get("name"))
+        .and_then(|n| n.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 pub fn extract(path: &Path, source: &[u8]) -> Vec<DependencyDeclaration> {
     let Ok(text) = std::str::from_utf8(source) else {
         return Vec::new();

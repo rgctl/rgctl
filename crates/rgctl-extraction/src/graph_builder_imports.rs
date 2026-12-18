@@ -37,6 +37,12 @@ pub(super) struct RustModuleIndex {
     children: FxHashMap<u32, FxHashMap<Box<str>, SmallVec<[u32; 2]>>>,
     enum_variants: FxHashMap<Uuid, FxHashSet<Box<str>>>,
     members: FxHashMap<u32, FxHashMap<Box<str>, SmallVec<[Uuid; 1]>>>,
+    /// Workspace crate identifier (e.g. `rgctl_service`) → crate root file id (`lib.rs` preferred over `main.rs`).
+    crate_roots: FxHashMap<Box<str>, SmallVec<[u32; 1]>>,
+    /// Normalized `<crate>/src` directory key → crate root file id (for `crate::...` re-export resolution).
+    crate_src_dirs: FxHashMap<Box<str>, u32>,
+    /// Optional Cargo `[package] name` keyed by normalized manifest directory.
+    cargo_package_names: FxHashMap<Box<str>, Box<str>>,
 }
 
 #[derive(Clone, Copy)]
@@ -127,6 +133,14 @@ impl GraphBuilder {
     pub(super) fn index_native_import_facts(&mut self, symbol: &Symbol, node: SymbolNodeParts<'_>) {
         let file = self.intern_file(&symbol.location.file);
         self.index_source_import_binding(symbol, node.id);
+        if symbol.symbol_type == SymbolType::Module
+            && symbol
+                .qualified_name
+                .as_deref()
+                .is_some_and(|qn| qn.starts_with("pkg:cargo:"))
+        {
+            self.register_rust_cargo_package(&symbol.location.file, &symbol.name);
+        }
         if symbol.language_str() == Some("rust") {
             if let Some(target) = &symbol.module_target {
                 self.rust_modules.declarations.push(RustModuleDeclaration {
@@ -184,17 +198,20 @@ impl GraphBuilder {
                 .or_default()
                 .push(node.id);
         }
+        let is_rust_var =
+            symbol.language_str() == Some("rust") && node.node_type == NodeType::Variable;
         if symbol.import_binding.is_some()
-            || !matches!(
-                node.node_type,
-                NodeType::Function
-                    | NodeType::Class
-                    | NodeType::Struct
-                    | NodeType::Enum
-                    | NodeType::Interface
-                    | NodeType::Module
-                    | NodeType::TypeAlias
-            )
+            || (!is_rust_var
+                && !matches!(
+                    node.node_type,
+                    NodeType::Function
+                        | NodeType::Class
+                        | NodeType::Struct
+                        | NodeType::Enum
+                        | NodeType::Interface
+                        | NodeType::Module
+                        | NodeType::TypeAlias
+                ))
         {
             return;
         }
@@ -748,6 +765,20 @@ impl GraphBuilder {
                 resolved = Some(id);
                 continue;
             }
+            if binding.language.as_deref() == Some("rust") {
+                let rust_resolved = if let Some(rest) = qualified.strip_prefix("crate::") {
+                    self.resolve_rust_enclosing_crate_path(&anchor, rest, query)
+                } else {
+                    self.resolve_rust_crate_path_with_query(&qualified, query)
+                };
+                if let Some(id) = rust_resolved {
+                    if resolved.is_some_and(|old| old != id) {
+                        return None;
+                    }
+                    resolved = Some(id);
+                    continue;
+                }
+            }
             let files = self.import_target_files(&anchor, binding);
             let imported = match (fact.imported.as_deref(), member.as_deref()) {
                 (Some(name), suffix) => {
@@ -903,6 +934,7 @@ impl GraphBuilder {
                                 | NodeType::Interface
                                 | NodeType::Module
                                 | NodeType::TypeAlias
+                                | NodeType::Variable
                         )
                     ))
             {
@@ -987,11 +1019,73 @@ impl GraphBuilder {
         result
     }
 
+    /// Register a Cargo manifest's `[package] name` so workspace crate root lookup works
+    /// even when the directory name differs from the crate name (e.g. root crate `rgctl`).
+    pub(super) fn register_rust_cargo_package(&mut self, manifest_path: &str, package_name: &str) {
+        let norm = normalize_file_key(manifest_path);
+        let dir = norm
+            .rsplit_once('/')
+            .map(|(parent, _)| parent)
+            .unwrap_or("");
+        let ident = package_name.replace('-', "_");
+        if !ident.is_empty() {
+            self.rust_modules
+                .cargo_package_names
+                .insert(dir.into(), ident.into());
+        }
+    }
+
     /// Resolve physical ownership once, after every file has been indexed. The
     /// queue follows explicit mod declarations, never repository symbol suffixes.
     fn index_rust_module_owners(&mut self) {
         self.rust_modules.parents.clear();
         self.rust_modules.children.clear();
+        self.rust_modules.crate_roots.clear();
+        self.rust_modules.crate_src_dirs.clear();
+
+        // Index workspace Rust crate roots (`*/src/lib.rs` preferred over `*/src/main.rs`).
+        let mut lib_candidates: Vec<(String, String, u32)> = Vec::new();
+        let mut main_candidates: Vec<(String, String, u32)> = Vec::new();
+        let mut lib_dirs: FxHashSet<String> = FxHashSet::default();
+        for (idx, raw_path) in self.interned_files.iter().enumerate() {
+            let file_id = idx as u32;
+            let norm = normalize_file_key(raw_path);
+            let is_lib = norm == "src/lib.rs" || norm.ends_with("/src/lib.rs");
+            let is_main = !is_lib && (norm == "src/main.rs" || norm.ends_with("/src/main.rs"));
+            if !is_lib && !is_main {
+                continue;
+            }
+            let (crate_dir, src_dir) = if let Some(prefix) = norm.strip_suffix("/src/lib.rs") {
+                (prefix.to_string(), format!("{prefix}/src"))
+            } else if norm == "src/lib.rs" {
+                (String::new(), "src".to_string())
+            } else if let Some(prefix) = norm.strip_suffix("/src/main.rs") {
+                (prefix.to_string(), format!("{prefix}/src"))
+            } else {
+                (String::new(), "src".to_string())
+            };
+            if is_lib {
+                lib_dirs.insert(crate_dir.clone());
+                lib_candidates.push((crate_dir, src_dir, file_id));
+            } else {
+                main_candidates.push((crate_dir, src_dir, file_id));
+            }
+        }
+        for (crate_dir, src_dir, file_id) in lib_candidates {
+            self.rust_modules
+                .crate_src_dirs
+                .insert(src_dir.into(), file_id);
+            self.register_crate_root_ident(&crate_dir, file_id);
+        }
+        for (crate_dir, src_dir, file_id) in main_candidates {
+            if !lib_dirs.contains(&crate_dir) {
+                self.rust_modules
+                    .crate_src_dirs
+                    .entry(src_dir.into())
+                    .or_insert(file_id);
+                self.register_crate_root_ident(&crate_dir, file_id);
+            }
+        }
         let mut candidates = Vec::new();
         let mut incoming: FxHashMap<u32, FxHashSet<u32>> = FxHashMap::default();
         let mut by_file: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
@@ -1154,62 +1248,223 @@ impl GraphBuilder {
         name: &str,
         query: ImportTargetQuery<'_>,
     ) -> Option<Uuid> {
+        const MAX_RUST_MEMBER_STEPS: usize = 32;
+        const MAX_RUST_REEXPORT_HOPS: usize = 8;
+        // Zero-allocation fast path: direct hit in `file`'s indexed members.
+        if let Some(ids) = self.rust_modules.members.get(&file).and_then(|names| {
+            names.get(name).or_else(|| {
+                name.strip_suffix("::new")
+                    .and_then(|prefix| names.get(format!("{prefix}::<init>").as_str()))
+            })
+        }) {
+            let bare = !name.contains("::");
+            if let Some(target) =
+                self.unique_import_target(ids, ImportTargetQuery { bare, ..query })
+            {
+                return Some(target);
+            }
+        }
+        // Fast bail-out if this file has neither child submodules nor pub-use re-exports.
+        if !self.rust_modules.children.contains_key(&file)
+            && !self.export_imports.contains_key(&file)
+        {
+            return None;
+        }
         let mut name = name.to_owned();
         let mut visited = FxHashSet::default();
-        // Each iteration follows an indexed source module or shortens a path.
-        for _ in 0..2048 {
-            if !visited.insert((file, name.clone())) {
+        let mut visited_reexports: FxHashSet<(u32, String)> = FxHashSet::default();
+        let mut reexport_hops = 0usize;
+        // Each iteration follows an indexed source module or bounded pub-use re-export.
+        for step in 0..MAX_RUST_MEMBER_STEPS {
+            if step > 0 {
+                if !visited.insert((file, name.clone())) {
+                    return None;
+                }
+                if let Some(ids) = self.rust_modules.members.get(&file).and_then(|names| {
+                    names.get(name.as_str()).or_else(|| {
+                        name.strip_suffix("::new")
+                            .and_then(|prefix| names.get(format!("{prefix}::<init>").as_str()))
+                    })
+                }) {
+                    let bare = !name.contains("::");
+                    if let Some(target) =
+                        self.unique_import_target(ids, ImportTargetQuery { bare, ..query })
+                    {
+                        return Some(target);
+                    }
+                }
+            } else {
+                visited.insert((file, name.clone()));
+            }
+            if let Some(children) = self.rust_modules.children.get(&file) {
+                let mut offset = 0;
+                let mut selected = None;
+                while let Some(split) = name[offset..].find("::") {
+                    let split = offset + split;
+                    if let Some(targets) = children.get(&name[..split]) {
+                        if targets.len() != 1 {
+                            return None;
+                        }
+                        selected = Some((targets[0], split + 2));
+                        break;
+                    }
+                    offset = split + 2;
+                }
+                if let Some((next, at)) = selected {
+                    // Child file symbols keep their native module QName. Do not rebase
+                    // declarations or derive identities from the import spelling.
+                    file = next;
+                    let suffix = &name[at..];
+                    let module = Path::new(self.interned_files[file as usize].as_ref())
+                        .file_stem()?
+                        .to_str()?;
+                    name = if module == "mod" {
+                        name
+                    } else {
+                        // The full path often already matches the child's native QName;
+                        // its local suffix is accepted only within this proven file.
+                        let names = self.rust_modules.members.get(&file);
+                        if names.is_some_and(|n| n.contains_key(name.as_str())) {
+                            name
+                        } else {
+                            suffix.to_owned()
+                        }
+                    };
+                    continue;
+                }
+            }
+            // Follow `pub use` re-exports in this module/crate root (bounded to avoid cyclic/expanding chains).
+            if reexport_hops >= MAX_RUST_REEXPORT_HOPS {
                 return None;
             }
-            if let Some(ids) = self
-                .rust_modules
-                .members
+            let (head, tail) = name
+                .split_once("::")
+                .map_or((name.as_str(), None), |(h, t)| (h, Some(t)));
+            let export_starts = self
+                .export_imports
                 .get(&file)
-                .and_then(|names| names.get(name.as_str()))
+                .and_then(|names| names.get(head))?;
+            if export_starts.len() != 1 {
+                return None;
+            }
+            if !visited_reexports.insert((file, head.to_owned())) {
+                return None;
+            }
+            let reexport = self
+                .source_imports
+                .get(&file)
+                .and_then(|m| m.get(&export_starts[0]))?;
+            reexport_hops += 1;
+            let target_base = reexport.fact.target.trim_start_matches("::");
+            let combined = append_import_member(target_base, tail, Some("rust"));
+            if let Some(rooted) = combined.strip_prefix("crate::") {
+                if let Some(root_file) = self.find_rust_enclosing_crate_root_id(file) {
+                    file = root_file;
+                }
+                name = rooted.to_owned();
+                continue;
+            }
+            if let Some((other_crate, other_rest)) = combined.split_once("::")
+                && let Some(roots) = self.rust_modules.crate_roots.get(other_crate)
+                && roots.len() == 1
             {
-                let bare = !name.contains("::");
-                if let Some(target) =
-                    self.unique_import_target(ids, ImportTargetQuery { bare, ..query })
-                {
-                    return Some(target);
-                }
+                file = roots[0];
+                name = other_rest.to_owned();
+                continue;
             }
-            let children = self.rust_modules.children.get(&file)?;
-            let mut offset = 0;
-            let mut selected = None;
-            while let Some(split) = name[offset..].find("::") {
-                let split = offset + split;
-                if let Some(targets) = children.get(&name[..split]) {
-                    if targets.len() != 1 {
-                        return None;
-                    }
-                    selected = Some((targets[0], split + 2));
-                    break;
-                }
-                offset = split + 2;
-            }
-            let (next, at) = selected?;
-            // Child file symbols keep their native module QName. Do not rebase
-            // declarations or derive identities from the import spelling.
-            file = next;
-            let suffix = &name[at..];
-            let module = Path::new(self.interned_files[file as usize].as_ref())
-                .file_stem()?
-                .to_str()?;
-            name = if module == "mod" {
-                name
-            } else {
-                // The full path often already matches the child's native QName;
-                // its local suffix is accepted only within this proven file.
-                let names = self.rust_modules.members.get(&file)?;
-                if names.contains_key(name.as_str()) {
-                    name
-                } else {
-                    suffix.to_owned()
-                }
-            };
+            name = combined;
         }
         None
+    }
+
+    fn register_crate_root_ident(&mut self, crate_dir: &str, file_id: u32) {
+        let mut idents: SmallVec<[String; 2]> = SmallVec::new();
+        if let Some(pkg) = self.rust_modules.cargo_package_names.get(crate_dir) {
+            idents.push(pkg.to_string());
+        }
+        if let Some(base) = Path::new(crate_dir).file_name().and_then(|s| s.to_str()) {
+            let ident = base.replace('-', "_");
+            if !ident.is_empty() && !idents.contains(&ident) {
+                idents.push(ident);
+            }
+        }
+        for ident in idents {
+            let entry = self
+                .rust_modules
+                .crate_roots
+                .entry(ident.into())
+                .or_default();
+            // Cap at 2 entries: >= 2 already marks the crate ident ambiguous (O(1) rejection).
+            if entry.len() < 2 && !entry.contains(&file_id) {
+                entry.push(file_id);
+            }
+        }
+    }
+
+    fn find_rust_enclosing_crate_root_id(&self, file: u32) -> Option<u32> {
+        let raw = self.interned_files.get(file as usize)?;
+        self.find_rust_enclosing_crate_root_path(raw)
+    }
+
+    fn find_rust_enclosing_crate_root_path(&self, anchor: &str) -> Option<u32> {
+        let norm = normalize_file_key(anchor);
+        let src_dir = if let Some(idx) = norm.rfind("/src/") {
+            &norm[..idx + 4]
+        } else if norm.starts_with("src/") {
+            "src"
+        } else {
+            return None;
+        };
+        self.rust_modules.crate_src_dirs.get(src_dir).copied()
+    }
+
+    fn resolve_rust_enclosing_crate_path(
+        &self,
+        anchor: &str,
+        rest: &str,
+        query: ImportTargetQuery<'_>,
+    ) -> Option<Uuid> {
+        let root_file = self.find_rust_enclosing_crate_root_path(anchor)?;
+        self.resolve_rust_file_member(root_file, rest, query)
+    }
+
+    fn resolve_rust_crate_path_with_query(
+        &self,
+        path: &str,
+        query: ImportTargetQuery<'_>,
+    ) -> Option<Uuid> {
+        let trimmed = path.trim_start_matches("::");
+        let (crate_ident, rest) = trimmed.split_once("::")?;
+        let roots = self.rust_modules.crate_roots.get(crate_ident)?;
+        // Only resolve unambiguous single-root workspace crates (O(1) rejection for
+        // duplicated test fixture crate names).
+        if roots.len() != 1 {
+            return None;
+        }
+        self.resolve_rust_file_member(roots[0], rest, query)
+    }
+
+    /// Resolve a workspace-qualified Rust path (e.g. `rgctl_service::query::run_query`,
+    /// `rgctl_analysis::BlastRadiusAnalyzer`, `rgctl_graph::code_graph::GRAPH_DIR`) in O(1) hops.
+    pub(super) fn resolve_rust_crate_path(
+        &self,
+        path: &str,
+        anchor: &str,
+        callable: bool,
+        proof: Option<&Relation>,
+    ) -> Option<Uuid> {
+        let query = ImportTargetQuery {
+            language: Some("rust"),
+            callable,
+            proof,
+            bare: false,
+            source: anchor,
+            arity: None,
+        };
+        if let Some(rest) = path.strip_prefix("crate::") {
+            return self.resolve_rust_enclosing_crate_path(anchor, rest, query);
+        }
+        self.resolve_rust_crate_path_with_query(path, query)
     }
 
     pub(super) fn register_go_import_package(&mut self, path: &str, package: &str) {

@@ -229,6 +229,7 @@ pub fn extract_all_single_pass(
     let mut pending_calls: Vec<PendingCall<'_>> = Vec::new();
 
     let mut stack = vec![Visit::Pre(root, 0)];
+    let mut type_ref_stack: Vec<(Node<'_>, usize)> = Vec::new();
 
     while let Some(visit) = stack.pop() {
         match visit {
@@ -344,11 +345,41 @@ pub fn extract_all_single_pass(
                                 ScopeKind::Method
                             },
                             Some(name),
-                            qn,
+                            qn.clone(),
                             node.start_byte(),
                             node.end_byte(),
                             true,
                         );
+                        if let Some(ret) = node
+                            .child_by_field_name("returns")
+                            .or_else(|| node.child_by_field_name("type"))
+                        {
+                            rgctl_plugin_helpers::emit_type_refs(
+                                ret,
+                                &qn,
+                                "csharp",
+                                source,
+                                &file_path_str,
+                                &mut type_ref_stack,
+                                &mut relations,
+                            );
+                        }
+                        if let Some(params_node) = node.child_by_field_name("parameters") {
+                            let mut pc = params_node.walk();
+                            for param in params_node.children(&mut pc) {
+                                if let Some(ty) = param.child_by_field_name("type") {
+                                    rgctl_plugin_helpers::emit_type_refs(
+                                        ty,
+                                        &qn,
+                                        "csharp",
+                                        source,
+                                        &file_path_str,
+                                        &mut type_ref_stack,
+                                        &mut relations,
+                                    );
+                                }
+                            }
+                        }
                         if let Some(f) = ctx.scopes.current_function_mut() {
                             f.complexity.cyclomatic = 1;
                             f.complexity.param_count = params;
@@ -500,6 +531,119 @@ pub fn extract_all_single_pass(
                         };
                         record_symbol_spans(&mut symbol, node, node.child_by_field_name("name"));
                         ctx.symbols.push(symbol);
+                    }
+                    "field_declaration" => {
+                        let owner_qn = ctx
+                            .scopes
+                            .current_type()
+                            .map(|f| f.qualified_prefix.clone());
+                        let mut has_const = false;
+                        let mut has_static = false;
+                        let mut has_readonly = false;
+                        let mut vis = SymbolVisibility::Private;
+                        let mut modifiers = Vec::new();
+                        let mut fc = node.walk();
+                        let mut var_decl = None;
+                        for ch in node.children(&mut fc) {
+                            match ch.kind() {
+                                "modifier" => {
+                                    if let Ok(m) = ch.utf8_text(source) {
+                                        let m = m.trim();
+                                        modifiers.push(m.to_string());
+                                        match m {
+                                            "const" => has_const = true,
+                                            "static" => has_static = true,
+                                            "readonly" => has_readonly = true,
+                                            "public" => vis = SymbolVisibility::Public,
+                                            "internal" | "protected" => {
+                                                vis = SymbolVisibility::Internal
+                                            }
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                                "variable_declaration" => var_decl = Some(ch),
+                                _ => {}
+                            }
+                        }
+                        if let Some(vd) = var_decl {
+                            if let Some(owner) = owner_qn.as_deref()
+                                && let Some(ty) = vd.child_by_field_name("type")
+                            {
+                                rgctl_plugin_helpers::emit_type_refs(
+                                    ty,
+                                    owner,
+                                    "csharp",
+                                    source,
+                                    &file_path_str,
+                                    &mut type_ref_stack,
+                                    &mut relations,
+                                );
+                            }
+                            if has_const || (has_static && has_readonly) {
+                                let mut vc = vd.walk();
+                                for d in vd.children(&mut vc) {
+                                    if d.kind() != "variable_declarator" {
+                                        continue;
+                                    }
+                                    let Some(name_node) =
+                                        d.child_by_field_name("name").or_else(|| {
+                                            let mut dc = d.walk();
+                                            d.children(&mut dc).find(|c| c.kind() == "identifier")
+                                        })
+                                    else {
+                                        continue;
+                                    };
+                                    let Ok(name) = name_node.utf8_text(source) else {
+                                        continue;
+                                    };
+                                    let name = name.trim();
+                                    if name.is_empty() {
+                                        continue;
+                                    }
+                                    let qn = match owner_qn.as_deref() {
+                                        Some(o) if !o.is_empty() => format!("{o}.{name}"),
+                                        _ => name.to_string(),
+                                    };
+                                    let mut sym = Symbol {
+                                        name: name.to_string(),
+                                        symbol_type: SymbolType::Variable,
+                                        qualified_name: Some(qn),
+                                        location: crate::plugin::source_location(
+                                            node,
+                                            &file_path_str,
+                                        ),
+                                        signature: node.utf8_text(source).ok().map(|s| {
+                                            s.lines().next().unwrap_or(s).trim().to_string()
+                                        }),
+                                        modifiers: modifiers.clone(),
+                                        language: Some(std::borrow::Cow::Borrowed("csharp")),
+                                        visibility: vis,
+                                        ..Default::default()
+                                    };
+                                    record_symbol_spans(&mut sym, node, Some(name_node));
+                                    ctx.symbols.push(sym);
+                                }
+                            }
+                        }
+                    }
+                    "property_declaration" => {
+                        if let Some(owner) = ctx
+                            .scopes
+                            .current_type()
+                            .map(|f| f.qualified_prefix.as_str())
+                            && let Some(ty) = node.child_by_field_name("type")
+                        {
+                            rgctl_plugin_helpers::emit_type_refs(
+                                ty,
+                                owner,
+                                "csharp",
+                                source,
+                                &file_path_str,
+                                &mut type_ref_stack,
+                                &mut relations,
+                            );
+                        }
                     }
                     "indexer_declaration"
                     | "operator_declaration"

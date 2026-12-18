@@ -78,6 +78,13 @@ pub fn call_site_line_pad(line: usize) -> [u8; 7] {
     pad
 }
 
+/// Columnar edge pad carrying a normalized `DependsOn` scope bitmask in `pad[4]` high nibble.
+pub fn dep_scope_pad(scope: &str) -> [u8; 7] {
+    let mut pad = [0u8; 7];
+    pad[4] = crate::columnar_snapshot::dep_scope_bits_from_str(scope);
+    pad
+}
+
 /// Columnar 7-byte pad for `edge`'s properties (what the snapshot stores).
 pub fn encode_edge_pad_of(edge: &Edge) -> [u8; 7] {
     encode_edge_pad(edge)

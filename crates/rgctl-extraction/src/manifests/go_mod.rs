@@ -3,6 +3,20 @@
 use super::{DependencyDeclaration, loc};
 use std::path::Path;
 
+pub fn extract_package_name(source: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(source).ok()?;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("module ") {
+            let name = rest.split_whitespace().next()?.trim_matches('"');
+            if !name.is_empty() {
+                return Some(name.to_string());
+            }
+        }
+    }
+    None
+}
+
 pub fn extract(path: &Path, source: &[u8]) -> Vec<DependencyDeclaration> {
     let Ok(text) = std::str::from_utf8(source) else {
         return Vec::new();

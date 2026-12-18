@@ -339,6 +339,38 @@ pub fn extract_all_single_pass(
                         }
                         pushed_scope = true;
                     }
+                    "assignment" if ctx.scopes.current_function().is_none() => {
+                        if let Some(lhs) = node
+                            .child_by_field_name("left")
+                            .filter(|n| n.kind() == "constant")
+                            && let Ok(name) = lhs.utf8_text(source)
+                        {
+                            let name = name.trim();
+                            if !name.is_empty() {
+                                let qn = if name_scope.is_empty() {
+                                    name.to_string()
+                                } else {
+                                    format!("{}::{name}", name_scope.join("::"))
+                                };
+                                let mut sym = Symbol {
+                                    name: name.to_string(),
+                                    symbol_type: SymbolType::Variable,
+                                    qualified_name: Some(qn),
+                                    location: RubyPlugin::loc(node, &file_path_str),
+                                    signature: node
+                                        .utf8_text(source)
+                                        .ok()
+                                        .map(|s| s.lines().next().unwrap_or(s).trim().to_string()),
+                                    modifiers: vec!["const".to_string()],
+                                    language: Some(std::borrow::Cow::Borrowed("ruby")),
+                                    visibility: SymbolVisibility::Public,
+                                    ..Default::default()
+                                };
+                                record_symbol_spans(&mut sym, node, Some(lhs));
+                                ctx.symbols.push(sym);
+                            }
+                        }
+                    }
                     "call" => {
                         if let Some(callee) = ruby_call_callee(node, source) {
                             if matches!(callee.as_str(), "require" | "require_relative") {

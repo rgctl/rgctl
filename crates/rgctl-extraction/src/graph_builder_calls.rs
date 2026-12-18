@@ -134,6 +134,18 @@ impl GraphBuilder {
         self.symbols_by_qualified
             .get(name)
             .and_then(|ids| self.resolve_call_family(ids, relation, false, false))
+            .or_else(|| {
+                (relation.language_str() == Some("rust") && name.contains("::"))
+                    .then(|| {
+                        self.resolve_rust_crate_path(
+                            name,
+                            &relation.location.file,
+                            true,
+                            Some(relation),
+                        )
+                    })
+                    .flatten()
+            })
     }
 
     pub(super) fn resolve_bound_call_target(&self, relation: &Relation) -> Option<Uuid> {

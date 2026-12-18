@@ -3,6 +3,16 @@
 use super::{DependencyDeclaration, loc};
 use std::path::Path;
 
+pub fn extract_package_name(source: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(source).ok()?;
+    let v = serde_json::from_str::<serde_json::Value>(text).ok()?;
+    v.get("name")
+        .and_then(|n| n.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 pub fn extract(path: &Path, source: &[u8]) -> Vec<DependencyDeclaration> {
     let Ok(text) = std::str::from_utf8(source) else {
         return Vec::new();

@@ -181,6 +181,7 @@ pub fn extract_all_single_pass(
     let mut depth_warned = false;
 
     let mut stack = vec![Visit::Pre(root, 0, None, ExecutionContext::ROOT, None)];
+    let mut type_ref_stack: Vec<(Node<'_>, usize)> = Vec::new();
 
     while let Some(visit) = stack.pop() {
         match visit {
@@ -270,7 +271,7 @@ pub fn extract_all_single_pass(
                                     ctx.enter_scope(
                                         ScopeKind::Function,
                                         Some(name),
-                                        qn,
+                                        qn.clone(),
                                         node.start_byte(),
                                         node.end_byte(),
                                         true,
@@ -280,7 +281,136 @@ pub fn extract_all_single_pass(
                                         f.complexity.param_count = params;
                                         f.complexity.loc = loc;
                                     }
+                                    if let Some(ty) = node.child_by_field_name("type") {
+                                        rgctl_plugin_helpers::emit_type_refs(
+                                            ty,
+                                            &qn,
+                                            "cpp",
+                                            source,
+                                            &file_path_str,
+                                            &mut type_ref_stack,
+                                            &mut relations,
+                                        );
+                                    }
+                                    if let Some(mut decl) = node.child_by_field_name("declarator") {
+                                        for _ in 0..8 {
+                                            if decl.kind() == "function_declarator" {
+                                                if let Some(plist) =
+                                                    decl.child_by_field_name("parameters")
+                                                {
+                                                    let mut pc = plist.walk();
+                                                    for p in plist.children(&mut pc) {
+                                                        if p.kind() == "parameter_declaration"
+                                                            && let Some(pt) =
+                                                                p.child_by_field_name("type")
+                                                        {
+                                                            rgctl_plugin_helpers::emit_type_refs(
+                                                                pt,
+                                                                &qn,
+                                                                "cpp",
+                                                                source,
+                                                                &file_path_str,
+                                                                &mut type_ref_stack,
+                                                                &mut relations,
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                                break;
+                                            }
+                                            let Some(inner) =
+                                                decl.child_by_field_name("declarator")
+                                            else {
+                                                break;
+                                            };
+                                            decl = inner;
+                                        }
+                                    }
                                     pushed_scope = true;
+                                }
+                            }
+                        } else if kind == "declaration" && ctx.scopes.current_function().is_none() {
+                            // Top-level / namespace `constexpr` or `const` variable declarations.
+                            let mut has_const = false;
+                            let mut has_constexpr = false;
+                            let mut dc = node.walk();
+                            for ch in node.children(&mut dc) {
+                                if ch.kind() == "type_qualifier" {
+                                    if let Ok(t) = ch.utf8_text(source) {
+                                        match t.trim() {
+                                            "const" => has_const = true,
+                                            "constexpr" => has_constexpr = true,
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+                            if has_const || has_constexpr {
+                                let mut vc = node.walk();
+                                for ch in node.children(&mut vc) {
+                                    if ch.kind() != "init_declarator" {
+                                        continue;
+                                    }
+                                    let Some(mut d) = ch.child_by_field_name("declarator") else {
+                                        continue;
+                                    };
+                                    let mut is_fn_decl = false;
+                                    for _ in 0..6 {
+                                        if d.kind() == "function_declarator" {
+                                            is_fn_decl = true;
+                                            break;
+                                        }
+                                        if d.kind() == "identifier" {
+                                            break;
+                                        }
+                                        if let Some(inner) = d.child_by_field_name("declarator") {
+                                            d = inner;
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    if is_fn_decl || d.kind() != "identifier" {
+                                        continue;
+                                    }
+                                    let Ok(name) = d.utf8_text(source) else {
+                                        continue;
+                                    };
+                                    let name = name.trim();
+                                    if name.is_empty() {
+                                        continue;
+                                    }
+                                    let qn = match scope_for_fn {
+                                        Some(sc) if !sc.is_empty() => format!("{sc}::{name}"),
+                                        _ => name.to_string(),
+                                    };
+                                    let mut sym = Symbol {
+                                        name: name.to_string(),
+                                        symbol_type: SymbolType::Variable,
+                                        qualified_name: Some(qn),
+                                        location: SourceLocation {
+                                            file: file_path_str.to_string(),
+                                            start_line: node.start_position().row + 1,
+                                            end_line: node.end_position().row + 1,
+                                            start_column: node.start_position().column + 1,
+                                            end_column: node.end_position().column + 1,
+                                        },
+                                        signature: node.utf8_text(source).ok().map(|s| {
+                                            s.lines().next().unwrap_or(s).trim().to_string()
+                                        }),
+                                        modifiers: vec![if has_constexpr {
+                                            "constexpr".to_string()
+                                        } else {
+                                            "const".to_string()
+                                        }],
+                                        language: Some(std::borrow::Cow::Borrowed("cpp")),
+                                        ..Default::default()
+                                    };
+                                    rgctl_plugin_helpers::record_symbol_spans(
+                                        &mut sym,
+                                        node,
+                                        Some(d),
+                                    );
+                                    ctx.symbols.push(sym);
                                 }
                             }
                         }
@@ -427,6 +557,24 @@ pub fn extract_all_single_pass(
                                 true,
                             );
                             pushed_scope = true;
+                        }
+                    }
+                    "field_declaration" => {
+                        if let Some(owner) = ctx
+                            .scopes
+                            .current_type()
+                            .map(|f| f.qualified_prefix.as_str())
+                            && let Some(ty) = node.child_by_field_name("type")
+                        {
+                            rgctl_plugin_helpers::emit_type_refs(
+                                ty,
+                                owner,
+                                "cpp",
+                                source,
+                                &file_path_str,
+                                &mut type_ref_stack,
+                                &mut relations,
+                            );
                         }
                     }
                     "type_definition" => {

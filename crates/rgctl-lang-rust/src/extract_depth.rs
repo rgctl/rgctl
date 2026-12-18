@@ -112,6 +112,12 @@ pub fn extract_use_symbols(node: Node, source: &[u8], file_path: &str) -> Vec<Sy
         }
         let (scope, current_module, inline_depth) =
             crate::semantics::import_context(declaration, source, file_path);
+        let is_pub_use = {
+            let mut c = declaration.walk();
+            declaration
+                .children(&mut c)
+                .any(|ch| ch.kind() == "visibility_modifier")
+        };
         let Some(argument) = declaration.child_by_field_name("argument") else {
             continue;
         };
@@ -137,14 +143,26 @@ pub fn extract_use_symbols(node: Node, source: &[u8], file_path: &str) -> Vec<Sy
                     }
                 }
                 "use_wildcard" => {
-                    // Glob expansion has no explicit local name. Preserve its declaration
-                    // without guessing a runtime binding from all project symbols.
+                    // Preserve the target module path on glob imports (e.g. `rgctl_pipeline::*`)
+                    // so `find <crate> --type import` discovers wildcard imports too.
+                    let wild_text = clause.utf8_text(source).ok().map(str::trim).unwrap_or("*");
+                    let full_path = if wild_text == "*" {
+                        if prefix.is_empty() {
+                            "*".to_string()
+                        } else {
+                            format!("{prefix}::*")
+                        }
+                    } else {
+                        crate::semantics::join_import_path(&prefix, wild_text)
+                    };
                     let mut symbol = Symbol {
                         name: "*".into(),
                         symbol_type: SymbolType::Import,
-                        qualified_name: Some("*".into()),
+                        qualified_name: Some(full_path.clone()),
                         location: loc(clause, file_path),
-                        metadata: serde_json::json!({"language": "rust", "module_path": "*", "is_glob": true}),
+                        signature: Some(full_path.clone()),
+                        language: Some(std::borrow::Cow::Borrowed("rust")),
+                        metadata: serde_json::json!({"language": "rust", "module_path": full_path, "is_glob": true}),
                         ..Default::default()
                     };
                     rgctl_plugin_helpers::record_symbol_spans(&mut symbol, clause, None);
@@ -212,6 +230,7 @@ pub fn extract_use_symbols(node: Node, source: &[u8], file_path: &str) -> Vec<Sy
                         module,
                         target_file,
                         imported: Some(imported.into()),
+                        exported: is_pub_use,
                         scope,
                         ..Default::default()
                     }));
@@ -466,6 +485,85 @@ pub fn extract_extern_crate(node: Node, source: &[u8], file_path: &str) -> Optio
         ..Default::default()
     };
     rgctl_plugin_helpers::record_symbol_spans(&mut symbol, node, node.child_by_field_name("name"));
+    Some(symbol)
+}
+
+/// `const NAME: T = ...;` and `static [mut] NAME: T = ...;` → [`SymbolType::Variable`].
+pub fn extract_const_or_static_item(
+    node: Node,
+    source: &[u8],
+    file_path: &str,
+    owner_qn: Option<&str>,
+) -> Option<Symbol> {
+    let name_node = node.child_by_field_name("name")?;
+    let name = name_node.utf8_text(source).ok()?.trim().to_string();
+    if name.is_empty() || name == "_" {
+        return None;
+    }
+
+    let mut modifiers = Vec::new();
+    let mut visibility = SymbolVisibility::Private;
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        match child.kind() {
+            "visibility_modifier" => {
+                if let Ok(vis_text) = child.utf8_text(source) {
+                    let vis_trim = vis_text.trim();
+                    modifiers.push(vis_trim.to_string());
+                    visibility = if vis_trim == "pub" {
+                        SymbolVisibility::Public
+                    } else if vis_trim.starts_with("pub(") {
+                        SymbolVisibility::Internal
+                    } else {
+                        SymbolVisibility::Private
+                    };
+                }
+            }
+            "mutable_specifier" => {
+                modifiers.push("mut".to_string());
+            }
+            _ => {}
+        }
+    }
+    if node.kind() == "const_item" {
+        modifiers.push("const".to_string());
+    } else if node.kind() == "static_item" {
+        modifiers.push("static".to_string());
+    }
+
+    let return_type = node
+        .child_by_field_name("type")
+        .and_then(|n| n.utf8_text(source).ok())
+        .map(|s| s.trim().to_string());
+    let signature = node
+        .utf8_text(source)
+        .ok()
+        .map(|s| s.lines().next().unwrap_or(s).trim().to_string());
+
+    let qn = match owner_qn {
+        Some(owner) if !owner.is_empty() => format!("{owner}::{name}"),
+        _ => {
+            let module_prefix = module_prefix_from_path(Path::new(file_path));
+            qualify_with_module(module_prefix.as_deref(), &name)
+        }
+    };
+
+    let mut symbol = Symbol {
+        name,
+        symbol_type: SymbolType::Variable,
+        qualified_name: Some(qn),
+        location: loc(node, file_path),
+        signature,
+        return_type,
+        parameters: vec![],
+        fields: vec![],
+        modifiers,
+        documentation: None,
+        language: Some(std::borrow::Cow::Borrowed("rust")),
+        visibility,
+        ..Default::default()
+    };
+    rgctl_plugin_helpers::record_symbol_spans(&mut symbol, node, Some(name_node));
     Some(symbol)
 }
 
@@ -749,58 +847,214 @@ fn attribute_args_text(attr_item: Node, source: &[u8]) -> Option<String> {
     Some(inner.to_string())
 }
 
+/// Borrowed per-file context shared across single-pass `visit_depth_relation_node` calls.
+pub struct DepthRelationCtx<'a, 't> {
+    pub file: &'a str,
+    pub module_prefix: Option<&'a str>,
+    pub type_ref_stack: &'a mut Vec<(Node<'t>, usize)>,
+}
+
 /// Emit depth relations for one CST node.
 ///
 /// When `from_fn` is `Some`, it is used for Instantiates/References (single-pass
 /// `ScopeStack` path). When `None`, falls back to a line-range scan of `symbols`.
-pub fn visit_depth_relation_node(
-    node: Node,
+pub fn visit_depth_relation_node<'a>(
+    node: Node<'a>,
     source: &[u8],
-    file: &str,
     symbols: &[Symbol],
     from_fn: Option<&str>,
+    current_type_owner: Option<&str>,
+    ctx: &mut DepthRelationCtx<'_, 'a>,
     relations: &mut Vec<Relation>,
 ) {
-    if node.kind() == "impl_item" {
+    let file = ctx.file;
+    let module_prefix = ctx.module_prefix;
+    let type_ref_stack = &mut *ctx.type_ref_stack;
+    let kind = node.kind();
+    // Fast bail-out for AST nodes that do not emit depth relations
+    // (avoids per-node `String` cloning or symbol scans).
+    if !matches!(
+        kind,
+        "impl_item"
+            | "struct_item"
+            | "enum_item"
+            | "trait_item"
+            | "function_item"
+            | "struct_expression"
+            | "let_declaration"
+            | "field_declaration"
+            | "const_item"
+            | "static_item"
+            | "type_item"
+            | "call_expression"
+            | "macro_invocation"
+            | "field_expression"
+            | "scoped_identifier"
+    ) {
+        return;
+    }
+
+    if kind == "impl_item" {
         emit_impl_relations(node, source, file, symbols, relations);
     }
 
     if matches!(
-        node.kind(),
+        kind,
         "struct_item" | "enum_item" | "function_item" | "impl_item" | "trait_item"
     ) && let Some(owner) = item_owner_name(node, source, symbols)
     {
         emit_item_attributes(node, &owner, source, file, relations);
     }
 
-    let from = from_fn
-        .map(str::to_string)
-        .or_else(|| enclosing_function_name(node, symbols));
+    let resolve_from = || -> Option<std::borrow::Cow<'_, str>> {
+        if let Some(f) = from_fn {
+            return Some(std::borrow::Cow::Borrowed(f));
+        }
+        enclosing_function_name(node, symbols).map(std::borrow::Cow::Owned)
+    };
 
-    match node.kind() {
+    match kind {
         "struct_expression" => {
-            if let Some(ref from) = from
-                && let Some(ty) = node
-                    .child_by_field_name("name")
-                    .and_then(|n| rust_type_name(n, source))
+            if let Some(from) = resolve_from()
+                && let Some(name_node) = node.child_by_field_name("name")
+                && let Some(ty) = rust_type_name(name_node, source)
             {
                 push_relation(
                     relations,
-                    from,
+                    from.as_ref(),
                     &ty,
                     RelationType::Instantiates,
                     loc(node, file),
                     serde_json::json!({ "language": "rust" }),
                 );
+                let hint = name_node
+                    .utf8_text(source)
+                    .ok()
+                    .map(|s| s.trim().trim_start_matches("::"))
+                    .filter(|s| s.contains("::"))
+                    .map(|s| {
+                        let current_module = if s.starts_with("self::") || s.starts_with("super::")
+                        {
+                            module_prefix.unwrap_or("")
+                        } else {
+                            ""
+                        };
+                        crate::semantics::canonical_import_path(s, current_module)
+                    });
+                relations.push(Relation {
+                    from: from.into_owned(),
+                    to: ty,
+                    relation_type: RelationType::References,
+                    location: loc(node, file),
+                    language: Some(std::borrow::Cow::Borrowed("rust")),
+                    to_qualified_hint: hint,
+                    ..Default::default()
+                });
+            }
+        }
+        "function_item" => {
+            let line = node.start_position().row + 1;
+            let owner = from_fn.or_else(|| {
+                symbols
+                    .iter()
+                    .rev()
+                    .take(8)
+                    .find(|s| {
+                        s.location.start_line == line
+                            && matches!(s.symbol_type, SymbolType::Function | SymbolType::Method)
+                    })
+                    .map(|s| s.qualified_name.as_deref().unwrap_or(s.name.as_str()))
+            });
+            if let Some(owner) = owner {
+                if let Some(params) = node.child_by_field_name("parameters") {
+                    let mut c = params.walk();
+                    for param in params.children(&mut c) {
+                        if param.kind() == "parameter"
+                            && let Some(ty_node) = param.child_by_field_name("type")
+                        {
+                            emit_type_annotation_refs(
+                                ty_node,
+                                owner,
+                                source,
+                                file,
+                                module_prefix,
+                                type_ref_stack,
+                                relations,
+                            );
+                        }
+                    }
+                }
+                if let Some(ret) = node.child_by_field_name("return_type") {
+                    emit_type_annotation_refs(
+                        ret,
+                        owner,
+                        source,
+                        file,
+                        module_prefix,
+                        type_ref_stack,
+                        relations,
+                    );
+                }
+            }
+        }
+        "let_declaration" => {
+            if let Some(ty_node) = node.child_by_field_name("type")
+                && let Some(from) = resolve_from()
+            {
+                emit_type_annotation_refs(
+                    ty_node,
+                    from.as_ref(),
+                    source,
+                    file,
+                    module_prefix,
+                    type_ref_stack,
+                    relations,
+                );
+            }
+        }
+        "field_declaration" => {
+            if let Some(ty_node) = node.child_by_field_name("type") {
+                let owner = current_type_owner
+                    .map(std::borrow::Cow::Borrowed)
+                    .or_else(|| {
+                        enclosing_type_owner_name(node, source, symbols)
+                            .map(std::borrow::Cow::Owned)
+                    });
+                if let Some(owner) = owner {
+                    emit_type_annotation_refs(
+                        ty_node,
+                        owner.as_ref(),
+                        source,
+                        file,
+                        module_prefix,
+                        type_ref_stack,
+                        relations,
+                    );
+                }
+            }
+        }
+        "const_item" | "static_item" | "type_item" => {
+            if let Some(ty_node) = node.child_by_field_name("type")
+                && let Some(owner) = item_or_const_owner_name(node, source, symbols)
+            {
+                emit_type_annotation_refs(
+                    ty_node,
+                    owner.as_ref(),
+                    source,
+                    file,
+                    module_prefix,
+                    type_ref_stack,
+                    relations,
+                );
             }
         }
         "call_expression" | "macro_invocation" => {
-            if let Some(ref from) = from
-                && let Some(ty) = instantiates_from_call(node, source)
+            if let Some(ty) = instantiates_from_call(node, source)
+                && let Some(from) = resolve_from()
             {
                 push_relation(
                     relations,
-                    from,
+                    from.as_ref(),
                     &ty,
                     RelationType::Instantiates,
                     loc(node, file),
@@ -810,14 +1064,14 @@ pub fn visit_depth_relation_node(
         }
         "field_expression" => {
             if !is_assignment_lhs(node)
-                && let Some(ref from) = from
                 && let Some(field) = node
                     .child_by_field_name("field")
                     .and_then(|n| n.utf8_text(source).ok())
+                && let Some(from) = resolve_from()
             {
                 push_relation(
                     relations,
-                    from,
+                    from.as_ref(),
                     field,
                     RelationType::References,
                     loc(node, file),
@@ -825,7 +1079,255 @@ pub fn visit_depth_relation_node(
                 );
             }
         }
+        "scoped_identifier" => {
+            if should_emit_scoped_identifier_ref(node)
+                && let Some(name) = node
+                    .child_by_field_name("name")
+                    .and_then(|n| n.utf8_text(source).ok())
+                    .filter(|s| !s.is_empty())
+                && let Ok(full_raw) = node.utf8_text(source)
+                && let Some(from) = resolve_from()
+            {
+                let full_raw = full_raw.trim();
+                let current_module =
+                    if full_raw.starts_with("self::") || full_raw.starts_with("super::") {
+                        module_prefix.unwrap_or("")
+                    } else {
+                        ""
+                    };
+                let canonical = crate::semantics::canonical_import_path(full_raw, current_module);
+                relations.push(Relation {
+                    from: from.into_owned(),
+                    to: name.to_string(),
+                    relation_type: RelationType::References,
+                    location: loc(node, file),
+                    language: Some(std::borrow::Cow::Borrowed("rust")),
+                    to_qualified_hint: Some(canonical),
+                    to_type_hint: None,
+                    ..Default::default()
+                });
+            }
+        }
         _ => {}
+    }
+}
+
+/// Iteratively extract non-stdlib type references from a Rust type annotation node
+/// (handling references `&T`, generics `Result<Foo, Bar>`, tuples, arrays, and scoped paths).
+fn emit_type_annotation_refs<'a>(
+    root: Node<'a>,
+    owner: &str,
+    source: &[u8],
+    file: &str,
+    module_prefix: Option<&str>,
+    stack: &mut Vec<(Node<'a>, usize)>,
+    relations: &mut Vec<Relation>,
+) {
+    if matches!(
+        root.kind(),
+        "primitive_type" | "lifetime" | "unit_type" | "never_type"
+    ) {
+        return;
+    }
+    stack.clear();
+    stack.push((root, 0usize));
+    while let Some((cur, depth)) = stack.pop() {
+        if depth > 64 {
+            continue;
+        }
+        match cur.kind() {
+            "type_identifier" => {
+                if let Ok(name) = cur.utf8_text(source) {
+                    let name = name.trim();
+                    if is_user_rust_type_ref(name) {
+                        relations.push(Relation {
+                            from: owner.to_string(),
+                            to: name.to_string(),
+                            relation_type: RelationType::References,
+                            location: loc(cur, file),
+                            language: Some(std::borrow::Cow::Borrowed("rust")),
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+            "scoped_type_identifier" => {
+                if let Ok(full_raw) = cur.utf8_text(source) {
+                    let full_raw = full_raw.trim();
+                    let leaf = cur
+                        .child_by_field_name("name")
+                        .and_then(|n| n.utf8_text(source).ok())
+                        .map(str::trim)
+                        .unwrap_or_else(|| full_raw.rsplit("::").next().unwrap_or(full_raw));
+                    if is_user_rust_type_ref(leaf) {
+                        let current_module =
+                            if full_raw.starts_with("self::") || full_raw.starts_with("super::") {
+                                module_prefix.unwrap_or("")
+                            } else {
+                                ""
+                            };
+                        let canonical =
+                            crate::semantics::canonical_import_path(full_raw, current_module);
+                        relations.push(Relation {
+                            from: owner.to_string(),
+                            to: leaf.to_string(),
+                            relation_type: RelationType::References,
+                            location: loc(cur, file),
+                            language: Some(std::borrow::Cow::Borrowed("rust")),
+                            to_qualified_hint: Some(canonical),
+                            ..Default::default()
+                        });
+                    }
+                }
+            }
+            "generic_type" => {
+                if let Some(ty) = cur.child_by_field_name("type") {
+                    stack.push((ty, depth + 1));
+                }
+                if let Some(args) = cur.child_by_field_name("type_arguments") {
+                    let mut c = args.walk();
+                    for ch in args.named_children(&mut c) {
+                        stack.push((ch, depth + 1));
+                    }
+                }
+            }
+            "primitive_type" | "lifetime" | "unit_type" | "never_type" => {}
+            _ => {
+                let mut c = cur.walk();
+                for ch in cur.named_children(&mut c) {
+                    stack.push((ch, depth + 1));
+                }
+            }
+        }
+    }
+}
+
+fn is_user_rust_type_ref(name: &str) -> bool {
+    if name.is_empty()
+        || !name.starts_with(|c: char| c.is_ascii_uppercase())
+        || name == "Self"
+        || name.len() == 1
+    {
+        return false;
+    }
+    !matches!(
+        name,
+        "String"
+            | "Vec"
+            | "Option"
+            | "Result"
+            | "Box"
+            | "Arc"
+            | "Rc"
+            | "HashMap"
+            | "HashSet"
+            | "BTreeMap"
+            | "BTreeSet"
+            | "VecDeque"
+            | "Path"
+            | "PathBuf"
+            | "OsStr"
+            | "OsString"
+            | "Cow"
+            | "Cell"
+            | "RefCell"
+            | "Mutex"
+            | "RwLock"
+            | "OnceLock"
+            | "Pin"
+            | "PhantomData"
+            | "Duration"
+            | "Instant"
+            | "File"
+            | "Send"
+            | "Sync"
+            | "Sized"
+            | "Unpin"
+            | "Copy"
+            | "Clone"
+            | "Debug"
+            | "Display"
+            | "Default"
+            | "PartialEq"
+            | "Eq"
+            | "PartialOrd"
+            | "Ord"
+            | "Hash"
+            | "Drop"
+            | "From"
+            | "Into"
+            | "TryFrom"
+            | "TryInto"
+            | "AsRef"
+            | "AsMut"
+            | "Deref"
+            | "DerefMut"
+            | "Iterator"
+            | "IntoIterator"
+            | "Fn"
+            | "FnMut"
+            | "FnOnce"
+            | "Future"
+    )
+}
+
+fn enclosing_type_owner_name(node: Node, source: &[u8], symbols: &[Symbol]) -> Option<String> {
+    let mut parent = node.parent();
+    for _ in 0..16 {
+        let Some(anc) = parent else { break };
+        if matches!(anc.kind(), "struct_item" | "enum_item" | "union_item") {
+            return item_owner_name(anc, source, symbols);
+        }
+        parent = anc.parent();
+    }
+    None
+}
+
+fn item_or_const_owner_name<'a>(
+    node: Node,
+    source: &'a [u8],
+    symbols: &'a [Symbol],
+) -> Option<std::borrow::Cow<'a, str>> {
+    let line = node.start_position().row + 1;
+    // In single-pass extraction the symbol for this item was just pushed; bound tail scan to O(1).
+    if let Some(sym) = symbols.iter().rev().take(8).find(|s| {
+        s.location.start_line == line
+            && matches!(s.symbol_type, SymbolType::Variable | SymbolType::TypeAlias)
+    }) {
+        return Some(std::borrow::Cow::Borrowed(
+            sym.qualified_name.as_deref().unwrap_or(sym.name.as_str()),
+        ));
+    }
+    node.child_by_field_name("name")
+        .and_then(|n| n.utf8_text(source).ok())
+        .map(std::borrow::Cow::Borrowed)
+}
+
+/// True when a `scoped_identifier` is an outermost value/path expression (constant,
+/// static, enum variant, or function reference) rather than a call callee, import, or attribute.
+fn should_emit_scoped_identifier_ref(node: Node) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    match parent.kind() {
+        // Only emit on the outermost scoped_identifier, not inner path prefixes.
+        "scoped_identifier"
+        | "scoped_type_identifier"
+        | "use_declaration"
+        | "scoped_use_list"
+        | "use_list"
+        | "use_as_clause"
+        | "use_wildcard"
+        | "attribute"
+        | "meta_item"
+        | "struct_expression" => false,
+        "call_expression" | "generic_function" => !parent
+            .child_by_field_name("function")
+            .is_some_and(|f| f.id() == node.id()),
+        "macro_invocation" => !parent
+            .child_by_field_name("macro")
+            .is_some_and(|m| m.id() == node.id()),
+        _ => true,
     }
 }
 
@@ -837,24 +1339,21 @@ pub fn walk_depth_relations(
     symbols: &[Symbol],
     relations: &mut Vec<Relation>,
 ) {
-    let file = file_path.to_string_lossy();
-    let mut stack = vec![(root, 0usize)];
-    let mut depth_warned = false;
-
+    let (file, mp) = (
+        file_path.to_string_lossy(),
+        module_prefix_from_path(file_path),
+    );
+    let (mut stack, mut type_ref_stack) = (vec![(root, 0usize)], Vec::new());
+    let mut ctx = DepthRelationCtx {
+        file: &file,
+        module_prefix: mp.as_deref(),
+        type_ref_stack: &mut type_ref_stack,
+    };
     while let Some((node, depth)) = stack.pop() {
         if depth > AST_MAX_DEPTH {
-            if !depth_warned {
-                tracing::warn!(
-                    file = %file,
-                    depth = AST_MAX_DEPTH,
-                    "AST depth limit exceeded during depth relation walk; skipping deep branches"
-                );
-                depth_warned = true;
-            }
             continue;
         }
-
-        visit_depth_relation_node(node, source, &file, symbols, None, relations);
+        visit_depth_relation_node(node, source, symbols, None, None, &mut ctx, relations);
         push_children(&mut stack, node, depth);
     }
 }

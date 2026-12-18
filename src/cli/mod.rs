@@ -448,6 +448,57 @@ pub enum Commands {
         /// Filter / seed by method names (comma-separated; e.g. OSV affected_methods)
         #[arg(long = "methods", value_name = "NAME[,NAME…]", value_delimiter = ',')]
         methods: Vec<String>,
+
+        /// Opt-in conservative audit: include same-name / untyped method matches alongside resolved callers
+        #[arg(long = "include-untyped-method-matches")]
+        include_untyped_method_matches: bool,
+    },
+
+    /// Incoming references/usages (type annotations, struct literals, enum variants, constants, imports).
+    ///
+    /// Note: tracks typed AST/graph references across symbols and imports; use text search (e.g. `rg`)
+    /// for untyped string literals such as HTTP route strings (`"/api/query"`) or CLI subcommand literals.
+    #[command(display_order = 12)]
+    Refs {
+        /// Target symbol name (or UUID)
+        #[arg(value_name = "SYMBOL")]
+        symbol: String,
+
+        /// Filter seed by node type (struct, enum, variable, function, …)
+        #[arg(short = 't', long = "type", value_name = "TYPE")]
+        type_name: Option<String>,
+
+        /// Incoming edge filter: references | uses | imports | calls | all [default: all non-call usages; includes calls for functions]
+        #[arg(short = 'e', long = "edge", value_name = "KIND")]
+        edge: Option<String>,
+
+        /// Restrict seed to this source file path
+        #[arg(long = "file", value_name = "PATH")]
+        file: Option<String>,
+
+        /// Restrict seed to this enclosing class / type / module
+        #[arg(long = "class", value_name = "NAME")]
+        class: Option<String>,
+
+        /// Definition line (disambiguates same-name overloads)
+        #[arg(long = "line", value_name = "N")]
+        line: Option<usize>,
+
+        /// Filter referencing nodes by qualified-name prefix or repo-relative path segment
+        #[arg(long = "scope", value_name = "PREFIX")]
+        scope: Option<String>,
+
+        /// Scope mode: inside (default), outside, crossing
+        #[arg(long = "scope-mode", value_name = "MODE")]
+        scope_mode: Option<String>,
+
+        /// Alias for `--scope-mode outside`
+        #[arg(long = "exclude-scope")]
+        exclude_scope: bool,
+
+        /// Max references to return [default: 50]
+        #[arg(long = "limit", value_name = "N")]
+        limit: Option<usize>,
     },
 
     /// Outgoing CALLS neighbors for a symbol
@@ -482,14 +533,19 @@ pub enum Commands {
         limit: Option<usize>,
     },
 
-    /// Typed edge traversal; omit SYMBOL for seedless set-wide scan
+    /// Typed edge traversal; omit SYMBOL for seedless set-wide scan.
+    ///
+    /// JSON (`-f json`) emits `edges[]` where each row has `source` (origin entity, filtered by `--from-type`),
+    /// `target` (destination entity, filtered by `--to-type`), `edge`, `direction`, and `occurrences` (raw stored
+    /// edge instances collapsed into that distinct `(source, target, edge)` relationship). Pass `--group-by file|module|dir`
+    /// to aggregate into a dependency matrix (`groups[]`) plus bidirectional cycle cut-sets (`cycles[]`).
     #[command(display_order = 13)]
     Relations {
         /// Optional seed symbol (omit for seedless typed-edge scan)
         #[arg(value_name = "SYMBOL")]
         symbol: Option<String>,
 
-        /// Edge type (calls, uses, extends, implements, overrides, cochangeswith, annotatedwith, exposesroute, injects, …)
+        /// Edge type (calls, uses, references, dependson, extends, implements, overrides, cochangeswith, annotatedwith, exposesroute, injects, …)
         #[arg(short = 'e', long = "edge", value_name = "TYPE")]
         edge: String,
 
@@ -497,11 +553,11 @@ pub enum Commands {
         #[arg(long = "direction", default_value = "out")]
         direction: String,
 
-        /// Filter edge source node type (seedless / seeded)
+        /// Filter edge `source` node type (`edges[].source`)
         #[arg(long = "from-type", value_name = "TYPE")]
         from_type: Option<String>,
 
-        /// Filter edge target node type
+        /// Filter edge `target` node type (`edges[].target`)
         #[arg(long = "to-type", value_name = "TYPE")]
         to_type: Option<String>,
 
@@ -527,14 +583,22 @@ pub enum Commands {
         #[arg(long = "exclude-scope")]
         exclude_scope: bool,
 
+        /// Filter `dependson` edges by normalized manifest dependency scope (`runtime` | `dev` | `build` | `peer`)
+        #[arg(long = "dep-scope", value_name = "SCOPE")]
+        dep_scope: Option<String>,
+
+        /// Aggregate edges into a bucketed dependency matrix + cycle cut-sets (`file` | `module` | `dir`)
+        #[arg(long = "group-by", value_name = "DIM")]
+        group_by: Option<String>,
+
         #[arg(long = "limit", value_name = "N")]
         limit: Option<usize>,
     },
 
-    /// Aggregate symbol/edge counts (includes zero-count schema kinds for type/edge)
+    /// Aggregate symbol/edge/LOC counts (includes zero-count schema kinds for type/edge)
     #[command(display_order = 14)]
     Inventory {
-        /// Aggregation dimension: type | edge | lang | file | community | import-prefix
+        /// Aggregation dimension: type | edge | lang | file | community | import-prefix | crate | dir
         #[arg(long = "by", default_value = "type")]
         by: String,
 
@@ -1484,6 +1548,31 @@ pub enum QueryCommands {
         /// Filter / seed by method names (comma-separated)
         #[arg(long = "methods", value_name = "NAME[,NAME…]", value_delimiter = ',')]
         methods: Vec<String>,
+        /// Opt-in conservative audit: include same-name / untyped method matches alongside resolved callers
+        #[arg(long = "include-untyped-method-matches")]
+        include_untyped_method_matches: bool,
+    },
+    /// Alias for `rgctl refs`
+    Refs {
+        symbol: String,
+        #[arg(short = 't', long = "type", value_name = "TYPE")]
+        type_name: Option<String>,
+        #[arg(short = 'e', long = "edge", value_name = "KIND")]
+        edge: Option<String>,
+        #[arg(long = "file")]
+        file: Option<String>,
+        #[arg(long = "class")]
+        class: Option<String>,
+        #[arg(long = "line", value_name = "N")]
+        line: Option<usize>,
+        #[arg(long = "scope")]
+        scope: Option<String>,
+        #[arg(long = "scope-mode")]
+        scope_mode: Option<String>,
+        #[arg(long = "exclude-scope")]
+        exclude_scope: bool,
+        #[arg(long = "limit")]
+        limit: Option<usize>,
     },
     /// Alias for `rgctl callees`
     Callees {
@@ -1530,6 +1619,12 @@ pub enum QueryCommands {
         scope_mode: Option<String>,
         #[arg(long = "exclude-scope")]
         exclude_scope: bool,
+        /// Filter `dependson` edges by normalized manifest dependency scope (`runtime` | `dev` | `build` | `peer`)
+        #[arg(long = "dep-scope", value_name = "SCOPE")]
+        dep_scope: Option<String>,
+        /// Aggregate edges into a bucketed dependency matrix + cycle cut-sets (`file` | `module` | `dir`)
+        #[arg(long = "group-by", value_name = "DIM")]
+        group_by: Option<String>,
         #[arg(long = "limit")]
         limit: Option<usize>,
     },
@@ -2086,6 +2181,7 @@ impl Cli {
                     limit,
                     package,
                     methods: None,
+                    ..Default::default()
                 },
                 exact,
                 count_only,
@@ -2104,6 +2200,7 @@ impl Cli {
                 limit,
                 package,
                 methods,
+                include_untyped_method_matches,
             } => structured_query::run_call_neighbors(
                 &ctx,
                 symbol,
@@ -2124,6 +2221,37 @@ impl Cli {
                     } else {
                         Some(methods)
                     },
+                    include_untyped_method_matches,
+                },
+            ),
+            Commands::Refs {
+                symbol,
+                type_name,
+                edge,
+                file,
+                class,
+                line,
+                scope,
+                scope_mode,
+                exclude_scope,
+                limit,
+            } => structured_query::run_refs(
+                &ctx,
+                symbol,
+                type_name,
+                edge,
+                structured_query::SharedQueryArgs {
+                    file,
+                    class,
+                    line,
+                    scope,
+                    scope_mode,
+                    exclude_scope,
+                    lang: None,
+                    limit,
+                    package: None,
+                    methods: None,
+                    include_untyped_method_matches: false,
                 },
             ),
             Commands::Callees {
@@ -2152,6 +2280,7 @@ impl Cli {
                     limit,
                     package: None,
                     methods: None,
+                    ..Default::default()
                 },
             ),
             Commands::Relations {
@@ -2167,6 +2296,8 @@ impl Cli {
                 scope,
                 scope_mode,
                 exclude_scope,
+                dep_scope,
+                group_by,
                 limit,
             } => structured_query::run_relations(
                 &ctx,
@@ -2176,6 +2307,8 @@ impl Cli {
                 from_type,
                 to_type,
                 depth,
+                dep_scope,
+                group_by,
                 structured_query::SharedQueryArgs {
                     file,
                     class,
@@ -2187,6 +2320,7 @@ impl Cli {
                     limit,
                     package: None,
                     methods: None,
+                    ..Default::default()
                 },
             ),
             Commands::Inventory {
@@ -2211,6 +2345,7 @@ impl Cli {
                     limit: None,
                     package: None,
                     methods: None,
+                    ..Default::default()
                 },
                 limit,
                 prefix,
@@ -2275,6 +2410,7 @@ impl Cli {
                         limit,
                         package,
                         methods: None,
+                        ..Default::default()
                     },
                     exact,
                     count_only,
@@ -2293,6 +2429,7 @@ impl Cli {
                     limit,
                     package,
                     methods,
+                    include_untyped_method_matches,
                 } => structured_query::run_call_neighbors(
                     &ctx,
                     symbol,
@@ -2313,6 +2450,37 @@ impl Cli {
                         } else {
                             Some(methods)
                         },
+                        include_untyped_method_matches,
+                    },
+                ),
+                QueryCommands::Refs {
+                    symbol,
+                    type_name,
+                    edge,
+                    file,
+                    class,
+                    line,
+                    scope,
+                    scope_mode,
+                    exclude_scope,
+                    limit,
+                } => structured_query::run_refs(
+                    &ctx,
+                    symbol,
+                    type_name,
+                    edge,
+                    structured_query::SharedQueryArgs {
+                        file,
+                        class,
+                        line,
+                        scope,
+                        scope_mode,
+                        exclude_scope,
+                        lang: None,
+                        limit,
+                        package: None,
+                        methods: None,
+                        include_untyped_method_matches: false,
                     },
                 ),
                 QueryCommands::Callees {
@@ -2341,6 +2509,7 @@ impl Cli {
                         limit,
                         package: None,
                         methods: None,
+                        ..Default::default()
                     },
                 ),
                 QueryCommands::Relations {
@@ -2356,6 +2525,8 @@ impl Cli {
                     scope,
                     scope_mode,
                     exclude_scope,
+                    dep_scope,
+                    group_by,
                     limit,
                 } => structured_query::run_relations(
                     &ctx,
@@ -2365,6 +2536,8 @@ impl Cli {
                     from_type,
                     to_type,
                     depth,
+                    dep_scope,
+                    group_by,
                     structured_query::SharedQueryArgs {
                         file,
                         class,
@@ -2376,6 +2549,7 @@ impl Cli {
                         limit,
                         package: None,
                         methods: None,
+                        ..Default::default()
                     },
                 ),
                 QueryCommands::Inventory {
@@ -2400,6 +2574,7 @@ impl Cli {
                         limit: None,
                         package: None,
                         methods: None,
+                        ..Default::default()
                     },
                     limit,
                     prefix,
@@ -2908,6 +3083,7 @@ fn command_label_for(command: &Commands) -> &'static str {
         Commands::Gql { .. } => "gql",
         Commands::Find { .. } => "find",
         Commands::Callers { .. } => "callers",
+        Commands::Refs { .. } => "refs",
         Commands::Callees { .. } => "callees",
         Commands::Relations { .. } => "relations",
         Commands::Inventory { .. } => "inventory",
@@ -2917,6 +3093,7 @@ fn command_label_for(command: &Commands) -> &'static str {
         Commands::Query { action } => match action {
             QueryCommands::Find { .. } => "query find",
             QueryCommands::Callers { .. } => "query callers",
+            QueryCommands::Refs { .. } => "query refs",
             QueryCommands::Callees { .. } => "query callees",
             QueryCommands::Relations { .. } => "query relations",
             QueryCommands::Inventory { .. } => "query inventory",

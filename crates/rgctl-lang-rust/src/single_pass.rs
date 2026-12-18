@@ -1,9 +1,10 @@
 //! Single-pass AST extraction for Rust (`ScopeStack` + `KindDispatchTable`).
 
 use crate::extract_depth::{
-    AST_MAX_DEPTH, extract_associated_type, extract_enum_variant_symbol, extract_extern_crate,
-    extract_macro_definition, extract_mod_symbol, extract_trait_symbols, extract_type_item,
-    extract_use_symbols, module_prefix_from_path, visit_depth_relation_node,
+    AST_MAX_DEPTH, DepthRelationCtx, extract_associated_type, extract_const_or_static_item,
+    extract_enum_variant_symbol, extract_extern_crate, extract_macro_definition,
+    extract_mod_symbol, extract_trait_symbols, extract_type_item, extract_use_symbols,
+    module_prefix_from_path, visit_depth_relation_node,
 };
 use crate::plugin::RustPlugin;
 use rgctl_plugin_api::*;
@@ -150,6 +151,12 @@ pub fn extract_all_single_pass(
     let mut depth_warned = false;
 
     let mut stack = vec![Visit::Pre(root, 0)];
+    let mut type_ref_stack: Vec<(tree_sitter::Node<'_>, usize)> = Vec::new();
+    let mut depth_ctx = DepthRelationCtx {
+        file: &file_path_str,
+        module_prefix: module_prefix.as_deref(),
+        type_ref_stack: &mut type_ref_stack,
+    };
 
     while let Some(visit) = stack.pop() {
         match visit {
@@ -409,6 +416,29 @@ pub fn extract_all_single_pass(
                         );
                         pushed_scope = true;
                     }
+                    "const_item" | "static_item" => {
+                        let type_owner = ctx.scopes.current_type().and_then(|t| {
+                            let lex_deeper = crate::semantics::lexical_owner(&ctx.scopes)
+                                .is_some_and(|owner| owner.depth > t.depth);
+                            if !lex_deeper && matches!(t.kind, ScopeKind::Impl | ScopeKind::Trait) {
+                                Some(t.qualified_prefix.as_str())
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(mut c) =
+                            extract_const_or_static_item(node, source, &file_path_str, type_owner)
+                        {
+                            if type_owner.is_none() {
+                                crate::semantics::qualify_declaration(
+                                    &mut c,
+                                    &ctx.scopes,
+                                    module_prefix.as_deref(),
+                                );
+                            }
+                            ctx.symbols.push(c);
+                        }
+                    }
                     "type_item" => {
                         if let Some(mut t) = extract_type_item(node, source, &file_path_str) {
                             crate::semantics::qualify_declaration(
@@ -492,15 +522,20 @@ pub fn extract_all_single_pass(
                     });
                 }
 
-                // --- Depth relations (scope-based from_fn) ---
+                // --- Depth relations (scope-based borrowed from_fn / current_type_owner) ---
                 let from_fn = containing_function_from_scope(&ctx.scopes, &ctx.symbols)
-                    .map(|s| s.qualified_name.clone().unwrap_or_else(|| s.name.clone()));
+                    .map(|s| s.qualified_name.as_deref().unwrap_or(s.name.as_str()));
+                let current_type_owner = ctx.scopes.current_type().and_then(|t| {
+                    matches!(t.kind, ScopeKind::Struct | ScopeKind::Enum)
+                        .then_some(t.qualified_prefix.as_str())
+                });
                 visit_depth_relation_node(
                     node,
                     source,
-                    &file_path_str,
                     &ctx.symbols,
-                    from_fn.as_deref(),
+                    from_fn,
+                    current_type_owner,
+                    &mut depth_ctx,
                     &mut relations,
                 );
 
@@ -639,6 +674,44 @@ pub fn extract_all_single_pass(
     }
 
     lexical_targets.apply_with_visibility(file_path, &ctx.symbols, &mut relations, &visibility);
+    // Expand imported type/enum/const heads on `References` relations so cross-crate
+    // references (`QueryArgs`, `Command::Query`, `GRAPH_DIR`) carry canonical crate paths.
+    if relations
+        .iter()
+        .any(|r| r.relation_type == RelationType::References)
+    {
+        let mut import_targets: std::collections::HashMap<&str, &str> =
+            std::collections::HashMap::new();
+        for sym in &ctx.symbols {
+            if let Some(binding) = &sym.import_binding
+                && !binding.local.is_empty()
+                && binding.local.as_ref() != "*"
+                && !binding.target.is_empty()
+            {
+                import_targets
+                    .entry(binding.local.as_ref())
+                    .or_insert(binding.target.as_ref());
+            }
+        }
+        if !import_targets.is_empty() {
+            for rel in &mut relations {
+                if rel.relation_type != RelationType::References {
+                    continue;
+                }
+                if let Some(hint) = rel.to_qualified_hint.as_deref() {
+                    if let Some((head, rest)) = hint.split_once("::")
+                        && let Some(&target) = import_targets.get(head)
+                    {
+                        let target = target.strip_prefix("crate::").unwrap_or(target);
+                        rel.to_qualified_hint = Some(format!("{target}::{rest}"));
+                    }
+                } else if let Some(&target) = import_targets.get(rel.to.as_str()) {
+                    let target = target.strip_prefix("crate::").unwrap_or(target);
+                    rel.to_qualified_hint = Some(target.to_string());
+                }
+            }
+        }
+    }
     crate::constructors::finish(&ctx.symbols, &mut relations);
     Ok(ExtractAllResult::from_parts(ctx.symbols, relations))
 }

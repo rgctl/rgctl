@@ -2906,3 +2906,682 @@ fn parallel_pass2_matches_single_thread_snapshot_digest_bit_for_bit() {
         "1-thread and 4-thread Pass-2 snapshot digests must match bit-for-bit"
     );
 }
+
+#[test]
+fn rust_cross_crate_closures_builders_and_tests_resolve_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // Crate 1: rgctl-svc (defines `query::run_query` + `QueryArgs` + `GRAPH_DIR`)
+    std::fs::create_dir_all(root.join("crates/rgctl-svc/src")).unwrap();
+    std::fs::write(
+        root.join("crates/rgctl-svc/Cargo.toml"),
+        "[package]\nname = \"rgctl-svc\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("crates/rgctl-svc/src/lib.rs"),
+        "pub mod query;\npub use query::{QueryArgs, run_query};\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("crates/rgctl-svc/src/query.rs"),
+        "pub const GRAPH_DIR: &str = \".rgctl\";\npub struct QueryArgs { pub q: String }\npub fn run_query(_args: &QueryArgs) -> usize { 1 }\n",
+    )
+    .unwrap();
+
+    // Crate 2: rgctl-anl (defines `BlastRadiusAnalyzer` with fluent builder + `BlastRadiusEngine`)
+    std::fs::create_dir_all(root.join("crates/rgctl-anl/src")).unwrap();
+    std::fs::write(
+        root.join("crates/rgctl-anl/Cargo.toml"),
+        "[package]\nname = \"rgctl-anl\"\nversion = \"0.1.0\"\n\n[dependencies]\nrgctl-svc = { path = \"../rgctl-svc\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("crates/rgctl-anl/src/lib.rs"),
+        "pub mod blast;\npub use blast::{BlastRadiusAnalyzer, BlastRadiusEngine};\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("crates/rgctl-anl/src/blast.rs"),
+        r#"
+pub struct BlastRadiusAnalyzer;
+impl BlastRadiusAnalyzer {
+    pub fn new() -> Self { BlastRadiusAnalyzer }
+    pub fn with_flow_cache(self, _c: usize) -> Self { self }
+    pub fn analyze(&self) -> usize { 42 }
+}
+pub struct BlastRadiusEngine;
+impl BlastRadiusEngine {
+    pub fn build() -> Result<Self, ()> { Ok(BlastRadiusEngine) }
+    pub fn analyze_with_policy(&self) -> usize { 7 }
+}
+"#,
+    )
+    .unwrap();
+
+    // Root crate: calls inside spawn_blocking closure + tests/ + benches/
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nrgctl-svc = { path = \"crates/rgctl-svc\" }\n\n[dev-dependencies]\nrgctl-anl = { path = \"crates/rgctl-anl\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/lib.rs"),
+        r#"
+use rgctl_svc::query::run_query;
+use rgctl_svc::QueryArgs;
+
+fn spawn_blocking<F: FnOnce() -> usize>(f: F) -> usize { f() }
+
+pub fn api_handler() -> usize {
+    let args = QueryArgs { q: String::new() };
+    let _dir = rgctl_svc::query::GRAPH_DIR;
+    spawn_blocking(move || run_query(&args))
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("tests/integration.rs"),
+        r#"
+use rgctl_anl::{BlastRadiusAnalyzer, BlastRadiusEngine};
+
+pub fn test_fluent_and_engine() -> Result<usize, ()> {
+    let a = BlastRadiusAnalyzer::new()
+        .with_flow_cache(1)
+        .analyze();
+    let engine = BlastRadiusEngine::build()?;
+    let b = (|| engine.analyze_with_policy())();
+    Ok(a + b)
+}
+"#,
+    )
+    .unwrap();
+
+    let out_dir = tempfile::tempdir().unwrap();
+    let snap = out_dir.path().join("graph.snapshot.bin");
+    let mut cfg = rgctl_pipeline::PipelineConfig::default();
+    cfg.show_progress = false;
+    cfg.thread_count = Some(2);
+    let pipeline = rgctl_pipeline::ProcessingPipeline::with_config(
+        std::sync::Arc::new(rgctl_languages::default_registry()),
+        cfg,
+    );
+    pipeline
+        .process_repository_to_snapshot(root, &snap, Some(out_dir.path()))
+        .unwrap();
+
+    let store = rgctl_graph::SnapshotNodeStore::open(&snap).unwrap();
+    let q = rgctl_graph::StructuredQuery::new(&store);
+
+    // 1. Cross-crate call inside spawn_blocking closure
+    let rq_callers = q
+        .call_neighbors("run_query", true, 1, &rgctl_graph::QueryFilters::default())
+        .unwrap();
+    assert!(
+        rq_callers.neighbors.iter().any(|n| n.name == "api_handler"),
+        "expected api_handler in run_query callers: {:?}",
+        rq_callers.neighbors
+    );
+
+    // 2. Fluent builder chain call in tests/
+    let wfc_callers = q
+        .call_neighbors(
+            "with_flow_cache",
+            true,
+            1,
+            &rgctl_graph::QueryFilters::default(),
+        )
+        .unwrap();
+    assert!(
+        wfc_callers
+            .neighbors
+            .iter()
+            .any(|n| n.name == "test_fluent_and_engine"),
+        "expected test_fluent_and_engine in with_flow_cache callers: {:?}",
+        wfc_callers.neighbors
+    );
+
+    // 3. Constructor let-binding + closure call in tests/
+    let awp_callers = q
+        .call_neighbors(
+            "analyze_with_policy",
+            true,
+            1,
+            &rgctl_graph::QueryFilters::default(),
+        )
+        .unwrap();
+    assert!(
+        awp_callers
+            .neighbors
+            .iter()
+            .any(|n| n.name == "test_fluent_and_engine"),
+        "expected test_fluent_and_engine in analyze_with_policy callers: {:?}",
+        awp_callers.neighbors
+    );
+
+    // 4. Cross-crate refs for QueryArgs struct and GRAPH_DIR constant
+    let qa_refs = q
+        .refs(
+            "QueryArgs",
+            rgctl_graph::RefsEdgeFilter::Default,
+            &rgctl_graph::QueryFilters::default(),
+        )
+        .unwrap();
+    assert!(
+        qa_refs
+            .references
+            .iter()
+            .any(|r| r.node.name == "api_handler"),
+        "expected api_handler in QueryArgs refs: {:?}",
+        qa_refs.references
+    );
+    let gd_refs = q
+        .refs(
+            "GRAPH_DIR",
+            rgctl_graph::RefsEdgeFilter::Default,
+            &rgctl_graph::QueryFilters::default(),
+        )
+        .unwrap();
+    assert!(
+        gd_refs
+            .references
+            .iter()
+            .any(|r| r.node.name == "api_handler"),
+        "expected api_handler in GRAPH_DIR refs: {:?}",
+        gd_refs.references
+    );
+
+    // 5. Intra-workspace Package -> Package DependsOn edges filtered by --dep-scope
+    let runtime_deps = q
+        .relations(
+            None,
+            EdgeType::DependsOn,
+            rgctl_graph::RelationDirection::Out,
+            Some(NodeType::Module),
+            Some(NodeType::Module),
+            1,
+            &rgctl_graph::QueryFilters {
+                dep_scope: Some(rgctl_graph::DepScopeFilter::Runtime),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        runtime_deps
+            .edges
+            .iter()
+            .any(|e| e.source.name == "app" && e.target.name == "rgctl-svc"),
+        "expected runtime Package->Package edge app -> rgctl-svc: {:?}",
+        runtime_deps.edges
+    );
+    assert!(
+        !runtime_deps
+            .edges
+            .iter()
+            .any(|e| e.source.name == "app" && e.target.name == "rgctl-anl"),
+        "dev dep app -> rgctl-anl must be excluded from runtime scope: {:?}",
+        runtime_deps.edges
+    );
+
+    let dev_deps = q
+        .relations(
+            None,
+            EdgeType::DependsOn,
+            rgctl_graph::RelationDirection::Out,
+            Some(NodeType::Module),
+            Some(NodeType::Module),
+            1,
+            &rgctl_graph::QueryFilters {
+                dep_scope: Some(rgctl_graph::DepScopeFilter::Dev),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        dev_deps
+            .edges
+            .iter()
+            .any(|e| e.source.name == "app" && e.target.name == "rgctl-anl"),
+        "expected dev Package->Package edge app -> rgctl-anl: {:?}",
+        dev_deps.edges
+    );
+}
+
+#[test]
+fn manifest_scope_normalization_and_workspace_links_for_npm_and_maven() {
+    let npm_pkg_a = br#"{"name":"@acme/web","dependencies":{"@acme/shared":"1.0.0"},"devDependencies":{"jest":"29.0.0"},"peerDependencies":{"react":"^18.0.0"}}"#;
+    let npm_pkg_b = br#"{"name":"@acme/shared","dependencies":{}}"#;
+    let (syms_a, rels_a) =
+        crate::manifests::extract_manifest(Path::new("packages/web/package.json"), npm_pkg_a);
+    let (syms_b, _rels_b) =
+        crate::manifests::extract_manifest(Path::new("packages/shared/package.json"), npm_pkg_b);
+    assert!(
+        syms_a
+            .iter()
+            .any(|s| s.name == "@acme/web" && s.symbol_type == SymbolType::Module)
+    );
+    assert!(
+        syms_b
+            .iter()
+            .any(|s| s.name == "@acme/shared" && s.symbol_type == SymbolType::Module)
+    );
+    assert!(rels_a.iter().any(|r| r.to == "@acme/shared"
+        && r.metadata.get("scope").and_then(|v| v.as_str()) == Some("runtime")));
+    assert!(
+        rels_a
+            .iter()
+            .any(|r| r.to == "jest"
+                && r.metadata.get("scope").and_then(|v| v.as_str()) == Some("dev"))
+    );
+    assert!(rels_a.iter().any(
+        |r| r.to == "react" && r.metadata.get("scope").and_then(|v| v.as_str()) == Some("peer")
+    ));
+
+    let maven_pom = br#"<project>
+      <groupId>com.acme</groupId>
+      <artifactId>orders</artifactId>
+      <dependencies>
+        <dependency><groupId>com.acme</groupId><artifactId>core</artifactId><scope>compile</scope></dependency>
+        <dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId><scope>test</scope></dependency>
+      </dependencies>
+    </project>"#;
+    let (msyms, mrels) = crate::manifests::extract_manifest(Path::new("orders/pom.xml"), maven_pom);
+    assert!(
+        msyms
+            .iter()
+            .any(|s| s.name == "com.acme:orders" && s.symbol_type == SymbolType::Module)
+    );
+    assert!(mrels.iter().any(|r| r.to == "com.acme:core"
+        && r.metadata.get("scope").and_then(|v| v.as_str()) == Some("runtime")));
+    assert!(
+        mrels
+            .iter()
+            .any(|r| r.to == "org.junit.jupiter:junit-jupiter"
+                && r.metadata.get("scope").and_then(|v| v.as_str()) == Some("dev"))
+    );
+}
+
+#[test]
+fn manifest_extractors_cover_gradle_python_php_ruby_and_csharp_with_scopes() {
+    // 1. Python pyproject.toml (PEP 621 + optional dev + build-system + workspace package identity)
+    let py_core = br#"
+[project]
+name = "acme_core"
+dependencies = ["pydantic>=2.0"]
+"#;
+    let py_app = br#"
+[build-system]
+requires = ["hatchling>=1.20"]
+
+[project]
+name = "acme-app"
+dependencies = ["acme-core>=1.0", "httpx[http2]>=0.27"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0"]
+"#;
+    let (core_syms, _) =
+        crate::manifests::extract_manifest(Path::new("packages/core/pyproject.toml"), py_core);
+    let (app_syms, app_rels) =
+        crate::manifests::extract_manifest(Path::new("packages/app/pyproject.toml"), py_app);
+    assert!(
+        core_syms
+            .iter()
+            .any(|s| s.qualified_name.as_deref() == Some("pkg:pypi:acme-core"))
+    );
+    assert!(
+        app_syms
+            .iter()
+            .any(|s| s.qualified_name.as_deref() == Some("pkg:pypi:acme-app"))
+    );
+    assert!(app_rels.iter().any(|r| {
+        r.from == "pkg:pypi:acme-app"
+            && r.to_qualified_hint.as_deref() == Some("pkg:pypi:acme-core")
+            && r.metadata.get("scope").and_then(|v| v.as_str()) == Some("runtime")
+    }));
+    assert!(app_rels.iter().any(|r| {
+        r.to == "pytest" && r.metadata.get("scope").and_then(|v| v.as_str()) == Some("dev")
+    }));
+    assert!(app_rels.iter().any(|r| {
+        r.to == "hatchling" && r.metadata.get("scope").and_then(|v| v.as_str()) == Some("build")
+    }));
+
+    // 2. PHP composer.json (skips php/ext-*, distinguishes require vs require-dev)
+    let composer = br#"{
+        "name": "acme/billing",
+        "require": { "php": "^8.2", "ext-json": "*", "acme/shared": "^1.0", "monolog/monolog": "^3.0" },
+        "require-dev": { "phpunit/phpunit": "^11.0" }
+    }"#;
+    let (php_syms, php_rels) =
+        crate::manifests::extract_manifest(Path::new("billing/composer.json"), composer);
+    assert!(
+        php_syms
+            .iter()
+            .any(|s| s.qualified_name.as_deref() == Some("pkg:composer:acme/billing"))
+    );
+    assert!(!php_rels.iter().any(|r| r.to == "php" || r.to == "ext-json"));
+    assert!(php_rels.iter().any(|r| {
+        r.from == "pkg:composer:acme/billing"
+            && r.to_qualified_hint.as_deref() == Some("pkg:composer:acme/shared")
+            && r.metadata.get("scope").and_then(|v| v.as_str()) == Some("runtime")
+    }));
+    assert!(php_rels.iter().any(|r| {
+        r.to == "phpunit/phpunit" && r.metadata.get("scope").and_then(|v| v.as_str()) == Some("dev")
+    }));
+
+    // 3. Ruby Gemfile (runtime vs group :development, :test)
+    let gemfile = br#"
+source 'https://rubygems.org'
+gem 'rails', '~> 7.1'
+group :development, :test do
+  gem 'rspec-rails', '~> 6.1'
+end
+"#;
+    let (_, rb_rels) = crate::manifests::extract_manifest(Path::new("Gemfile"), gemfile);
+    assert!(rb_rels.iter().any(|r| {
+        r.to == "rails" && r.metadata.get("scope").and_then(|v| v.as_str()) == Some("runtime")
+    }));
+    assert!(rb_rels.iter().any(|r| {
+        r.to == "rspec-rails" && r.metadata.get("scope").and_then(|v| v.as_str()) == Some("dev")
+    }));
+
+    // 4. C# *.csproj (ProjectReference + PackageReference runtime/dev/build)
+    let csproj = br#"
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><AssemblyName>Acme.Api</AssemblyName></PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Acme.Core\Acme.Core.csproj" />
+    <PackageReference Include="Serilog" Version="3.1.1" />
+    <PackageReference Include="xunit" Version="2.7.0" />
+    <PackageReference Include="StyleCop.Analyzers" Version="1.2.0" PrivateAssets="all" />
+  </ItemGroup>
+</Project>
+"#;
+    let (cs_syms, cs_rels) =
+        crate::manifests::extract_manifest(Path::new("src/Acme.Api/Acme.Api.csproj"), csproj);
+    assert!(
+        cs_syms
+            .iter()
+            .any(|s| s.qualified_name.as_deref() == Some("pkg:nuget:Acme.Api"))
+    );
+    assert!(cs_rels.iter().any(|r| {
+        r.from == "pkg:nuget:Acme.Api"
+            && r.to_qualified_hint.as_deref() == Some("pkg:nuget:Acme.Core")
+            && r.metadata.get("scope").and_then(|v| v.as_str()) == Some("runtime")
+    }));
+    assert!(cs_rels.iter().any(|r| {
+        r.to == "xunit" && r.metadata.get("scope").and_then(|v| v.as_str()) == Some("dev")
+    }));
+    assert!(cs_rels.iter().any(|r| {
+        r.to == "StyleCop.Analyzers"
+            && r.metadata.get("scope").and_then(|v| v.as_str()) == Some("build")
+    }));
+
+    // 5. Gradle build.gradle (workspace project(':core') + testImplementation)
+    let gradle = br#"
+dependencies {
+    implementation project(':core')
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.10.0'
+}
+"#;
+    let (gr_syms, gr_rels) =
+        crate::manifests::extract_manifest(Path::new("services/api/build.gradle"), gradle);
+    assert!(
+        gr_syms
+            .iter()
+            .any(|s| s.qualified_name.as_deref() == Some("pkg:gradle:api"))
+    );
+    assert!(gr_rels.iter().any(|r| {
+        r.from == "pkg:gradle:api"
+            && r.to_qualified_hint.as_deref() == Some("pkg:gradle:core")
+            && r.metadata.get("scope").and_then(|v| v.as_str()) == Some("runtime")
+    }));
+    assert!(gr_rels.iter().any(|r| {
+        r.to == "org.junit.jupiter:junit-jupiter"
+            && r.metadata.get("scope").and_then(|v| v.as_str()) == Some("dev")
+    }));
+}
+
+#[test]
+fn tier1_const_type_refs_and_fluent_builder_parity() {
+    use rgctl_graph::{QueryFilters, RefsEdgeFilter, SnapshotNodeStore, StructuredQuery};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let files: &[(&str, &str)] = &[
+        // TypeScript: exported const, type refs on param/return/field/alias, fluent builder chain
+        (
+            "ts/query.ts",
+            r#"
+export const API_ENDPOINT = "/v2/query";
+export interface QueryConfig { limit: number; }
+export type ActiveConfig = QueryConfig;
+export class QueryBuilder {
+    config: QueryConfig;
+    withLimit(n: number): QueryBuilder { return this; }
+    execute(cfg: QueryConfig): QueryConfig { return cfg; }
+}
+export function runTs(cfg: QueryConfig): QueryConfig {
+    const localCfg: QueryConfig = cfg;
+    return new QueryBuilder().withLimit(10).execute(localCfg);
+}
+"#,
+        ),
+        // JavaScript: top-level const
+        (
+            "js/constants.js",
+            r#"
+export const JS_DEFAULT_TIMEOUT = 5000;
+"#,
+        ),
+        // Python: module-level UPPER constant + PEP 484 type-annotation refs
+        (
+            "py/service.py",
+            r#"
+PY_MAX_RETRIES = 3
+
+class PyConfig:
+    pass
+
+def run_py(cfg: PyConfig) -> PyConfig:
+    local: PyConfig = cfg
+    return local
+"#,
+        ),
+        // Java: param/return/field/local type refs + fluent builder + var inference
+        (
+            "java/JavaQuery.java",
+            r#"
+package demo;
+class JavaConfig {}
+class JavaBuilder {
+    JavaConfig cfg;
+    static JavaBuilder create() { return new JavaBuilder(); }
+    JavaBuilder withLimit(int n) { return this; }
+    JavaConfig execute(JavaConfig c) { return c; }
+    JavaConfig runJava(JavaConfig c) {
+        JavaConfig local = c;
+        var b = JavaBuilder.create().withLimit(5);
+        b.execute(local);
+        return new JavaBuilder().withLimit(10).execute(local);
+    }
+}
+"#,
+        ),
+        // Kotlin: param/return/property type refs + fluent builder chain
+        (
+            "kt/KtQuery.kt",
+            r#"
+package ktdemo
+class KtConfig
+class KtBuilder {
+    val cfg: KtConfig? = null
+    fun withLimit(n: Int): KtBuilder = this
+    fun execute(c: KtConfig): KtConfig = c
+}
+fun runKt(c: KtConfig): KtConfig {
+    return KtBuilder().withLimit(10).execute(c)
+}
+"#,
+        ),
+        // C#: const field, method/property type refs + fluent builder chain
+        (
+            "cs/CsQuery.cs",
+            r#"
+namespace CsDemo {
+    public class CsConfig {}
+    public class CsBuilder {
+        public const string CS_API_KEY = "k";
+        public CsConfig Current { get; set; }
+        public CsBuilder WithLimit(int n) { return this; }
+        public CsConfig Execute(CsConfig c) { return c; }
+        public CsConfig RunCs(CsConfig c) {
+            return new CsBuilder().WithLimit(10).Execute(c);
+        }
+    }
+}
+"#,
+        ),
+        // Go: struct field + param/return type refs + fluent NewType().WithX().Execute()
+        (
+            "go/query.go",
+            r#"
+package godemo
+
+type GoConfig struct{}
+type GoBuilder struct {
+    Cfg GoConfig
+}
+func NewGoBuilder() *GoBuilder { return &GoBuilder{} }
+func (b *GoBuilder) WithLimit(n int) *GoBuilder { return b }
+func (b *GoBuilder) Execute(c GoConfig) GoConfig { return c }
+func RunGo(c GoConfig) GoConfig {
+    return NewGoBuilder().WithLimit(10).Execute(c)
+}
+"#,
+        ),
+        // C++: constexpr constant + param/return/field type refs
+        (
+            "cpp/query.cpp",
+            r#"
+constexpr int CPP_MAX_RETRIES = 4;
+struct CppConfig {};
+struct CppRunner {
+    CppConfig cfg;
+};
+CppConfig run_cpp(CppConfig c) { return c; }
+"#,
+        ),
+        // Ruby: top-level constant
+        (
+            "rb/config.rb",
+            r#"
+module RbDemo
+  RB_MAX_RETRIES = 7
+end
+"#,
+        ),
+    ];
+
+    for (rel, content) in files {
+        let full = tmp.path().join(rel);
+        std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+        std::fs::write(&full, content).unwrap();
+    }
+
+    let out_dir = tempfile::tempdir().unwrap();
+    let snap = out_dir.path().join("graph.snapshot.bin");
+    let mut cfg = rgctl_pipeline::PipelineConfig::default();
+    cfg.show_progress = false;
+    cfg.thread_count = Some(2);
+    let pipeline = rgctl_pipeline::ProcessingPipeline::with_config(
+        std::sync::Arc::new(rgctl_languages::default_registry()),
+        cfg,
+    );
+    pipeline
+        .process_repository_to_snapshot(tmp.path(), &snap, Some(out_dir.path()))
+        .unwrap();
+    let store = SnapshotNodeStore::open(&snap).unwrap();
+    let sq = StructuredQuery::new(&store);
+
+    // Verify top-level constants indexed across TS, JS, Python, C#, C++, Ruby (#310 parity)
+    for const_name in [
+        "API_ENDPOINT",
+        "JS_DEFAULT_TIMEOUT",
+        "PY_MAX_RETRIES",
+        "CS_API_KEY",
+        "CPP_MAX_RETRIES",
+        "RB_MAX_RETRIES",
+    ] {
+        let res = sq.find(Some(const_name), &QueryFilters::default()).unwrap();
+        assert!(
+            res.entities
+                .iter()
+                .any(|e| e.name == const_name && e.node_type == "variable"),
+            "expected Variable symbol for constant {const_name}, got: {:?}",
+            res.entities
+        );
+    }
+
+    // Verify type-annotation `refs` across TS, Python, Java, Kotlin, C#, Go, C++ (#311 parity)
+    for (ty_name, expected_ref_owner) in [
+        ("QueryConfig", "runTs"),
+        ("PyConfig", "run_py"),
+        ("JavaConfig", "runJava"),
+        ("KtConfig", "runKt"),
+        ("CsConfig", "RunCs"),
+        ("GoConfig", "RunGo"),
+        ("CppConfig", "run_cpp"),
+    ] {
+        let refs = sq
+            .refs(
+                ty_name,
+                RefsEdgeFilter::References,
+                &QueryFilters::default(),
+            )
+            .unwrap();
+        assert!(
+            refs.references
+                .iter()
+                .any(|r| r.node.name == expected_ref_owner),
+            "expected References to {ty_name} from {expected_ref_owner}, got: {:?}",
+            refs.references
+                .iter()
+                .map(|r| &r.node.name)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    // Verify fluent builder chained-call callers across TS, Java, Kotlin, C#, Go (#309 parity)
+    for (file_filter, method_name, expected_caller) in [
+        ("ts/query.ts", "execute", "runTs"),
+        ("java/JavaQuery.java", "execute", "runJava"),
+        ("kt/KtQuery.kt", "execute", "runKt"),
+        ("cs/CsQuery.cs", "Execute", "RunCs"),
+        ("go/query.go", "Execute", "RunGo"),
+    ] {
+        let callers = sq
+            .call_neighbors(
+                method_name,
+                true,
+                1,
+                &QueryFilters {
+                    file_glob: Some(file_filter.to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(
+            callers.neighbors.iter().any(|n| n.name == expected_caller),
+            "expected fluent-builder caller {expected_caller} for {file_filter}::{method_name}, got: {:?}",
+            callers
+                .neighbors
+                .iter()
+                .map(|n| &n.name)
+                .collect::<Vec<_>>()
+        );
+    }
+}

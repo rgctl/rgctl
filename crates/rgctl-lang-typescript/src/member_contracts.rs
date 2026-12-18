@@ -249,6 +249,104 @@ impl CallContracts {
         index
     }
 
+    fn infer_fluent_owner(
+        &self,
+        mut expr: Node<'_>,
+        source: &[u8],
+        caller: Option<usize>,
+        symbols: &[Symbol],
+        values: &BindingVisibility<'_>,
+    ) -> Option<usize> {
+        if self.types.is_empty()
+            || !matches!(
+                expr.kind(),
+                "new_expression"
+                    | "call_expression"
+                    | "parenthesized_expression"
+                    | "await_expression"
+                    | "non_null_expression"
+                    | "as_expression"
+                    | "satisfies_expression"
+            )
+        {
+            return None;
+        }
+        for _ in 0..32 {
+            match expr.kind() {
+                "parenthesized_expression" | "await_expression" | "non_null_expression" => {
+                    expr = expr.named_child(0)?;
+                }
+                "as_expression" | "satisfies_expression" => {
+                    let ty = expr
+                        .child_by_field_name("type")
+                        .or_else(|| expr.named_child(1))?;
+                    let raw = rgctl_plugin_helpers::type_name_from_node(ty, source)?;
+                    let simple = rgctl_plugin_helpers::simple_type_name(&raw);
+                    return self
+                        .types
+                        .get(raw.as_str())
+                        .or_else(|| self.types.get(simple.as_str()))
+                        .copied()
+                        .flatten();
+                }
+                "new_expression" => {
+                    let ctor = expr.child_by_field_name("constructor")?;
+                    let raw = rgctl_plugin_helpers::type_name_from_node(ctor, source)?;
+                    let simple = rgctl_plugin_helpers::simple_type_name(&raw);
+                    return self
+                        .types
+                        .get(raw.as_str())
+                        .or_else(|| self.types.get(simple.as_str()))
+                        .copied()
+                        .flatten();
+                }
+                "call_expression" => {
+                    let func = expr.child_by_field_name("function")?;
+                    if func.kind() != "member_expression" {
+                        return None;
+                    }
+                    let method = func
+                        .child_by_field_name("property")
+                        .and_then(|p| p.utf8_text(source).ok())
+                        .map(str::trim)?;
+                    let inner = func.child_by_field_name("object")?;
+                    if rgctl_plugin_helpers::is_factory_constructor_method(method)
+                        && let Some(raw) = rgctl_plugin_helpers::type_name_from_node(inner, source)
+                    {
+                        let simple = rgctl_plugin_helpers::simple_type_name(&raw);
+                        if let Some(Some(owner)) = self
+                            .types
+                            .get(raw.as_str())
+                            .or_else(|| self.types.get(simple.as_str()))
+                            .copied()
+                        {
+                            return Some(owner);
+                        }
+                    }
+                    if rgctl_plugin_helpers::is_fluent_builder_method(method) {
+                        expr = inner;
+                        continue;
+                    }
+                    return None;
+                }
+                "identifier" => {
+                    let ident = expr.utf8_text(source).ok()?.trim();
+                    let b = values.binding_at(ident, expr.start_byte())?;
+                    let i = caller?;
+                    let sym = &symbols[i];
+                    let formal = Some(b.visibility.0 as u32) == sym.start_byte
+                        && Some(b.visibility.1 as u32) == sym.end_byte;
+                    if formal && let Some(ty) = self.parameters.get(&(i, ident.to_owned())) {
+                        return self.types.get(ty.trim()).copied().flatten();
+                    }
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
     pub(crate) fn annotate(
         &self,
         node: Node<'_>,
@@ -349,6 +447,10 @@ impl CallContracts {
                             .is_some_and(|d| d.starts_with("static:"))
                     }),
                 )
+            } else if let Some(owner) =
+                self.infer_fluent_owner(object, source, caller, symbols, values)
+            {
+                (Some(owner), false)
             } else {
                 (None, false)
             };

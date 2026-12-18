@@ -748,6 +748,75 @@ impl<'a> Dispatch<'a> {
                     pointer = true;
                     node = node.child_by_field_name("operand")?;
                 }
+                "unary_expression"
+                    if node
+                        .child_by_field_name("operator")?
+                        .utf8_text(source)
+                        .ok()?
+                        == "&" =>
+                {
+                    pointer = true;
+                    node = node.child_by_field_name("operand")?;
+                }
+                "composite_literal" => {
+                    let mut ty_node = node.child_by_field_name("type")?;
+                    if ty_node.kind() == "pointer_type" {
+                        pointer = true;
+                        ty_node = ty_node.named_child(0)?;
+                    }
+                    if ty_node.kind() != "type_identifier" {
+                        return None;
+                    }
+                    let name = ty_node.utf8_text(source).ok()?.trim();
+                    if !self.types.contains_key(name) || self.ambiguous_types.contains(name) {
+                        return None;
+                    }
+                    let mut ty = TypeRef { name, pointer };
+                    for field in fields.iter().rev() {
+                        ty = *self.types.get(ty.name)?.fields.get(field)?;
+                    }
+                    return Some(Receiver {
+                        ty,
+                        expression: false,
+                        addressable: pointer,
+                    });
+                }
+                "call_expression" => {
+                    let func = node.child_by_field_name("function")?;
+                    if func.kind() == "identifier" {
+                        let fn_name = func.utf8_text(source).ok()?.trim();
+                        if let Some(rest) = fn_name.strip_prefix("New")
+                            && self.types.contains_key(rest)
+                            && !self.ambiguous_types.contains(rest)
+                        {
+                            let mut ty = TypeRef {
+                                name: rest,
+                                pointer: true,
+                            };
+                            for field in fields.iter().rev() {
+                                ty = *self.types.get(ty.name)?.fields.get(field)?;
+                            }
+                            return Some(Receiver {
+                                ty,
+                                expression: false,
+                                addressable: true,
+                            });
+                        }
+                        return None;
+                    }
+                    if func.kind() == "selector_expression" {
+                        let method = func
+                            .child_by_field_name("field")?
+                            .utf8_text(source)
+                            .ok()?
+                            .trim();
+                        if rgctl_plugin_helpers::is_fluent_builder_method(method) {
+                            node = func.child_by_field_name("operand")?;
+                            continue;
+                        }
+                    }
+                    return None;
+                }
                 "selector_expression" => {
                     fields.push(node.child_by_field_name("field")?.utf8_text(source).ok()?);
                     node = node.child_by_field_name("operand")?;

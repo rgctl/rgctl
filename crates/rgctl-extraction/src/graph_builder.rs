@@ -830,7 +830,11 @@ impl GraphBuilder {
             }
         }
         if let Some(bytes) = source {
+            let line_count = count_source_lines(bytes);
             let content_hash = hash_bytes(bytes);
+            if line_count > 0 {
+                node = node.with_location(1, line_count);
+            }
             node = node
                 .with_byte_spans(Some(0), u32::try_from(bytes.len()).ok(), None, None, None)
                 .with_property("content_hash".to_string(), content_hash.clone());
@@ -2241,6 +2245,16 @@ impl GraphBuilder {
             scoped.flatten()
         };
         let exact_id = exact_id.or_else(|| {
+            if lang == Some("rust") && target.contains("::") {
+                if let Some(id) = self.resolve_rust_crate_path(
+                    target,
+                    &relation.location.file,
+                    is_calls,
+                    Some(relation),
+                ) {
+                    return Some(id);
+                }
+            }
             if !is_calls
                 || self
                     .symbols_by_qualified
@@ -2597,6 +2611,16 @@ impl GraphBuilder {
             scoped.flatten()
         };
         let exact_id = exact_id.or_else(|| {
+            if lang == Some("rust") && target.contains("::") {
+                if let Some(id) = self.resolve_rust_crate_path(
+                    target,
+                    &relation.location.file,
+                    is_calls,
+                    Some(relation),
+                ) {
+                    return Some(id);
+                }
+            }
             if !is_calls
                 || self
                     .symbols_by_qualified
@@ -2704,6 +2728,25 @@ impl GraphBuilder {
         signature_call: bool,
         mut runtime_stub_qns: Option<&mut FxHashSet<String>>,
     ) -> Result<()> {
+        if relation.relation_type == RelationType::DependsOn
+            && relation.to_type_hint.as_deref() == Some("manifest_package")
+        {
+            // Workspace-only `Package -> Package` link: resolve strictly to an existing
+            // workspace member package node (`NodeType::Module`), never creating external stubs.
+            *to_id = relation
+                .to_qualified_hint
+                .as_deref()
+                .and_then(|qn| self.symbols_by_qualified.get(qn))
+                .and_then(|ids| {
+                    unique_matching(ids, |id| {
+                        self.node_types.get(id) == Some(&NodeType::Module)
+                            && !self.external_stub_ids.contains(id)
+                    })
+                });
+            if to_id.is_none() {
+                return Ok(());
+            }
+        }
         if relation.relation_type == RelationType::References
             && relation.language_str() == Some("go")
             && relation.to_qualified_hint_origin == rgctl_plugin_api::QualifiedNameOrigin::Package
@@ -2881,13 +2924,26 @@ impl GraphBuilder {
             }
             let spilling = self.spill.is_some();
             let mut edge = Edge::new(from, to, edge_type);
-            // P3: no `edge.properties` while spilling. `call_site_line` has a pad
-            // column, so it goes straight into the spill key instead.
+            // P3: no `edge.properties` while spilling. `call_site_line` and `DependsOn`
+            // scope have pad columns, so they go straight into the spill key instead.
             let spill_pad = if spilling && relation.relation_type == RelationType::Calls {
                 rgctl_graph::segmented_spill::call_site_line_pad(relation.location.start_line)
+            } else if spilling && relation.relation_type == RelationType::DependsOn {
+                relation
+                    .metadata
+                    .get("scope")
+                    .and_then(|v| v.as_str())
+                    .map(rgctl_graph::segmented_spill::dep_scope_pad)
+                    .unwrap_or([0u8; 7])
             } else {
                 [0u8; 7]
             };
+            if !spilling
+                && relation.relation_type == RelationType::DependsOn
+                && let Some(scope) = relation.metadata.get("scope").and_then(|v| v.as_str())
+            {
+                edge = edge.with_property("scope".to_string(), scope.to_string());
+            }
             if !spilling && relation.relation_type == RelationType::Calls {
                 edge = edge.with_property(
                     "call_site_line".to_string(),
@@ -4851,7 +4907,26 @@ fn visibility_from_token(token: &str) -> Option<rgctl_plugin_api::SymbolVisibili
     })
 }
 
+/// Single-pass linear byte scan counting lines in `bytes` (matches `str::lines().count()`).
+#[inline]
+fn count_source_lines(bytes: &[u8]) -> usize {
+    if bytes.is_empty() {
+        return 0;
+    }
+    let newlines = bytes.iter().filter(|&&b| b == b'\n').count();
+    if bytes.ends_with(b"\n") {
+        newlines
+    } else {
+        newlines + 1
+    }
+}
+
 fn relation_allows_external_stub(relation: &Relation) -> bool {
+    if relation.relation_type == RelationType::DependsOn
+        && relation.to_type_hint.as_deref() == Some("manifest_package")
+    {
+        return false;
+    }
     match relation.relation_type {
         RelationType::Instantiates
         | RelationType::DependsOn

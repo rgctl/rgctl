@@ -180,6 +180,7 @@ pub fn extract_all_single_pass(
     let mut init_idx: u32 = 0;
 
     let mut stack = vec![Visit::Pre(root, 0)];
+    let mut type_ref_stack: Vec<(Node<'_>, usize)> = Vec::new();
 
     while let Some(visit) = stack.pop() {
         match visit {
@@ -291,7 +292,7 @@ pub fn extract_all_single_pass(
                             ctx.enter_scope(
                                 ScopeKind::Function,
                                 Some(name),
-                                qn,
+                                qn.clone(),
                                 node.start_byte(),
                                 node.end_byte(),
                                 true,
@@ -300,6 +301,49 @@ pub fn extract_all_single_pass(
                                 f.complexity.cyclomatic = 1;
                                 f.complexity.param_count = params;
                                 f.complexity.loc = loc;
+                            }
+                            let mut fc = node.walk();
+                            for ch in node.children(&mut fc) {
+                                match ch.kind() {
+                                    "function_value_parameters" => {
+                                        let mut pc = ch.walk();
+                                        for p in ch.children(&mut pc) {
+                                            if p.kind() == "parameter" {
+                                                let mut tc = p.walk();
+                                                for pt in p.children(&mut tc) {
+                                                    if matches!(
+                                                        pt.kind(),
+                                                        "user_type"
+                                                            | "nullable_type"
+                                                            | "function_type"
+                                                    ) {
+                                                        rgctl_plugin_helpers::emit_type_refs(
+                                                            pt,
+                                                            &qn,
+                                                            "kotlin",
+                                                            source,
+                                                            &file_path_str,
+                                                            &mut type_ref_stack,
+                                                            &mut relations,
+                                                        );
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    "user_type" | "nullable_type" | "function_type" => {
+                                        rgctl_plugin_helpers::emit_type_refs(
+                                            ch,
+                                            &qn,
+                                            "kotlin",
+                                            source,
+                                            &file_path_str,
+                                            &mut type_ref_stack,
+                                            &mut relations,
+                                        );
+                                    }
+                                    _ => {}
+                                }
                             }
                             pushed_scope = true;
                         }
@@ -421,6 +465,39 @@ pub fn extract_all_single_pass(
                             frame.complexity.loc = loc;
                             ctx.scopes.push(frame);
                             pushed_scope = true;
+                        }
+                    }
+                    "property_declaration" => {
+                        let owner = containing_function_from_scope(&ctx.scopes, &ctx.symbols)
+                            .map(|s| s.qualified_name.as_deref().unwrap_or(s.name.as_str()))
+                            .or_else(|| {
+                                ctx.scopes
+                                    .current_type()
+                                    .map(|t| t.qualified_prefix.as_str())
+                            });
+                        if let Some(owner) = owner {
+                            let mut pc = node.walk();
+                            for ch in node.children(&mut pc) {
+                                if ch.kind() == "variable_declaration" {
+                                    let mut vc = ch.walk();
+                                    for vch in ch.children(&mut vc) {
+                                        if matches!(
+                                            vch.kind(),
+                                            "user_type" | "nullable_type" | "function_type"
+                                        ) {
+                                            rgctl_plugin_helpers::emit_type_refs(
+                                                vch,
+                                                owner,
+                                                "kotlin",
+                                                source,
+                                                &file_path_str,
+                                                &mut type_ref_stack,
+                                                &mut relations,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                     "import" => {

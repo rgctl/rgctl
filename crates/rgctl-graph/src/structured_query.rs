@@ -12,7 +12,9 @@ use crate::csr::edge_type_to_u8;
 use crate::schema::{EdgeType, Node, NodeType, SharedStr};
 use crate::snapshot::SnapshotNodeStore;
 use rgctl_error::{Error, Result};
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::Serialize;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use uuid::Uuid;
@@ -166,6 +168,44 @@ pub struct EntityRow {
     pub attributes: Option<String>,
 }
 
+/// Normalized manifest dependency scope filter for `rgctl relations --edge dependson --dep-scope`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DepScopeFilter {
+    /// Normal / runtime / compile dependencies
+    Runtime,
+    /// Dev / test dependencies
+    Dev,
+    /// Build-time dependencies
+    Build,
+    /// Peer dependencies
+    Peer,
+}
+
+impl DepScopeFilter {
+    /// Parse CLI `--dep-scope` token.
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "runtime" | "normal" | "compile" => Ok(Self::Runtime),
+            "dev" | "test" => Ok(Self::Dev),
+            "build" => Ok(Self::Build),
+            "peer" => Ok(Self::Peer),
+            other => Err(Error::InvalidQuery(format!(
+                "unknown dep-scope '{other}' (expected runtime|dev|build|peer)"
+            ))),
+        }
+    }
+
+    /// Corresponding `pad[4]` bitflag in [`crate::columnar_snapshot`].
+    pub fn bit(self) -> u8 {
+        match self {
+            Self::Runtime => crate::columnar_snapshot::DEP_SCOPE_RUNTIME_BIT,
+            Self::Dev => crate::columnar_snapshot::DEP_SCOPE_DEV_BIT,
+            Self::Build => crate::columnar_snapshot::DEP_SCOPE_BUILD_BIT,
+            Self::Peer => crate::columnar_snapshot::DEP_SCOPE_PEER_BIT,
+        }
+    }
+}
+
 /// Keyed edge row (direction-stable; never positional).
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct EdgeRow {
@@ -182,6 +222,9 @@ pub struct EdgeRow {
     pub hops: Option<usize>,
     /// How many stored edges collapsed into this distinct relationship
     pub occurrences: usize,
+    /// Normalized dependency scope (`runtime`, `dev`, `build`, `peer`) when present on `DependsOn` edges
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dep_scope: Option<String>,
 }
 
 /// Find / list result envelope.
@@ -217,6 +260,137 @@ pub struct CallNeighborsResult {
     pub depth: usize,
     /// `callers` or `callees`
     pub direction: String,
+    /// Additional conservative same-name / untyped callers when `--include-untyped-method-matches` is set
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub untyped_method_matches: Option<Vec<EntityRow>>,
+    /// Non-breaking diagnostic hint (e.g. when a module seed has no direct callers)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+/// Edge filter for `rgctl refs <SYMBOL>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RefsEdgeFilter {
+    /// Default incoming reference edges (`References`, `Uses`, `Instantiates`, `Implements`, `Extends`, `AnnotatedWith`, `Injects`, plus `Calls` for callable targets)
+    #[default]
+    Default,
+    /// Only `EdgeType::References`
+    References,
+    /// Only `EdgeType::Uses`
+    Uses,
+    /// Only incoming `NodeType::Import` consumers (`Uses` / `References`)
+    Imports,
+    /// Only `EdgeType::Calls`
+    Calls,
+    /// All incoming usage edges including `Calls`
+    All,
+}
+
+impl RefsEdgeFilter {
+    /// Parse CLI `--edge` token for `rgctl refs`.
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.to_ascii_lowercase().as_str() {
+            "default" => Ok(Self::Default),
+            "references" | "reference" | "refs" => Ok(Self::References),
+            "uses" | "use" => Ok(Self::Uses),
+            "imports" | "import" => Ok(Self::Imports),
+            "calls" | "call" => Ok(Self::Calls),
+            "all" => Ok(Self::All),
+            other => Err(Error::InvalidQuery(format!(
+                "unknown refs --edge '{other}' (expected references|uses|imports|calls|all)"
+            ))),
+        }
+    }
+}
+
+/// One incoming reference entry returned by `rgctl refs`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ReferenceRow {
+    /// Referencing symbol / import node
+    pub node: EntityRow,
+    /// Edge type connecting `node -> target` (lowercase CLI form)
+    pub edge: String,
+    /// Source file path of the referencing entity
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+    /// Definition/usage line of the referencing entity
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<usize>,
+}
+
+/// `rgctl refs` result envelope.
+#[derive(Debug, Clone, Serialize)]
+pub struct RefsResult {
+    /// Schema version
+    pub schema_version: u32,
+    /// Resolved target symbol
+    pub target: EntityRow,
+    /// Emitted reference count
+    pub returned: usize,
+    /// Total references before limit
+    pub total: usize,
+    /// Deterministic reference rows
+    pub references: Vec<ReferenceRow>,
+}
+
+/// Grouping dimension for `rgctl relations --group-by`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelationGroupBy {
+    /// Group by repo-relative file path
+    File,
+    /// Group by module path (extension and trailing `/mod`, `/lib`, `/index` stripped)
+    Module,
+    /// Group by parent directory
+    Dir,
+}
+
+impl RelationGroupBy {
+    /// Parse CLI `--group-by` token.
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "file" | "files" => Ok(Self::File),
+            "module" | "mod" | "modules" => Ok(Self::Module),
+            "dir" | "directory" | "dirs" => Ok(Self::Dir),
+            other => Err(Error::InvalidQuery(format!(
+                "unknown relations --group-by '{other}' (expected file|module|dir)"
+            ))),
+        }
+    }
+
+    /// Canonical CLI string for JSON envelopes.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::File => "file",
+            Self::Module => "module",
+            Self::Dir => "dir",
+        }
+    }
+}
+
+/// Aggregated bucket-to-bucket dependency row (`rgctl relations --group-by`).
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct GroupedRelationRow {
+    /// Source bucket key
+    pub source: String,
+    /// Target bucket key
+    pub target: String,
+    /// Distinct symbol-level edges aggregated into this bucket pair
+    pub count: usize,
+    /// Sum of raw edge occurrences aggregated into this bucket pair
+    pub occurrences: usize,
+}
+
+/// Bidirectional dependency cycle pair (`A <-> B`) detected in grouped relations.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct GroupedCyclePair {
+    /// Lexicographically first bucket key
+    pub a: String,
+    /// Lexicographically second bucket key
+    pub b: String,
+    /// Distinct edges from `a` to `b`
+    pub a_to_b: usize,
+    /// Distinct edges from `b` to `a`
+    pub b_to_a: usize,
 }
 
 /// Relations envelope.
@@ -227,12 +401,21 @@ pub struct RelationsResult {
     /// Optional resolved seed
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target: Option<EntityRow>,
-    /// Keyed edges
+    /// Keyed edges (empty when `--group-by` is used)
     pub edges: Vec<EdgeRow>,
     /// Emitted count
     pub returned: usize,
     /// Total before limit
     pub total: usize,
+    /// Grouping dimension when `--group-by` is set
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_by: Option<String>,
+    /// Aggregated bucket-to-bucket edges when `--group-by` is set (self-loops excluded)
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub groups: Option<Vec<GroupedRelationRow>>,
+    /// Bidirectional cycle pairs (`A <-> B`) when `--group-by` is set
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cycles: Option<Vec<GroupedCyclePair>>,
 }
 
 /// Inventory envelope.
@@ -249,15 +432,53 @@ pub struct InventoryResult {
 /// One inventory bucket.
 #[derive(Debug, Clone, Serialize)]
 pub struct InventoryCount {
-    /// Bucket key (type/edge/lang/file/community)
+    /// Bucket key (type/edge/lang/file/community/crate/dir)
     pub key: String,
     /// Primary count. For `--by edge`: distinct `(source,target)` relationships
-    /// (aligned with `relations.total`). For other dimensions: entity count.
+    /// (aligned with `relations.total`). For `--by crate|dir`: file count. For other dimensions: entity count.
     pub count: usize,
     /// Raw stored edge instances when `count` is distinct (`--by edge` only).
     /// Omitted for non-edge inventories.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub occurrences: Option<usize>,
+    /// File count in this bucket (`--by crate|dir` only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub files: Option<usize>,
+    /// Total lines of code across files in this bucket (`--by crate|dir` only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loc: Option<usize>,
+    /// Production (non-test) lines of code (`--by crate|dir` only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prod_loc: Option<usize>,
+    /// Test/benchmark lines of code (`--by crate|dir` only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub test_loc: Option<usize>,
+}
+
+impl InventoryCount {
+    fn simple(key: String, count: usize) -> Self {
+        Self {
+            key,
+            count,
+            occurrences: None,
+            files: None,
+            loc: None,
+            prod_loc: None,
+            test_loc: None,
+        }
+    }
+
+    fn with_occurrences(key: String, count: usize, occurrences: usize) -> Self {
+        Self {
+            key,
+            count,
+            occurrences: Some(occurrences),
+            files: None,
+            loc: None,
+            prod_loc: None,
+            test_loc: None,
+        }
+    }
 }
 
 /// Filters shared by find / resolve.
@@ -290,6 +511,12 @@ pub struct QueryFilters {
     pub show_attributes: bool,
     /// Optional map `source_id\0annotation_simple` → arguments (from sidecar).
     pub annotation_arg_index: Option<HashMap<String, String>>,
+    /// Conservative refactoring audit flag: include same-name / untyped method callers.
+    pub include_untyped_method_matches: bool,
+    /// Optional dependency scope filter for `relations --edge dependson`.
+    pub dep_scope: Option<DepScopeFilter>,
+    /// Optional grouping dimension for `relations --group-by file|module|dir`.
+    pub group_by: Option<RelationGroupBy>,
 }
 
 /// Session over an open snapshot store.
@@ -423,31 +650,8 @@ impl<'a> StructuredQuery<'a> {
         let Some(raw) = glob else {
             return true;
         };
-        let pat = normalize_file_glob(raw);
         let path = node.file_path.as_deref().unwrap_or("");
-        if glob_match(&pat, path) {
-            return true;
-        }
-        // Repo-relative path fallback (e.g. `crates/foo/src/lib.rs` against `/abs/repo/crates/foo/src/lib.rs`):
-        // match on a `/` path-segment boundary when the user passed a literal relative path with separators.
-        let norm_raw = raw.replace('\\', "/");
-        let norm_raw = norm_raw.trim_start_matches("./");
-        if (norm_raw.contains('/')) && !is_glob_pattern(norm_raw) {
-            let norm_path = path.replace('\\', "/");
-            if norm_path == norm_raw
-                || norm_path
-                    .strip_suffix(norm_raw)
-                    .is_some_and(|prefix| prefix.ends_with('/'))
-            {
-                return true;
-            }
-        }
-        // Basename fallback when pattern has no path separator.
-        if !raw.contains('/') && !raw.contains('\\') {
-            let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
-            return glob_match(&pat, base) || glob_match(raw, base);
-        }
-        false
+        file_path_matches_glob(path, raw)
     }
 
     fn matches_lang(node: &Node, lang: Option<&str>) -> bool {
@@ -526,11 +730,25 @@ impl<'a> StructuredQuery<'a> {
     /// `relations` filter the neighbor/edge side (not the seed itself), except
     /// as a tiebreaker when `ScopeMode::Inside` narrows an otherwise-ambiguous seed.
     pub fn resolve_symbol(&self, symbol: &str, filters: &QueryFilters) -> Result<Node> {
+        self.resolve_symbol_inner(symbol, filters, false)
+    }
+
+    fn resolve_symbol_inner(
+        &self,
+        symbol: &str,
+        filters: &QueryFilters,
+        exclude_imports: bool,
+    ) -> Result<Node> {
         let mut seed_filters = filters.clone();
         seed_filters.scope = None;
         let need_cold = Self::filters_need_cold_ext(&seed_filters);
         let mut matches = self.lookup_name_candidates(symbol, filters.exact, need_cold)?;
-        matches.retain(|n| self.node_passes(n, &seed_filters));
+        matches.retain(|n| {
+            if exclude_imports && filters.node_type.is_none() && n.node_type == NodeType::Import {
+                return false;
+            }
+            self.node_passes(n, &seed_filters)
+        });
         if matches.len() > 1 && filters.scope.is_some() && filters.scope_mode == ScopeMode::Inside {
             let scoped: Vec<Node> = matches
                 .iter()
@@ -691,10 +909,14 @@ impl<'a> StructuredQuery<'a> {
         }
 
         let candidates = if let Some(pat) = pattern {
-            let need_cold = Self::filters_need_cold_ext(filters);
-            let mut c = self.lookup_name_candidates(pat, filters.exact, need_cold)?;
-            c.retain(|n| self.node_passes(n, filters));
-            c
+            if filters.node_type == Some(NodeType::Import) {
+                self.find_import_candidates(pat, filters)?
+            } else {
+                let need_cold = Self::filters_need_cold_ext(filters);
+                let mut c = self.lookup_name_candidates(pat, filters.exact, need_cold)?;
+                c.retain(|n| self.node_passes(n, filters));
+                c
+            }
         } else {
             // Linear hot-column scan: filter on type/path/line/scope without N× cold_ext
             // deserializations; materialize cold only when class/property filters require it.
@@ -702,6 +924,89 @@ impl<'a> StructuredQuery<'a> {
         };
 
         Self::finish_find(candidates, filters)
+    }
+
+    /// Hot-column import search matching `pat` against both `name` and `qualified_name`
+    /// (exact, glob, and namespace boundary prefixes such as `pkg::`, `pkg.`, `pkg/`).
+    fn find_import_candidates(&self, pat: &str, filters: &QueryFilters) -> Result<Vec<Node>> {
+        let need_cold = Self::filters_need_cold_ext(filters);
+        if let Ok(uuid) = Uuid::parse_str(pat)
+            && let Some(n) = self.load_node_by_id(uuid, need_cold)?
+        {
+            if self.node_passes(&n, filters) {
+                return Ok(vec![n]);
+            }
+            return Ok(Vec::new());
+        }
+        let scope_want = filters.scope.as_deref().map(normalize_scope_want);
+        if let Some(col) = self.store.columnar() {
+            if filters.scope.is_none() && filters.scope_mode == ScopeMode::Crossing {
+                return Ok(Vec::new());
+            }
+            let mut out = Vec::new();
+            for idx in 0..col.node_count() {
+                if col.node_type_at(idx)? != NodeType::Import {
+                    continue;
+                }
+                if let Some(want_line) = filters.line {
+                    let row = col.node_row_at(idx)?;
+                    if row.start_line == 0 || row.start_line as usize != want_line {
+                        continue;
+                    }
+                }
+                let file_path = col.node_file_path_str(idx)?;
+                if let Some(glob) = filters.file_glob.as_deref()
+                    && !file_path_matches_glob(file_path.unwrap_or(""), glob)
+                {
+                    continue;
+                }
+                let qn = col.node_qualified_name_str(idx)?;
+                if let Some(want) = scope_want.as_deref() {
+                    let inside = scope_matches_hot(qn, file_path, want);
+                    let keep = match filters.scope_mode {
+                        ScopeMode::Inside | ScopeMode::Crossing => inside,
+                        ScopeMode::Outside => !inside,
+                    };
+                    if !keep {
+                        continue;
+                    }
+                }
+                let name = col.node_name_str(idx)?;
+                if !import_target_matches(name, qn, pat, filters.exact) {
+                    continue;
+                }
+                let node = if need_cold {
+                    col.materialize_node_at(idx)?
+                } else {
+                    let mut n = col.materialize_node_hot_at(idx)?;
+                    if let Some(q) = qn {
+                        n.qualified_name = Some(SharedStr::from(q.to_string()));
+                    }
+                    n
+                };
+                if self.node_passes(&node, filters) {
+                    out.push(node);
+                }
+            }
+            return Ok(out);
+        }
+
+        let mut out = Vec::new();
+        for id in self.store.all_node_ids() {
+            let Some(n) = self.store.get_node(id)? else {
+                continue;
+            };
+            if n.node_type != NodeType::Import {
+                continue;
+            }
+            if !import_target_matches(&n.name, n.qualified_name.as_deref(), pat, filters.exact) {
+                continue;
+            }
+            if self.node_passes(&n, filters) {
+                out.push(n);
+            }
+        }
+        Ok(out)
     }
 
     /// Whether query filters require cold `properties` / labels (not hot columns + qn).
@@ -716,7 +1021,11 @@ impl<'a> StructuredQuery<'a> {
         filters: &QueryFilters,
     ) -> Result<Vec<Node>> {
         if let Some(col) = self.store.columnar() {
+            if filters.scope.is_none() && filters.scope_mode == ScopeMode::Crossing {
+                return Ok(Vec::new());
+            }
             let need_cold = Self::filters_need_cold_ext(filters);
+            let scope_want = filters.scope.as_deref().map(normalize_scope_want);
             let mut out = Vec::new();
             for idx in 0..col.node_count() {
                 if let Some(want) = type_filter
@@ -730,15 +1039,20 @@ impl<'a> StructuredQuery<'a> {
                         continue;
                     }
                 }
-                if let Some(glob) = filters.file_glob.as_deref() {
-                    let path = col.node_file_path_str(idx)?.unwrap_or("");
-                    let pat = normalize_file_glob(glob);
-                    let ok = glob_match(&pat, path)
-                        || (!glob.contains('/') && !glob.contains('\\') && {
-                            let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
-                            glob_match(&pat, base) || glob_match(glob, base)
-                        });
-                    if !ok {
+                let file_path = col.node_file_path_str(idx)?;
+                if let Some(glob) = filters.file_glob.as_deref()
+                    && !file_path_matches_glob(file_path.unwrap_or(""), glob)
+                {
+                    continue;
+                }
+                let qn = col.node_qualified_name_str(idx)?;
+                if let Some(want) = scope_want.as_deref() {
+                    let inside = scope_matches_hot(qn, file_path, want);
+                    let keep = match filters.scope_mode {
+                        ScopeMode::Inside | ScopeMode::Crossing => inside,
+                        ScopeMode::Outside => !inside,
+                    };
+                    if !keep {
                         continue;
                     }
                 }
@@ -746,8 +1060,8 @@ impl<'a> StructuredQuery<'a> {
                     col.materialize_node_at(idx)?
                 } else {
                     let mut n = col.materialize_node_hot_at(idx)?;
-                    if let Some(qn) = col.node_qualified_name_str(idx)? {
-                        n.qualified_name = Some(SharedStr::from(qn.to_string()));
+                    if let Some(q) = qn {
+                        n.qualified_name = Some(SharedStr::from(q.to_string()));
                     }
                     n
                 };
@@ -961,7 +1275,13 @@ impl<'a> StructuredQuery<'a> {
     }
 
     /// Collect member `Function` node IDs belonging to a container type node.
+    ///
+    /// For `NodeType::Module`, restricts members to functions genuinely owned by that module's
+    /// file / subdirectory or multi-segment qualified path (eliminating bare-name cross-crate collisions).
     pub fn collect_member_functions_of_type(&self, type_node: &Node) -> Result<Vec<Uuid>> {
+        if type_node.node_type == NodeType::Module {
+            return self.collect_member_functions_of_module(type_node);
+        }
         let qn = type_node
             .qualified_name
             .as_deref()
@@ -1013,6 +1333,94 @@ impl<'a> StructuredQuery<'a> {
         Ok(out)
     }
 
+    /// Strict module member collection: requires file ownership (same file for inline modules,
+    /// sibling `<dir>/<mod>.<ext>` or `<dir>/<mod>/...` for file-backed modules) or a multi-segment
+    /// qualified module prefix when no `file_path` is recorded.
+    fn collect_member_functions_of_module(&self, mod_node: &Node) -> Result<Vec<Uuid>> {
+        let qn = mod_node
+            .qualified_name
+            .as_deref()
+            .unwrap_or(mod_node.name.as_str());
+        let prefixes = member_qn_prefixes(qn);
+        let qn_is_multi_segment = qn.contains("::") || qn.contains('.') || qn.contains('\\');
+        let mod_fp_norm = mod_node
+            .file_path
+            .as_deref()
+            .filter(|s| !s.is_empty() && *s != "<external>")
+            .map(|p| p.replace('\\', "/"));
+        let mod_name = mod_node.name.as_str();
+        let parent_dir = mod_fp_norm.as_deref().and_then(|p| {
+            p.rsplit_once('/')
+                .map(|(dir, _)| dir.to_string())
+                .or_else(|| Some(String::new()))
+        });
+
+        let fn_belongs_to_module = |fn_fp: Option<&str>, fn_qn: Option<&str>| -> bool {
+            if let Some(ref mfp) = mod_fp_norm {
+                let Some(raw_ffp) = fn_fp.filter(|s| !s.is_empty()) else {
+                    return false;
+                };
+                let ffp = raw_ffp.replace('\\', "/");
+                // Inline module in the exact same file: require QN prefix match.
+                if ffp == *mfp {
+                    return fn_qn
+                        .is_some_and(|fqn| prefixes.iter().any(|p| fqn.starts_with(p.as_str())));
+                }
+                // Out-of-line child module file: `<parent_dir>/<mod_name>.<ext>` or `<parent_dir>/<mod_name>/...`
+                if let Some(ref pdir) = parent_dir {
+                    let subdir = if pdir.is_empty() {
+                        format!("{mod_name}/")
+                    } else {
+                        format!("{pdir}/{mod_name}/")
+                    };
+                    if ffp.starts_with(&subdir) {
+                        return true;
+                    }
+                    let file_stem_prefix = if pdir.is_empty() {
+                        format!("{mod_name}.")
+                    } else {
+                        format!("{pdir}/{mod_name}.")
+                    };
+                    if let Some(rest) = ffp.strip_prefix(&file_stem_prefix)
+                        && !rest.contains('/')
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            // Synthetic / non-file-backed module: require multi-segment QN prefix (never bare simple name).
+            qn_is_multi_segment
+                && fn_qn.is_some_and(|fqn| prefixes.iter().any(|p| fqn.starts_with(p.as_str())))
+        };
+
+        let mut out = Vec::new();
+        if let Some(col) = self.store.columnar() {
+            for idx in 0..col.node_count() {
+                if col.node_type_at(idx)? != NodeType::Function {
+                    continue;
+                }
+                let fn_fp = col.node_file_path_str(idx)?;
+                let fn_qn = col.node_qualified_name_str(idx)?;
+                if fn_belongs_to_module(fn_fp, fn_qn) {
+                    out.push(Uuid::from_bytes(col.node_row_at(idx)?.id));
+                }
+            }
+            return Ok(out);
+        }
+        for fn_node in
+            self.collect_nodes_hot_scan(Some(NodeType::Function), &QueryFilters::default())?
+        {
+            if fn_belongs_to_module(
+                fn_node.file_path.as_deref(),
+                fn_node.qualified_name.as_deref(),
+            ) {
+                out.push(fn_node.id);
+            }
+        }
+        Ok(out)
+    }
+
     /// Incoming (`callers`) or outgoing (`callees`) CALLS.
     pub fn call_neighbors(
         &self,
@@ -1021,7 +1429,7 @@ impl<'a> StructuredQuery<'a> {
         depth: usize,
         filters: &QueryFilters,
     ) -> Result<CallNeighborsResult> {
-        let seed = self.resolve_symbol(symbol, filters)?;
+        let seed = self.resolve_symbol_inner(symbol, filters, true)?;
         let depth = depth.max(1);
         let mut found: Vec<(Uuid, usize)> = Vec::new();
         if let Some((col, csr)) = self
@@ -1067,6 +1475,15 @@ impl<'a> StructuredQuery<'a> {
                             found.push((col.node_id_at(v as usize)?, 1));
                         }
                     }
+                    if seed.node_type == NodeType::Module {
+                        for edge_ty in [EdgeType::Uses, EdgeType::References] {
+                            for &v in csr.in_neighbors_of_type(seed_idx as u32, edge_ty) {
+                                if seen_idx.insert(v) {
+                                    found.push((col.node_id_at(v as usize)?, 1));
+                                }
+                            }
+                        }
+                    }
                 }
             }
         } else {
@@ -1110,11 +1527,24 @@ impl<'a> StructuredQuery<'a> {
                         }
                     }
                 }
+                if seed.node_type == NodeType::Module {
+                    for edge_ty in [EdgeType::Uses, EdgeType::References] {
+                        let extra = self.build_typed_adjacency(edge_ty)?;
+                        if let Some(consumers) = extra.incoming.get(&seed.id) {
+                            for &nid in consumers {
+                                if seen.insert(nid) {
+                                    found.push((nid, 1));
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
         let mut neighbors = Vec::new();
         let mut hops = Vec::new();
+        let mut emitted_ids: HashSet<Uuid> = HashSet::from([seed.id]);
         let col_hot = self
             .store
             .columnar()
@@ -1147,9 +1577,23 @@ impl<'a> StructuredQuery<'a> {
                     continue;
                 }
             }
+            emitted_ids.insert(*id);
             neighbors.push(Self::project(&n));
             hops.push(*hop);
         }
+        let untyped_method_matches = if incoming && filters.include_untyped_method_matches {
+            Some(self.collect_untyped_method_matches(&seed, &emitted_ids, filters)?)
+        } else {
+            None
+        };
+        let hint = if incoming && seed.node_type == NodeType::Module && neighbors.is_empty() {
+            Some(format!(
+                "No direct callers found for module '{}'. Try: rgctl relations {} --edge uses --direction in",
+                seed.name, seed.name
+            ))
+        } else {
+            None
+        };
         let total = neighbors.len();
         let limit = filters.limit.unwrap_or(total);
         if neighbors.len() > limit {
@@ -1169,6 +1613,233 @@ impl<'a> StructuredQuery<'a> {
             } else {
                 "callees".into()
             },
+            untyped_method_matches,
+            hint,
+        })
+    }
+
+    /// Opt-in conservative audit: collect incoming callers targeting sibling/stub functions
+    /// sharing `seed.name` (plus incoming `References` to `seed`) not already in `already_emitted`.
+    fn collect_untyped_method_matches(
+        &self,
+        seed: &Node,
+        already_emitted: &HashSet<Uuid>,
+        filters: &QueryFilters,
+    ) -> Result<Vec<EntityRow>> {
+        let mut extra_ids: Vec<Uuid> = Vec::new();
+        let mut seen: HashSet<Uuid> = already_emitted.clone();
+        let need_cold = Self::filters_need_cold_ext(filters);
+        let same_name = self.lookup_name_candidates(&seed.name, true, false)?;
+        let sibling_ids: Vec<Uuid> = same_name
+            .into_iter()
+            .filter(|n| n.node_type == NodeType::Function && n.id != seed.id)
+            .map(|n| n.id)
+            .collect();
+
+        if let Some((col, csr)) = self
+            .store
+            .columnar()
+            .and_then(|c| c.csr().map(|csr| (c, csr)))
+        {
+            if let Some(seed_idx) = col.find_node_index(seed.id) {
+                for &v in csr.in_neighbors_of_type(seed_idx as u32, EdgeType::References) {
+                    let id = col.node_id_at(v as usize)?;
+                    if seen.insert(id) {
+                        extra_ids.push(id);
+                    }
+                }
+            }
+            for sib_id in sibling_ids {
+                if let Some(sib_idx) = col.find_node_index(sib_id) {
+                    for &v in csr.in_neighbors_of_type(sib_idx as u32, EdgeType::Calls) {
+                        let id = col.node_id_at(v as usize)?;
+                        if seen.insert(id) {
+                            extra_ids.push(id);
+                        }
+                    }
+                }
+            }
+        } else {
+            let calls_adj = self.build_typed_adjacency(EdgeType::Calls)?;
+            for sib_id in sibling_ids {
+                if let Some(callers) = calls_adj.incoming.get(&sib_id) {
+                    for &id in callers {
+                        if seen.insert(id) {
+                            extra_ids.push(id);
+                        }
+                    }
+                }
+            }
+            let refs_adj = self.build_typed_adjacency(EdgeType::References)?;
+            if let Some(refers) = refs_adj.incoming.get(&seed.id) {
+                for &id in refers {
+                    if seen.insert(id) {
+                        extra_ids.push(id);
+                    }
+                }
+            }
+        }
+
+        let mut rows = Vec::new();
+        for id in extra_ids {
+            let Some(n) = self.load_node_by_id(id, need_cold)? else {
+                continue;
+            };
+            if let Some(prefix) = filters.scope.as_deref() {
+                let keep = match filters.scope_mode {
+                    ScopeMode::Inside => node_in_scope(&n, prefix),
+                    ScopeMode::Outside => !node_in_scope(&n, prefix),
+                    ScopeMode::Crossing => node_in_scope(&n, prefix) != node_in_scope(seed, prefix),
+                };
+                if !keep {
+                    continue;
+                }
+            }
+            rows.push(Self::project(&n));
+        }
+        rows.sort_by(|a, b| {
+            (&a.file, &a.line, &a.name, &a.id).cmp(&(&b.file, &b.line, &b.name, &b.id))
+        });
+        if let Some(limit) = filters.limit
+            && rows.len() > limit
+        {
+            rows.truncate(limit);
+        }
+        Ok(rows)
+    }
+
+    /// First-class incoming references/usages query (`rgctl refs <SYMBOL>`).
+    ///
+    /// Queries columnar CSR incoming edges (`References`, `Uses`, `Instantiates`, `Implements`,
+    /// `Extends`, `AnnotatedWith`, `Injects`, and optionally `Calls`) in deterministic sorted order.
+    pub fn refs(
+        &self,
+        symbol: &str,
+        edge_filter: RefsEdgeFilter,
+        filters: &QueryFilters,
+    ) -> Result<RefsResult> {
+        let seed = self.resolve_symbol_inner(symbol, filters, true)?;
+        let edge_types: &[EdgeType] = match edge_filter {
+            RefsEdgeFilter::Default => {
+                if seed.node_type == NodeType::Function {
+                    &[
+                        EdgeType::References,
+                        EdgeType::Uses,
+                        EdgeType::Instantiates,
+                        EdgeType::AnnotatedWith,
+                        EdgeType::Injects,
+                        EdgeType::Calls,
+                    ]
+                } else {
+                    &[
+                        EdgeType::References,
+                        EdgeType::Uses,
+                        EdgeType::Instantiates,
+                        EdgeType::Implements,
+                        EdgeType::Extends,
+                        EdgeType::AnnotatedWith,
+                        EdgeType::Injects,
+                    ]
+                }
+            }
+            RefsEdgeFilter::References => &[EdgeType::References],
+            RefsEdgeFilter::Uses => &[EdgeType::Uses],
+            RefsEdgeFilter::Imports => &[EdgeType::Uses, EdgeType::References],
+            RefsEdgeFilter::Calls => &[EdgeType::Calls],
+            RefsEdgeFilter::All => &[
+                EdgeType::References,
+                EdgeType::Uses,
+                EdgeType::Instantiates,
+                EdgeType::Implements,
+                EdgeType::Extends,
+                EdgeType::AnnotatedWith,
+                EdgeType::Injects,
+                EdgeType::Calls,
+            ],
+        };
+
+        let mut pairs: Vec<(Uuid, EdgeType)> = Vec::new();
+        let mut seen: FxHashSet<(Uuid, EdgeType)> = FxHashSet::default();
+
+        if let Some((col, csr)) = self
+            .store
+            .columnar()
+            .and_then(|c| c.csr().map(|csr| (c, csr)))
+        {
+            if let Some(seed_idx) = col.find_node_index(seed.id) {
+                for &et in edge_types {
+                    for &src_u32 in csr.in_neighbors_of_type(seed_idx as u32, et) {
+                        let src_id = col.node_id_at(src_u32 as usize)?;
+                        if seen.insert((src_id, et)) {
+                            pairs.push((src_id, et));
+                        }
+                    }
+                }
+            }
+        } else {
+            self.store.for_each_edge(|from, to, et| {
+                if to == seed.id && edge_types.contains(&et) && seen.insert((from, et)) {
+                    pairs.push((from, et));
+                }
+                Ok(())
+            })?;
+        }
+
+        let need_cold = Self::filters_need_cold_ext(filters);
+        let mut references: Vec<ReferenceRow> = Vec::with_capacity(pairs.len());
+        for (src_id, et) in pairs {
+            let Some(n) = self.load_node_by_id(src_id, need_cold)? else {
+                continue;
+            };
+            if edge_filter == RefsEdgeFilter::Imports && n.node_type != NodeType::Import {
+                continue;
+            }
+            if let Some(prefix) = filters.scope.as_deref() {
+                let keep = match filters.scope_mode {
+                    ScopeMode::Inside => node_in_scope(&n, prefix),
+                    ScopeMode::Outside => !node_in_scope(&n, prefix),
+                    ScopeMode::Crossing => {
+                        node_in_scope(&n, prefix) != node_in_scope(&seed, prefix)
+                    }
+                };
+                if !keep {
+                    continue;
+                }
+            }
+            let row = Self::project(&n);
+            let file = row.file.clone();
+            let line = row.line;
+            references.push(ReferenceRow {
+                node: row,
+                edge: edge_type_cli(et),
+                file,
+                line,
+            });
+        }
+
+        references.sort_by(|a, b| {
+            (&a.file, &a.line, &a.node.name, &a.edge, &a.node.id).cmp(&(
+                &b.file,
+                &b.line,
+                &b.node.name,
+                &b.edge,
+                &b.node.id,
+            ))
+        });
+
+        let total = references.len();
+        if let Some(limit) = filters.limit
+            && references.len() > limit
+        {
+            references.truncate(limit);
+        }
+
+        Ok(RefsResult {
+            schema_version: STRUCTURED_QUERY_SCHEMA_VERSION,
+            target: Self::project(&seed),
+            returned: references.len(),
+            total,
+            references,
         })
     }
 
@@ -1198,10 +1869,173 @@ impl<'a> StructuredQuery<'a> {
         to_type: Option<NodeType>,
         filters: &QueryFilters,
     ) -> Result<RelationsResult> {
-        // Aggregate duplicate stored edges into distinct (source,target) with occurrences.
-        let mut agg: HashMap<(Uuid, Uuid), EdgeRow> = HashMap::new();
-        self.store.for_each_edge(|from, to, et| {
+        let scope_want = filters.scope.as_deref().map(normalize_scope_want);
+        if let Some(col) = self.store.columnar() {
+            if let Some(group_by) = filters.group_by {
+                return self.relations_seedless_grouped_columnar(
+                    col,
+                    edge,
+                    direction,
+                    from_type,
+                    to_type,
+                    scope_want.as_deref(),
+                    filters,
+                    group_by,
+                );
+            }
+            // Columnar hot-only path (P8): filter types/scope on hot `NodeRow` + string slices
+            // before materializing any `Node` or `EntityRow`, never touching cold `NodeExtension`
+            // except for legacy snapshots missing `DependsOn` pad bits.
+            let mut agg: FxHashMap<(Uuid, Uuid), EdgeRow> = FxHashMap::default();
+            let load_hot = |idx: usize| -> Result<Node> {
+                let mut n = col.materialize_node_hot_at(idx)?;
+                if let Some(qn) = col.node_qualified_name_str(idx)? {
+                    n.qualified_name = Some(SharedStr::from(qn.to_string()));
+                }
+                Ok(n)
+            };
+            self.store.for_each_edge_with_pad(|from, to, et, pad| {
+                if et != edge {
+                    return Ok(());
+                }
+                let scope_bits = if et == EdgeType::DependsOn {
+                    pad[4] & 0xF0
+                } else {
+                    0
+                };
+                if let Some(want) = filters.dep_scope
+                    && et == EdgeType::DependsOn
+                    && scope_bits != 0
+                    && (scope_bits & want.bit()) == 0
+                {
+                    return Ok(());
+                }
+                let key = match direction {
+                    RelationDirection::In => (to, from),
+                    RelationDirection::Out | RelationDirection::Both => (from, to),
+                };
+                if let Some(row) = agg.get_mut(&key) {
+                    row.occurrences = row.occurrences.saturating_add(1);
+                    return Ok(());
+                }
+                let Some(src_idx) = col.find_node_index(from) else {
+                    return Ok(());
+                };
+                let Some(dst_idx) = col.find_node_index(to) else {
+                    return Ok(());
+                };
+                if let Some(ft) = from_type
+                    && col.node_type_at(src_idx)? != ft
+                {
+                    return Ok(());
+                }
+                if let Some(tt) = to_type
+                    && col.node_type_at(dst_idx)? != tt
+                {
+                    return Ok(());
+                }
+                if let Some(want) = scope_want.as_deref() {
+                    let s_in = scope_matches_hot(
+                        col.node_qualified_name_str(src_idx)?,
+                        col.node_file_path_str(src_idx)?,
+                        want,
+                    );
+                    let keep = match filters.scope_mode {
+                        ScopeMode::Inside => s_in,
+                        ScopeMode::Outside => !s_in,
+                        ScopeMode::Crossing => {
+                            let d_in = scope_matches_hot(
+                                col.node_qualified_name_str(dst_idx)?,
+                                col.node_file_path_str(dst_idx)?,
+                                want,
+                            );
+                            s_in != d_in
+                        }
+                    };
+                    if !keep {
+                        return Ok(());
+                    }
+                }
+                if let Some(want) = filters.dep_scope
+                    && et == EdgeType::DependsOn
+                    && scope_bits == 0
+                {
+                    let dst_cold = col.materialize_node_at(dst_idx)?;
+                    let prop_bits = dst_cold
+                        .get_property("scope")
+                        .map(crate::columnar_snapshot::dep_scope_bits_from_str)
+                        .unwrap_or(0);
+                    if (prop_bits & want.bit()) == 0 {
+                        return Ok(());
+                    }
+                }
+                let src = load_hot(src_idx)?;
+                let dst = load_hot(dst_idx)?;
+                let dep_scope = if et == EdgeType::DependsOn {
+                    crate::columnar_snapshot::dep_scope_str_from_bits(scope_bits)
+                } else {
+                    None
+                };
+                let (source, target, dir_label) = match direction {
+                    RelationDirection::In => (Self::project(&dst), Self::project(&src), "in"),
+                    RelationDirection::Out | RelationDirection::Both => {
+                        (Self::project(&src), Self::project(&dst), "out")
+                    }
+                };
+                agg.insert(
+                    key,
+                    EdgeRow {
+                        source,
+                        edge: edge_type_cli(edge),
+                        direction: dir_label.into(),
+                        target,
+                        hops: Some(1),
+                        occurrences: 1,
+                        dep_scope,
+                    },
+                );
+                Ok(())
+            })?;
+            let total = agg.len();
+            let mut edges: Vec<EdgeRow> = agg.into_values().collect();
+            let limit = filters.limit.unwrap_or(usize::MAX);
+            edges.sort_by(|a, b| {
+                (&a.source.name, &a.target.name, &a.source.id, &a.target.id).cmp(&(
+                    &b.source.name,
+                    &b.target.name,
+                    &b.source.id,
+                    &b.target.id,
+                ))
+            });
+            edges.truncate(limit);
+            return Ok(RelationsResult {
+                schema_version: STRUCTURED_QUERY_SCHEMA_VERSION,
+                target: None,
+                returned: edges.len(),
+                total,
+                edges,
+                group_by: None,
+                groups: None,
+                cycles: None,
+            });
+        }
+
+        // Legacy non-columnar fallback: aggregate distinct (source,target) with occurrences.
+        let mut agg: FxHashMap<(Uuid, Uuid), EdgeRow> = FxHashMap::default();
+        self.store.for_each_edge_with_pad(|from, to, et, pad| {
             if et != edge {
+                return Ok(());
+            }
+            let scope_bits = if et == EdgeType::DependsOn {
+                pad[4] & 0xF0
+            } else {
+                0
+            };
+            if let Some(want) = filters.dep_scope
+                && et == EdgeType::DependsOn
+                && scope_bits != 0
+                && (scope_bits & want.bit()) == 0
+            {
                 return Ok(());
             }
             let Some(src) = self.store.get_node(from)? else {
@@ -1220,9 +2054,26 @@ impl<'a> StructuredQuery<'a> {
             {
                 return Ok(());
             }
+            if let Some(want) = filters.dep_scope
+                && et == EdgeType::DependsOn
+                && scope_bits == 0
+            {
+                let prop_bits = dst
+                    .get_property("scope")
+                    .map(crate::columnar_snapshot::dep_scope_bits_from_str)
+                    .unwrap_or(0);
+                if (prop_bits & want.bit()) == 0 {
+                    return Ok(());
+                }
+            }
             if !Self::edge_scope_ok(&src, &dst, filters.scope.as_deref(), filters.scope_mode) {
                 return Ok(());
             }
+            let dep_scope = if et == EdgeType::DependsOn {
+                crate::columnar_snapshot::dep_scope_str_from_bits(scope_bits)
+            } else {
+                None
+            };
             let (source, target, dir_label, key) = match direction {
                 RelationDirection::In => {
                     (Self::project(&dst), Self::project(&src), "in", (to, from))
@@ -1240,12 +2091,21 @@ impl<'a> StructuredQuery<'a> {
                     target,
                     hops: Some(1),
                     occurrences: 1,
+                    dep_scope,
                 });
             Ok(())
         })?;
         let total = agg.len();
-        let limit = filters.limit.unwrap_or(usize::MAX);
         let mut edges: Vec<EdgeRow> = agg.into_values().collect();
+        if let Some(group_by) = filters.group_by {
+            return Ok(build_grouped_relations_result(
+                None,
+                edges,
+                group_by,
+                filters.limit,
+            ));
+        }
+        let limit = filters.limit.unwrap_or(usize::MAX);
         // Stable order for agents / goldens: source name, then target name.
         edges.sort_by(|a, b| {
             (&a.source.name, &a.target.name, &a.source.id, &a.target.id).cmp(&(
@@ -1262,7 +2122,142 @@ impl<'a> StructuredQuery<'a> {
             returned: edges.len(),
             total,
             edges,
+            group_by: None,
+            groups: None,
+            cycles: None,
         })
+    }
+
+    /// Zero-`EntityRow` hot-column streaming aggregation for `relations --group-by file|module|dir`.
+    #[allow(clippy::too_many_arguments)]
+    fn relations_seedless_grouped_columnar(
+        &self,
+        col: &crate::columnar_snapshot::ColumnarGraphMmap,
+        edge: EdgeType,
+        direction: RelationDirection,
+        from_type: Option<NodeType>,
+        to_type: Option<NodeType>,
+        scope_want: Option<&str>,
+        filters: &QueryFilters,
+        group_by: RelationGroupBy,
+    ) -> Result<RelationsResult> {
+        let mut common_prefix = CommonAbsPrefix::default();
+        for idx in 0..col.node_count() {
+            if col.node_type_at(idx)? == NodeType::File
+                && let Some(fp) = col.node_file_path_str(idx)?
+            {
+                common_prefix.observe(fp);
+            }
+        }
+        if common_prefix.prefix.is_none() {
+            for idx in 0..col.node_count() {
+                if let Some(fp) = col
+                    .node_file_path_str(idx)?
+                    .filter(|s| !s.is_empty() && *s != "<external>")
+                {
+                    common_prefix.observe(fp);
+                }
+            }
+        }
+        let common_root = common_prefix.finish();
+
+        // Track distinct `(src_idx, dst_idx)` symbol pairs with compact 8-byte keys so
+        // `count` matches ungrouped distinct edges while `occurrences` sums raw occurrences.
+        let mut seen_pairs: FxHashSet<(u32, u32)> = FxHashSet::default();
+        let mut agg: FxHashMap<(String, String), (usize, usize)> = FxHashMap::default();
+
+        self.store.for_each_edge_with_pad(|from, to, et, pad| {
+            if et != edge {
+                return Ok(());
+            }
+            let scope_bits = if et == EdgeType::DependsOn {
+                pad[4] & 0xF0
+            } else {
+                0
+            };
+            if let Some(want) = filters.dep_scope
+                && et == EdgeType::DependsOn
+                && scope_bits != 0
+                && (scope_bits & want.bit()) == 0
+            {
+                return Ok(());
+            }
+            let Some(src_idx) = col.find_node_index(from) else {
+                return Ok(());
+            };
+            let Some(dst_idx) = col.find_node_index(to) else {
+                return Ok(());
+            };
+            if let Some(ft) = from_type
+                && col.node_type_at(src_idx)? != ft
+            {
+                return Ok(());
+            }
+            if let Some(tt) = to_type
+                && col.node_type_at(dst_idx)? != tt
+            {
+                return Ok(());
+            }
+            let src_fp = col.node_file_path_str(src_idx)?;
+            let dst_fp = col.node_file_path_str(dst_idx)?;
+            if let Some(want) = scope_want {
+                let s_in = scope_matches_hot(col.node_qualified_name_str(src_idx)?, src_fp, want);
+                let keep = match filters.scope_mode {
+                    ScopeMode::Inside => s_in,
+                    ScopeMode::Outside => !s_in,
+                    ScopeMode::Crossing => {
+                        let d_in =
+                            scope_matches_hot(col.node_qualified_name_str(dst_idx)?, dst_fp, want);
+                        s_in != d_in
+                    }
+                };
+                if !keep {
+                    return Ok(());
+                }
+            }
+            if let Some(want) = filters.dep_scope
+                && et == EdgeType::DependsOn
+                && scope_bits == 0
+            {
+                let dst_cold = col.materialize_node_at(dst_idx)?;
+                let prop_bits = dst_cold
+                    .get_property("scope")
+                    .map(crate::columnar_snapshot::dep_scope_bits_from_str)
+                    .unwrap_or(0);
+                if (prop_bits & want.bit()) == 0 {
+                    return Ok(());
+                }
+            }
+            let (raw_src, raw_dst, pair_key) = match direction {
+                RelationDirection::In => (dst_fp, src_fp, (dst_idx as u32, src_idx as u32)),
+                RelationDirection::Out | RelationDirection::Both => {
+                    (src_fp, dst_fp, (src_idx as u32, dst_idx as u32))
+                }
+            };
+            let Some(src_b) = file_group_bucket(raw_src, group_by, common_root.as_deref()) else {
+                return Ok(());
+            };
+            let Some(dst_b) = file_group_bucket(raw_dst, group_by, common_root.as_deref()) else {
+                return Ok(());
+            };
+            if src_b == dst_b {
+                return Ok(());
+            }
+            let is_new_pair = seen_pairs.insert(pair_key);
+            let entry = agg.entry((src_b, dst_b)).or_insert((0, 0));
+            if is_new_pair {
+                entry.0 += 1;
+            }
+            entry.1 = entry.1.saturating_add(1);
+            Ok(())
+        })?;
+
+        Ok(finalize_grouped_relations(
+            None,
+            agg,
+            group_by,
+            filters.limit,
+        ))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1278,6 +2273,56 @@ impl<'a> StructuredQuery<'a> {
     ) -> Result<RelationsResult> {
         let seed = self.resolve_symbol(symbol, filters)?;
         let depth = depth.max(1);
+        let dep_scope_map: Option<FxHashMap<(Uuid, Uuid), u8>> =
+            if edge == EdgeType::DependsOn && filters.dep_scope.is_some() {
+                let mut m = FxHashMap::default();
+                self.store.for_each_edge_with_pad(|from, to, et, pad| {
+                    if et == EdgeType::DependsOn {
+                        let bits = pad[4] & 0xF0;
+                        if bits != 0 {
+                            *m.entry((from, to)).or_insert(0) |= bits;
+                        }
+                    }
+                    Ok(())
+                })?;
+                Some(m)
+            } else {
+                None
+            };
+        let dep_scope_ok =
+            |src_id: Uuid, dst_id: Uuid, dst_node: &Node| -> (bool, Option<String>) {
+                let bits = dep_scope_map
+                    .as_ref()
+                    .and_then(|m| m.get(&(src_id, dst_id)).copied())
+                    .unwrap_or(0);
+                if let Some(want) = filters.dep_scope
+                    && edge == EdgeType::DependsOn
+                {
+                    let effective = if bits != 0 {
+                        bits
+                    } else {
+                        dst_node
+                            .get_property("scope")
+                            .map(crate::columnar_snapshot::dep_scope_bits_from_str)
+                            .unwrap_or(0)
+                    };
+                    if (effective & want.bit()) == 0 {
+                        return (false, None);
+                    }
+                    return (
+                        true,
+                        crate::columnar_snapshot::dep_scope_str_from_bits(effective),
+                    );
+                }
+                (
+                    true,
+                    if edge == EdgeType::DependsOn {
+                        crate::columnar_snapshot::dep_scope_str_from_bits(bits)
+                    } else {
+                        None
+                    },
+                )
+            };
         let mut agg: HashMap<(Uuid, Uuid, bool), EdgeRow> = HashMap::new();
 
         if let Some((col, csr)) = self
@@ -1339,6 +2384,10 @@ impl<'a> StructuredQuery<'a> {
                             ) {
                                 continue;
                             }
+                            let (scope_ok, dep_scope) = dep_scope_ok(src.id, dst.id, &dst);
+                            if !scope_ok {
+                                continue;
+                            }
                             let key = (src.id, dst.id, incoming);
                             agg.entry(key)
                                 .and_modify(|row| {
@@ -1356,6 +2405,7 @@ impl<'a> StructuredQuery<'a> {
                                     target: Self::project(&dst),
                                     hops: Some(hop),
                                     occurrences: 1,
+                                    dep_scope,
                                 });
                             if seen.insert(v) && hop < depth {
                                 q.push_back((v, hop));
@@ -1416,6 +2466,10 @@ impl<'a> StructuredQuery<'a> {
                             ) {
                                 continue;
                             }
+                            let (scope_ok, dep_scope) = dep_scope_ok(src_id, dst_id, &dst);
+                            if !scope_ok {
+                                continue;
+                            }
                             let key = (src_id, dst_id, incoming);
                             agg.entry(key)
                                 .and_modify(|row| {
@@ -1434,6 +2488,7 @@ impl<'a> StructuredQuery<'a> {
                                     target: Self::project(&dst),
                                     hops: Some(hop),
                                     occurrences: 1,
+                                    dep_scope,
                                 });
                             if seen.insert(nid) && hop < depth {
                                 q.push_back((nid, hop));
@@ -1454,8 +2509,16 @@ impl<'a> StructuredQuery<'a> {
         }
 
         let total = agg.len();
-        let limit = filters.limit.unwrap_or(usize::MAX);
         let mut rows: Vec<EdgeRow> = agg.into_values().collect();
+        if let Some(group_by) = filters.group_by {
+            return Ok(build_grouped_relations_result(
+                Some(Self::project(&seed)),
+                rows,
+                group_by,
+                filters.limit,
+            ));
+        }
+        let limit = filters.limit.unwrap_or(usize::MAX);
         rows.sort_by(|a, b| {
             (&a.source.name, &a.target.name, &a.source.id, &a.target.id).cmp(&(
                 &b.source.name,
@@ -1472,6 +2535,9 @@ impl<'a> StructuredQuery<'a> {
             returned: rows.len(),
             total,
             edges: rows,
+            group_by: None,
+            groups: None,
+            cycles: None,
         })
     }
 
@@ -1486,20 +2552,12 @@ impl<'a> StructuredQuery<'a> {
                 }
                 let mut counts: Vec<InventoryCount> = ALL_NODE_TYPES
                     .iter()
-                    .map(|t| InventoryCount {
-                        key: node_type_cli(*t),
-                        count: *map.get(t).unwrap_or(&0),
-                        occurrences: None,
-                    })
+                    .map(|t| InventoryCount::simple(node_type_cli(*t), *map.get(t).unwrap_or(&0)))
                     .collect();
                 // Include any unexpected types not in ALL_NODE_TYPES.
                 for (t, c) in map {
                     if !ALL_NODE_TYPES.contains(&t) {
-                        counts.push(InventoryCount {
-                            key: node_type_cli(t),
-                            count: c,
-                            occurrences: None,
-                        });
+                        counts.push(InventoryCount::simple(node_type_cli(t), c));
                     }
                 }
                 Ok(InventoryResult {
@@ -1520,11 +2578,7 @@ impl<'a> StructuredQuery<'a> {
                         .iter()
                         .map(|t| {
                             let c = hist[edge_type_to_u8(*t) as usize];
-                            InventoryCount {
-                                key: edge_type_cli(*t),
-                                count: c,
-                                occurrences: Some(c),
-                            }
+                            InventoryCount::with_occurrences(edge_type_cli(*t), c, c)
                         })
                         .collect();
                     return Ok(InventoryResult {
@@ -1569,11 +2623,7 @@ impl<'a> StructuredQuery<'a> {
                     .map(|t| {
                         let occ = *occurrences.get(t).unwrap_or(&0);
                         let dist = distinct.get(t).map(|s| s.len()).unwrap_or(0);
-                        InventoryCount {
-                            key: edge_type_cli(*t),
-                            count: dist,
-                            occurrences: Some(occ),
-                        }
+                        InventoryCount::with_occurrences(edge_type_cli(*t), dist, occ)
                     })
                     .collect();
                 Ok(InventoryResult {
@@ -1602,11 +2652,7 @@ impl<'a> StructuredQuery<'a> {
                 }
                 let mut counts: Vec<_> = map
                     .into_iter()
-                    .map(|(key, count)| InventoryCount {
-                        key,
-                        count,
-                        occurrences: None,
-                    })
+                    .map(|(key, count)| InventoryCount::simple(key, count))
                     .collect();
                 counts.sort_by(|a, b| a.key.cmp(&b.key));
                 Ok(InventoryResult {
@@ -1623,11 +2669,7 @@ impl<'a> StructuredQuery<'a> {
                 }
                 let mut counts: Vec<_> = map
                     .into_iter()
-                    .map(|(key, count)| InventoryCount {
-                        key,
-                        count,
-                        occurrences: None,
-                    })
+                    .map(|(key, count)| InventoryCount::simple(key, count))
                     .collect();
                 counts.sort_by(|a, b| a.key.cmp(&b.key));
                 Ok(InventoryResult {
@@ -1654,11 +2696,7 @@ impl<'a> StructuredQuery<'a> {
                 }
                 let mut counts: Vec<_> = map
                     .into_iter()
-                    .map(|(key, count)| InventoryCount {
-                        key,
-                        count,
-                        occurrences: None,
-                    })
+                    .map(|(key, count)| InventoryCount::simple(key, count))
                     .collect();
                 counts.sort_by(|a, b| a.key.cmp(&b.key));
                 Ok(InventoryResult {
@@ -1732,11 +2770,7 @@ impl<'a> StructuredQuery<'a> {
                 }
                 let mut counts: Vec<_> = map
                     .into_iter()
-                    .map(|(key, count)| InventoryCount {
-                        key,
-                        count,
-                        occurrences: None,
-                    })
+                    .map(|(key, count)| InventoryCount::simple(key, count))
                     .collect();
                 counts.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.key.cmp(&b.key)));
                 Ok(InventoryResult {
@@ -1745,7 +2779,78 @@ impl<'a> StructuredQuery<'a> {
                     counts,
                 })
             }
+            InventoryBy::Crate | InventoryBy::Dir => self.inventory_loc_rollup(by, filters),
         }
+    }
+
+    /// Hot-column per-crate or per-directory production vs test LOC rollup over `NodeType::File` nodes.
+    fn inventory_loc_rollup(
+        &self,
+        by: InventoryBy,
+        filters: &QueryFilters,
+    ) -> Result<InventoryResult> {
+        let mut file_rows: Vec<(String, usize)> = Vec::new();
+        for n in self.collect_nodes_hot_scan(Some(NodeType::File), filters)? {
+            let Some(fp) = n
+                .file_path
+                .as_deref()
+                .filter(|s| !s.is_empty() && *s != "<external>")
+            else {
+                continue;
+            };
+            let loc = n.end_line.unwrap_or(0);
+            file_rows.push((fp.to_string(), loc));
+        }
+
+        let common_root = infer_common_abs_prefix(file_rows.iter().map(|(p, _)| p.as_str()));
+        // (files, total_loc, prod_loc, test_loc)
+        let mut buckets: FxHashMap<String, (usize, usize, usize, usize)> = FxHashMap::default();
+        for (raw_fp, loc) in file_rows {
+            let rel = repo_relative_path(&raw_fp, common_root.as_deref());
+            let key = match by {
+                InventoryBy::Crate => crate_bucket_key(&rel),
+                InventoryBy::Dir => dir_bucket_key(&rel),
+                _ => unreachable!(),
+            };
+            let is_test = is_test_file_path(&rel);
+            let entry = buckets.entry(key).or_insert((0, 0, 0, 0));
+            entry.0 += 1;
+            entry.1 += loc;
+            if is_test {
+                entry.3 += loc;
+            } else {
+                entry.2 += loc;
+            }
+        }
+
+        let mut counts: Vec<InventoryCount> = buckets
+            .into_iter()
+            .map(|(key, (files, loc, prod_loc, test_loc))| InventoryCount {
+                key,
+                count: files,
+                occurrences: None,
+                files: Some(files),
+                loc: Some(loc),
+                prod_loc: Some(prod_loc),
+                test_loc: Some(test_loc),
+            })
+            .collect();
+        counts.sort_by(|a, b| {
+            b.loc
+                .unwrap_or(0)
+                .cmp(&a.loc.unwrap_or(0))
+                .then_with(|| a.key.cmp(&b.key))
+        });
+
+        Ok(InventoryResult {
+            schema_version: STRUCTURED_QUERY_SCHEMA_VERSION,
+            by: match by {
+                InventoryBy::Crate => "crate".into(),
+                InventoryBy::Dir => "dir".into(),
+                _ => unreachable!(),
+            },
+            counts,
+        })
     }
 
     fn build_typed_adjacency(&self, edge: EdgeType) -> Result<TypedAdj> {
@@ -1808,6 +2913,10 @@ pub enum InventoryBy {
     Community,
     /// Import package prefix (first N dotted segments; observed only)
     ImportPrefix,
+    /// Workspace crate / package production vs test LOC rollup
+    Crate,
+    /// Repo-relative directory production vs test LOC rollup
+    Dir,
 }
 
 impl InventoryBy {
@@ -1820,8 +2929,10 @@ impl InventoryBy {
             "file" => Ok(Self::File),
             "community" => Ok(Self::Community),
             "import-prefix" | "importprefix" | "import_prefix" => Ok(Self::ImportPrefix),
+            "crate" | "crates" | "package" | "packages" => Ok(Self::Crate),
+            "dir" | "dirs" | "directory" => Ok(Self::Dir),
             other => Err(Error::InvalidQuery(format!(
-                "unknown inventory --by '{other}' (expected type|edge|lang|file|community|import-prefix)"
+                "unknown inventory --by '{other}' (expected type|edge|lang|file|community|import-prefix|crate|dir)"
             ))),
         }
     }
@@ -1884,25 +2995,125 @@ pub fn normalize_scope_key(s: &str) -> String {
         .collect()
 }
 
-/// True when node's FQN or (if missing) file_path matches the scope prefix.
-///
-/// Go/TS often leave `qualified_name` unset on types; package identity lives in `file_path`.
-fn node_in_scope(node: &Node, scope_prefix: &str) -> bool {
-    let want = normalize_scope_key(scope_prefix);
+/// Normalize a user-supplied scope prefix (strip leading `./` and trailing `/`).
+fn normalize_scope_want(scope_prefix: &str) -> String {
+    let trimmed = scope_prefix.trim();
+    let trimmed = trimmed.strip_prefix("./").unwrap_or(trimmed);
+    let norm = normalize_scope_key(trimmed);
+    norm.trim_end_matches('/').to_string()
+}
+
+/// Shared hot-column scope predicate: matches when either `qualified_name` starts with `want`
+/// or `file_path` contains `want` as a normalized path segment.
+fn scope_matches_hot(qn: Option<&str>, file_path: Option<&str>, want: &str) -> bool {
     if want.is_empty() {
         return true;
     }
-    if let Some(qn) = node.qualified_name.as_deref().filter(|s| !s.is_empty()) {
+    if let Some(qn) = qn.filter(|s| !s.is_empty()) {
         let hay = normalize_scope_key(qn);
-        return hay.starts_with(&want);
+        if hay.starts_with(want) {
+            return true;
+        }
     }
-    // Fallback when qualified_name is absent (common for Go/TS types).
-    let path = node.file_path.as_deref().unwrap_or("");
-    if path.is_empty() {
+    let Some(path) = file_path.filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let hay = normalize_scope_key(path);
+    path_contains_scope_segment(&hay, want)
+}
+
+/// True when node's FQN or file_path matches the scope prefix.
+fn node_in_scope(node: &Node, scope_prefix: &str) -> bool {
+    let want = normalize_scope_want(scope_prefix);
+    scope_matches_hot(
+        node.qualified_name.as_deref(),
+        node.file_path.as_deref(),
+        &want,
+    )
+}
+
+/// Match `file_path` against `--file` glob, repo-relative segment suffix, or basename glob.
+fn file_path_matches_glob(path: &str, raw: &str) -> bool {
+    let pat = normalize_file_glob(raw);
+    if glob_match(&pat, path) {
+        return true;
+    }
+    let norm_raw = raw.replace('\\', "/");
+    let norm_raw = norm_raw.trim_start_matches("./");
+    if norm_raw.contains('/') && !is_glob_pattern(norm_raw) {
+        let norm_path = path.replace('\\', "/");
+        if norm_path == norm_raw
+            || norm_path
+                .strip_suffix(norm_raw)
+                .is_some_and(|prefix| prefix.ends_with('/'))
+        {
+            return true;
+        }
+    }
+    if !raw.contains('/') && !raw.contains('\\') {
+        let base = path.rsplit(['/', '\\']).next().unwrap_or(path);
+        return glob_match(&pat, base) || glob_match(raw, base);
+    }
+    false
+}
+
+/// Match an `Import` node's hot-column `name` / `qualified_name` against a query pattern.
+fn import_target_matches(name: &str, qn: Option<&str>, pat: &str, exact: bool) -> bool {
+    if exact {
+        return name == pat || qn.is_some_and(|q| q == pat);
+    }
+    if is_glob_pattern(pat) {
+        return glob_match(pat, name) || qn.is_some_and(|q| glob_match(pat, q));
+    }
+    if name == pat || qn.is_some_and(|q| q == pat) {
+        return true;
+    }
+    if let Some(q) = qn
+        && matches_import_namespace_prefix(q, pat)
+    {
+        return true;
+    }
+    matches_import_namespace_prefix(name, pat)
+}
+
+fn matches_import_namespace_prefix(raw: &str, pat: &str) -> bool {
+    if pat.is_empty() {
         return false;
     }
-    let hay = normalize_scope_key(path);
-    path_contains_scope_segment(&hay, &want)
+    let mut s = raw.trim();
+    if let Some(rest) = s.strip_prefix("global ") {
+        s = rest.trim();
+    }
+    for kw in [
+        "import static ",
+        "import ",
+        "use ",
+        "using ",
+        "from ",
+        "require_relative ",
+        "require ",
+        "#include ",
+    ] {
+        if let Some(rest) = s.strip_prefix(kw) {
+            s = rest.trim();
+            break;
+        }
+    }
+    s = s.trim_matches(|c| matches!(c, '"' | '\'' | '<' | '>' | ';'));
+    if s == pat {
+        return true;
+    }
+    if let Some(rest) = s.strip_prefix(pat)
+        && (rest.starts_with("::")
+            || rest.starts_with('.')
+            || rest.starts_with('/')
+            || rest.starts_with('\\')
+            || rest.starts_with(':')
+            || rest.starts_with(' '))
+    {
+        return true;
+    }
+    false
 }
 
 /// Match `want` as a path segment / prefix inside a normalized file path.
@@ -2221,6 +3432,309 @@ pub fn import_package_prefix(import_name: &str, depth: usize) -> String {
     }
     let take = depth.max(1).min(parts.len());
     parts[..take].join(sep)
+}
+
+/// Aggregate symbol-level relation rows into bucket-to-bucket counts and bidirectional cycle pairs.
+fn build_grouped_relations_result(
+    target: Option<EntityRow>,
+    edges: Vec<EdgeRow>,
+    group_by: RelationGroupBy,
+    limit: Option<usize>,
+) -> RelationsResult {
+    let common_root = infer_common_abs_prefix(
+        edges
+            .iter()
+            .flat_map(|e| [e.source.file.as_deref(), e.target.file.as_deref()])
+            .flatten(),
+    );
+    let mut agg: FxHashMap<(String, String), (usize, usize)> = FxHashMap::default();
+    for edge in &edges {
+        let Some(src_b) = file_group_bucket(
+            edge.source.file.as_deref(),
+            group_by,
+            common_root.as_deref(),
+        ) else {
+            continue;
+        };
+        let Some(dst_b) = file_group_bucket(
+            edge.target.file.as_deref(),
+            group_by,
+            common_root.as_deref(),
+        ) else {
+            continue;
+        };
+        if src_b == dst_b {
+            continue;
+        }
+        let entry = agg.entry((src_b, dst_b)).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 = entry.1.saturating_add(edge.occurrences);
+    }
+
+    finalize_grouped_relations(target, agg, group_by, limit)
+}
+
+fn finalize_grouped_relations(
+    target: Option<EntityRow>,
+    agg: FxHashMap<(String, String), (usize, usize)>,
+    group_by: RelationGroupBy,
+    limit: Option<usize>,
+) -> RelationsResult {
+    // Borrowed lookup map avoids cloning `(dst, src)` strings during bidirectional cycle detection.
+    let counts_by_ref: FxHashMap<(&str, &str), usize> = agg
+        .iter()
+        .map(|((s, d), &(count, _))| ((s.as_str(), d.as_str()), count))
+        .collect();
+    let mut cycles: Vec<GroupedCyclePair> = Vec::new();
+    for (&(src, dst), &a_to_b) in &counts_by_ref {
+        if src < dst
+            && let Some(&b_to_a) = counts_by_ref.get(&(dst, src))
+        {
+            cycles.push(GroupedCyclePair {
+                a: src.to_string(),
+                b: dst.to_string(),
+                a_to_b,
+                b_to_a,
+            });
+        }
+    }
+    drop(counts_by_ref);
+    cycles.sort_by(|x, y| {
+        x.a_to_b
+            .min(x.b_to_a)
+            .cmp(&y.a_to_b.min(y.b_to_a))
+            .then_with(|| (&x.a, &x.b).cmp(&(&y.a, &y.b)))
+    });
+
+    let mut groups: Vec<GroupedRelationRow> = agg
+        .into_iter()
+        .map(
+            |((source, target), (count, occurrences))| GroupedRelationRow {
+                source,
+                target,
+                count,
+                occurrences,
+            },
+        )
+        .collect();
+    groups.sort_by(|a, b| {
+        b.count
+            .cmp(&a.count)
+            .then_with(|| (&a.source, &a.target).cmp(&(&b.source, &b.target)))
+    });
+
+    let total = groups.len();
+    if let Some(lim) = limit
+        && groups.len() > lim
+    {
+        groups.truncate(lim);
+    }
+
+    RelationsResult {
+        schema_version: STRUCTURED_QUERY_SCHEMA_VERSION,
+        target,
+        edges: Vec::new(),
+        returned: groups.len(),
+        total,
+        group_by: Some(group_by.as_str().to_string()),
+        groups: Some(groups),
+        cycles: Some(cycles),
+    }
+}
+
+fn file_group_bucket(
+    file: Option<&str>,
+    group_by: RelationGroupBy,
+    common_root: Option<&str>,
+) -> Option<String> {
+    let raw_fp = file.filter(|s| !s.is_empty() && *s != "<external>")?;
+    let rel = repo_relative_path(raw_fp, common_root);
+    match group_by {
+        RelationGroupBy::File => Some(rel),
+        RelationGroupBy::Dir => Some(dir_bucket_key(&rel)),
+        RelationGroupBy::Module => Some(module_bucket_key(&rel)),
+    }
+}
+
+/// O(1)-memory incremental common absolute directory prefix calculator.
+#[derive(Default)]
+struct CommonAbsPrefix {
+    prefix: Option<String>,
+}
+
+impl CommonAbsPrefix {
+    fn observe(&mut self, raw: &str) {
+        let norm: Cow<'_, str> = if raw.contains('\\') {
+            Cow::Owned(raw.replace('\\', "/"))
+        } else {
+            Cow::Borrowed(raw)
+        };
+        if !norm.starts_with('/') {
+            return;
+        }
+        let dir = norm.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
+        match &mut self.prefix {
+            None => self.prefix = Some(dir.to_string()),
+            Some(cur) => {
+                if cur.is_empty() {
+                    return;
+                }
+                let max_len = cur.len().min(dir.len());
+                let cur_b = cur.as_bytes();
+                let dir_b = dir.as_bytes();
+                let mut lcp = 0;
+                while lcp < max_len && cur_b[lcp] == dir_b[lcp] {
+                    lcp += 1;
+                }
+                // Snap down to a `/` segment boundary unless one directory is an exact segment prefix of the other.
+                let exact_boundary = (lcp == cur_b.len() || cur_b[lcp] == b'/')
+                    && (lcp == dir_b.len() || dir_b[lcp] == b'/');
+                if !exact_boundary {
+                    while lcp > 0 && cur_b[lcp - 1] != b'/' {
+                        lcp -= 1;
+                    }
+                    lcp = lcp.saturating_sub(1);
+                }
+                cur.truncate(lcp);
+            }
+        }
+    }
+
+    fn finish(self) -> Option<String> {
+        let p = self.prefix?;
+        let trimmed = p.trim_matches('/');
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(format!("/{trimmed}/"))
+        }
+    }
+}
+
+fn infer_common_abs_prefix<'a>(paths: impl Iterator<Item = &'a str>) -> Option<String> {
+    let mut acc = CommonAbsPrefix::default();
+    for raw in paths {
+        acc.observe(raw);
+    }
+    acc.finish()
+}
+
+fn repo_relative_path(raw: &str, common_root: Option<&str>) -> String {
+    let norm: Cow<'_, str> = if raw.contains('\\') {
+        Cow::Owned(raw.replace('\\', "/"))
+    } else {
+        Cow::Borrowed(raw)
+    };
+    let norm = norm.trim_start_matches("./");
+    if !norm.starts_with('/') {
+        return norm.to_string();
+    }
+    for anchor in ["/crates/", "/packages/", "/services/", "/libs/", "/apps/"] {
+        if let Some(idx) = norm.find(anchor) {
+            return norm[idx + 1..].to_string();
+        }
+    }
+    for anchor in ["/src/", "/tests/", "/benches/", "/examples/"] {
+        if let Some(idx) = norm.find(anchor) {
+            return norm[idx + 1..].to_string();
+        }
+    }
+    if let Some(root) = common_root
+        && let Some(stripped) = norm.strip_prefix(root)
+        && !stripped.is_empty()
+    {
+        return stripped.to_string();
+    }
+    norm.trim_start_matches('/').to_string()
+}
+
+fn module_bucket_key(rel: &str) -> String {
+    let without_ext = match rel.rsplit_once('.') {
+        Some((stem, ext)) if !ext.contains('/') => stem,
+        _ => rel,
+    };
+    for suffix in ["/mod", "/lib", "/index", "/__init__"] {
+        if let Some(parent) = without_ext.strip_suffix(suffix)
+            && !parent.is_empty()
+        {
+            return parent.to_string();
+        }
+    }
+    without_ext.to_string()
+}
+
+fn dir_bucket_key(rel: &str) -> String {
+    match rel.rsplit_once('/') {
+        Some((dir, _)) if !dir.is_empty() => dir.to_string(),
+        _ => ".".to_string(),
+    }
+}
+
+fn crate_bucket_key(rel: &str) -> String {
+    for prefix in ["crates/", "packages/", "services/", "libs/", "apps/"] {
+        if let Some(rest) = rel.strip_prefix(prefix) {
+            let name = rest.split('/').next().unwrap_or(rest);
+            if !name.is_empty() {
+                return name.to_string();
+            }
+        }
+    }
+    if let Some((top, rest)) = rel.split_once('/')
+        && (rest.starts_with("src/") || rest == "Cargo.toml" || rest == "package.json")
+    {
+        return top.to_string();
+    }
+    "<root>".to_string()
+}
+
+/// Language-agnostic heuristic classifying whether a repo-relative file path is test/bench code.
+pub fn is_test_file_path(rel_path: &str) -> bool {
+    let norm: Cow<'_, str> = if rel_path.contains('\\') {
+        Cow::Owned(rel_path.replace('\\', "/"))
+    } else {
+        Cow::Borrowed(rel_path)
+    };
+    let mut parts = norm.split('/').filter(|s| !s.is_empty());
+    let Some(mut prev) = parts.next() else {
+        return false;
+    };
+    for next in parts {
+        if prev.eq_ignore_ascii_case("tests")
+            || prev.eq_ignore_ascii_case("test")
+            || prev.eq_ignore_ascii_case("__tests__")
+            || prev.eq_ignore_ascii_case("spec")
+            || prev.eq_ignore_ascii_case("specs")
+            || prev.eq_ignore_ascii_case("benches")
+            || prev.eq_ignore_ascii_case("bench")
+            || prev.eq_ignore_ascii_case("testdata")
+            || prev.eq_ignore_ascii_case("fixtures")
+        {
+            return true;
+        }
+        prev = next;
+    }
+    let file = prev;
+    let lower = file.to_ascii_lowercase();
+    if lower.starts_with("test_")
+        || lower.ends_with("_tests.rs")
+        || lower.ends_with("_test.rs")
+        || lower.ends_with("_test.go")
+        || lower.ends_with("_test.py")
+        || lower.ends_with("_spec.rb")
+        || lower.ends_with("_test.rb")
+        || lower.contains(".test.")
+        || lower.contains(".spec.")
+    {
+        return true;
+    }
+    file.ends_with("Test.java")
+        || file.ends_with("Tests.java")
+        || file.ends_with("IT.java")
+        || file.ends_with("Test.cs")
+        || file.ends_with("Tests.cs")
+        || file.ends_with("Test.kt")
+        || file.ends_with("Tests.kt")
+        || file.ends_with("Test.php")
 }
 
 #[cfg(test)]

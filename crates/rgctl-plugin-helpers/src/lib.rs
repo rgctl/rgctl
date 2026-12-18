@@ -11,6 +11,7 @@ pub mod python;
 pub mod qualified_names;
 pub mod spans;
 pub mod tree_sitter;
+pub mod type_refs;
 
 pub use framework::{
     apply_framework_catalog, format_route_target, load_with_repo_overrides, normalize_route_path,
@@ -37,4 +38,7 @@ pub use spans::{
 pub use tree_sitter::{
     extract_name_from_node, extract_parameters_generic, extract_symbols_by_kinds, node_to_location,
     parse_source, symbol_type_for_kind,
+};
+pub use type_refs::{
+    emit_type_refs, is_factory_constructor_method, is_fluent_builder_method, is_user_type_name,
 };
