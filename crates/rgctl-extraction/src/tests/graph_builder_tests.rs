@@ -3585,3 +3585,202 @@ end
         );
     }
 }
+
+#[test]
+fn rust_struct_field_chain_dispatch_resolves_same_file_and_cross_file_calls() {
+    use rgctl_graph::SnapshotNodeStore;
+    use rgctl_graph::structured_query::{QueryFilters, StructuredQuery};
+    use std::fs;
+    use tempfile::TempDir;
+
+    let dir = TempDir::new().unwrap();
+    let root = dir.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"field_dispatch_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/semantics.rs"),
+        r#"
+pub struct ReceiverBindings;
+impl ReceiverBindings {
+    pub fn receiver_type(&self, name: &str) -> Option<&str> {
+        Some(name)
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/context.rs"),
+        r#"
+use crate::semantics::ReceiverBindings;
+
+pub struct OuterCtx {
+    pub inner: Box<InnerCtx>,
+}
+
+pub struct InnerCtx {
+    pub bindings: ReceiverBindings,
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/plugin.rs"),
+        r#"
+use crate::context::OuterCtx;
+use crate::semantics::ReceiverBindings;
+
+pub struct SameFileCtx {
+    pub receiver_bindings: ReceiverBindings,
+}
+
+impl SameFileCtx {
+    pub fn from_self_field(&self) -> Option<&str> {
+        self.receiver_bindings.receiver_type("a")
+    }
+}
+
+pub fn from_param_field(ctx: &SameFileCtx) -> Option<&str> {
+    ctx.receiver_bindings.receiver_type("b")
+}
+
+pub fn from_cross_file_chain(outer: &OuterCtx) -> Option<&str> {
+    outer.inner.bindings.receiver_type("c")
+}
+
+pub fn negative_unknown_field(ctx: &SameFileCtx) {
+    ctx.nonexistent_field.receiver_type("d");
+}
+"#,
+    )
+    .unwrap();
+
+    let out_dir = TempDir::new().unwrap();
+    let snap_path = out_dir.path().join("graph.snapshot.bin");
+    let pipeline = rgctl_pipeline::ProcessingPipeline::with_config(
+        std::sync::Arc::new(rgctl_languages::default_registry()),
+        rgctl_pipeline::PipelineConfig::default(),
+    );
+    pipeline
+        .process_repository_to_snapshot(root, &snap_path, Some(out_dir.path()))
+        .unwrap();
+
+    let store = SnapshotNodeStore::open(&snap_path).unwrap();
+    let sq = StructuredQuery::new(&store);
+    let callers = sq
+        .call_neighbors(
+            "receiver_type",
+            true,
+            1,
+            &QueryFilters {
+                file_glob: Some("src/semantics.rs".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let names: Vec<&str> = callers.neighbors.iter().map(|n| n.name.as_str()).collect();
+    assert!(
+        names.contains(&"from_self_field"),
+        "expected self.field.method() caller, got: {names:?}"
+    );
+    assert!(
+        names.contains(&"from_param_field"),
+        "expected param.field.method() caller, got: {names:?}"
+    );
+    assert!(
+        names.contains(&"from_cross_file_chain"),
+        "expected cross-file outer.inner.bindings.method() caller, got: {names:?}"
+    );
+    assert!(
+        !names.contains(&"negative_unknown_field"),
+        "unknown field must remain fail-closed without false-positive edges: {names:?}"
+    );
+
+    // Multi-crate collision check: two crates both define `semantics::ReceiverBindings`,
+    // and crate_a accesses `extract_ctx.receiver_bindings.receiver_type(...)` via a
+    // `crate::semantics::ReceiverBindings` field type.
+    let ws = TempDir::new().unwrap();
+    let ws_root = ws.path();
+    fs::create_dir_all(ws_root.join("crates/crate_a/src")).unwrap();
+    fs::create_dir_all(ws_root.join("crates/crate_b/src")).unwrap();
+    fs::write(
+        ws_root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/crate_a\", \"crates/crate_b\"]\n",
+    )
+    .unwrap();
+    fs::write(
+        ws_root.join("crates/crate_a/Cargo.toml"),
+        "[package]\nname = \"crate_a\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws_root.join("crates/crate_b/Cargo.toml"),
+        "[package]\nname = \"crate_b\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws_root.join("crates/crate_a/src/lib.rs"),
+        "mod semantics;\nmod plugin;\n",
+    )
+    .unwrap();
+    fs::write(
+        ws_root.join("crates/crate_b/src/lib.rs"),
+        "mod semantics;\n",
+    )
+    .unwrap();
+    for cr in ["crate_a", "crate_b"] {
+        fs::write(
+            ws_root.join(format!("crates/{cr}/src/semantics.rs")),
+            "pub struct ReceiverBindings;\nimpl ReceiverBindings { pub fn receiver_type(&self) -> usize { 1 } }\n",
+        )
+        .unwrap();
+    }
+    fs::write(
+        ws_root.join("crates/crate_a/src/plugin.rs"),
+        r#"
+pub struct ExtractCtx {
+    receiver_bindings: crate::semantics::ReceiverBindings,
+}
+pub fn resolve_in_crate_a(extract_ctx: &ExtractCtx) -> usize {
+    extract_ctx.receiver_bindings.receiver_type()
+}
+"#,
+    )
+    .unwrap();
+
+    let ws_out = TempDir::new().unwrap();
+    let ws_snap = ws_out.path().join("graph.snapshot.bin");
+    pipeline
+        .process_repository_to_snapshot(ws_root, &ws_snap, Some(ws_out.path()))
+        .unwrap();
+    let ws_store = SnapshotNodeStore::open(&ws_snap).unwrap();
+    let ws_sq = StructuredQuery::new(&ws_store);
+    let crate_a_callers = ws_sq
+        .call_neighbors(
+            "receiver_type",
+            true,
+            1,
+            &QueryFilters {
+                file_glob: Some("crates/crate_a/src/semantics.rs".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        crate_a_callers
+            .neighbors
+            .iter()
+            .any(|n| n.name == "resolve_in_crate_a"),
+        "expected crate_a::plugin::resolve_in_crate_a to resolve crate::semantics::ReceiverBindings uniquely, got: {:?}",
+        crate_a_callers
+            .neighbors
+            .iter()
+            .map(|n| &n.name)
+            .collect::<Vec<_>>()
+    );
+}

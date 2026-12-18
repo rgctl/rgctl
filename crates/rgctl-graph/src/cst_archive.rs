@@ -94,9 +94,10 @@ impl CstArchiveWriter {
             for &w in &file.rel_delta_and_width {
                 width_blob.extend_from_slice(&w.to_le_bytes());
             }
-            let anchor_start_idx = (anchor_blob.len() / 8) as u32;
+            let anchor_start_idx = u32::try_from(anchor_blob.len() / 8)
+                .map_err(|_| Error::SerdeError("cst archive exceeds 4 GiB anchor index".into()))?;
             let anchor_count = file.graph_anchors.len().min(u16::MAX as usize) as u16;
-            for &(cst_idx, graph_id) in &file.graph_anchors {
+            for &(cst_idx, graph_id) in &file.graph_anchors[..anchor_count as usize] {
                 anchor_blob.extend_from_slice(&cst_idx.to_le_bytes());
                 anchor_blob.extend_from_slice(&graph_id.to_le_bytes());
             }
@@ -114,12 +115,33 @@ impl CstArchiveWriter {
             dir.extend_from_slice(&entry);
         }
 
-        let file_count = self.files.len() as u32;
+        let file_count = u32::try_from(self.files.len())
+            .map_err(|_| Error::SerdeError("cst archive exceeds u32::MAX files".into()))?;
         let offset_dir = HEADER_SIZE as u32;
-        let offset_bp = offset_dir + dir.len() as u32;
-        let offset_kinds = offset_bp + bp_blob.len() as u32;
-        let offset_widths = offset_kinds + kind_blob.len() as u32;
-        let offset_anchors = offset_widths + width_blob.len() as u32;
+        let offset_bp = offset_dir
+            .checked_add(
+                u32::try_from(dir.len())
+                    .map_err(|_| Error::SerdeError("cst archive dir exceeds 4 GiB".into()))?,
+            )
+            .ok_or_else(|| Error::SerdeError("cst archive offset_bp overflow".into()))?;
+        let offset_kinds = offset_bp
+            .checked_add(
+                u32::try_from(bp_blob.len())
+                    .map_err(|_| Error::SerdeError("cst archive bp exceeds 4 GiB".into()))?,
+            )
+            .ok_or_else(|| Error::SerdeError("cst archive offset_kinds overflow".into()))?;
+        let offset_widths = offset_kinds
+            .checked_add(
+                u32::try_from(kind_blob.len())
+                    .map_err(|_| Error::SerdeError("cst archive kinds exceed 4 GiB".into()))?,
+            )
+            .ok_or_else(|| Error::SerdeError("cst archive offset_widths overflow".into()))?;
+        let offset_anchors = offset_widths
+            .checked_add(
+                u32::try_from(width_blob.len())
+                    .map_err(|_| Error::SerdeError("cst archive widths exceed 4 GiB".into()))?,
+            )
+            .ok_or_else(|| Error::SerdeError("cst archive offset_anchors overflow".into()))?;
 
         let mut header = [0u8; HEADER_SIZE];
         header[0..4].copy_from_slice(MAGIC);
@@ -197,18 +219,42 @@ impl CstArchiveReader {
         let offset_kinds = u32::from_le_bytes(mmap[20..24].try_into().unwrap()) as usize;
         let offset_widths = u32::from_le_bytes(mmap[24..28].try_into().unwrap()) as usize;
         let offset_anchors = u32::from_le_bytes(mmap[28..32].try_into().unwrap()) as usize;
+        if offset_dir < HEADER_SIZE
+            || offset_dir > offset_bp
+            || offset_bp > offset_kinds
+            || offset_kinds > offset_widths
+            || offset_widths > offset_anchors
+            || offset_anchors > mmap.len()
+        {
+            return Err(Error::SerdeError(
+                "cst archive invalid section offsets".into(),
+            ));
+        }
         let offset_strings = if file_count == 0 {
             offset_anchors
         } else {
-            let last_start = offset_dir + (file_count as usize - 1) * DIR_ENTRY_SIZE;
-            if last_start + DIR_ENTRY_SIZE > mmap.len() {
+            let last_start = (file_count as usize - 1)
+                .checked_mul(DIR_ENTRY_SIZE)
+                .and_then(|off| offset_dir.checked_add(off))
+                .ok_or_else(|| Error::SerdeError("cst dir offset overflow".into()))?;
+            let last_end = last_start
+                .checked_add(DIR_ENTRY_SIZE)
+                .ok_or_else(|| Error::SerdeError("cst dir end overflow".into()))?;
+            if last_end > offset_bp || last_end > mmap.len() {
                 return Err(Error::SerdeError("cst dir truncated".into()));
             }
-            let last = &mmap[last_start..last_start + DIR_ENTRY_SIZE];
+            let last = &mmap[last_start..last_end];
             let anchor_count = u16::from_le_bytes([last[6], last[7]]) as usize;
             let anchor_start = u32::from_le_bytes(last[24..28].try_into().unwrap()) as usize;
-            offset_anchors + (anchor_start + anchor_count) * 8
+            anchor_start
+                .checked_add(anchor_count)
+                .and_then(|n| n.checked_mul(8))
+                .and_then(|bytes| offset_anchors.checked_add(bytes))
+                .ok_or_else(|| Error::SerdeError("cst string table offset overflow".into()))?
         };
+        if offset_strings > mmap.len() {
+            return Err(Error::SerdeError("cst string table truncated".into()));
+        }
         Ok(Self {
             mmap,
             file_count,
@@ -228,11 +274,16 @@ impl CstArchiveReader {
 
     /// Read directory entry `idx` (32 bytes).
     pub fn dir_entry(&self, idx: usize) -> Result<&[u8]> {
-        if idx as u32 >= self.file_count {
+        if idx >= self.file_count as usize {
             return Err(Error::SerdeError("cst dir index out of range".into()));
         }
-        let start = self.offset_dir + idx * DIR_ENTRY_SIZE;
-        let end = start + DIR_ENTRY_SIZE;
+        let start = idx
+            .checked_mul(DIR_ENTRY_SIZE)
+            .and_then(|off| self.offset_dir.checked_add(off))
+            .ok_or_else(|| Error::SerdeError("cst dir offset overflow".into()))?;
+        let end = start
+            .checked_add(DIR_ENTRY_SIZE)
+            .ok_or_else(|| Error::SerdeError("cst dir end overflow".into()))?;
         if end > self.mmap.len() {
             return Err(Error::SerdeError("cst dir truncated".into()));
         }

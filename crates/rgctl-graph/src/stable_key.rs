@@ -247,7 +247,7 @@ fn is_abs_normalized_path(s: &str) -> bool {
 fn collect_snapshot_file_paths(col: &ColumnarGraphMmap) -> Result<Vec<String>> {
     let (str_base, str_len) = col.string_pool_bounds();
     let mmap = col.mmap_bytes();
-    let file_type_code = NodeType::File as u16;
+    let file_type_code = crate::columnar_snapshot::node_type_to_u16(NodeType::File);
     let mut paths = Vec::new();
     for idx in 0..col.node_count() {
         let row = col.node_row_at(idx)?;

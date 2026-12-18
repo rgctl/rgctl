@@ -19,6 +19,8 @@ struct ExactTarget {
 struct CallableScope {
     parameters: HashMap<Box<str>, Vec<Box<str>>>,
 }
+type StructFieldMap = HashMap<Box<str>, (Box<str>, usize)>;
+
 #[derive(Default)]
 pub(crate) struct DispatchIndex<'source> {
     types: HashSet<Box<str>>,
@@ -30,6 +32,8 @@ pub(crate) struct DispatchIndex<'source> {
     scopes: HashMap<u32, CallableScope>,
     inherent: HashMap<Box<str>, HashMap<Box<str>, Option<ExactTarget>>>,
     methods: HashMap<Box<str>, HashSet<Box<str>>>,
+    /// Declared struct fields in this file: `struct_qn -> field_name -> (type_spelling, ty_start_byte)`.
+    struct_fields: HashMap<Box<str>, StructFieldMap>,
 }
 impl<'source> DispatchIndex<'source> {
     pub(crate) fn new(root: Node<'_>, source: &'source [u8], symbols: &mut [Symbol]) -> Self {
@@ -180,8 +184,45 @@ impl<'source> DispatchIndex<'source> {
                         .flatten();
                     index
                         .declared_types
-                        .insert((name.start_byte(), name.end_byte()), target);
+                        .insert((name.start_byte(), name.end_byte()), target.clone());
                     binders.bind_value_in_range(name, node, source, start, end);
+                    if node.kind() == "struct_item"
+                        && let Some(owner_qn) = target
+                        && let Some(body) = node.child_by_field_name("body")
+                        && body.kind() == "field_declaration_list"
+                    {
+                        let mut fc = body.walk();
+                        for field_node in body.named_children(&mut fc) {
+                            if field_node.kind() != "field_declaration" {
+                                continue;
+                            }
+                            let Some(fname) = field_node
+                                .child_by_field_name("name")
+                                .and_then(|n| n.utf8_text(source).ok())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            else {
+                                continue;
+                            };
+                            let Some(fty) = field_node
+                                .child_by_field_name("type")
+                                .and_then(|ty| Self::field_receiver_type_node(ty, source))
+                            else {
+                                continue;
+                            };
+                            let Ok(spelling) = fty.utf8_text(source) else {
+                                continue;
+                            };
+                            let spelling = spelling.trim();
+                            if !spelling.is_empty() {
+                                index
+                                    .struct_fields
+                                    .entry(owner_qn.clone())
+                                    .or_default()
+                                    .insert(fname.into(), (spelling.into(), fty.start_byte()));
+                            }
+                        }
+                    }
                 }
             } else if node.kind() == "type_parameter"
                 && let Some(name) = node.child_by_field_name("name")
@@ -389,6 +430,43 @@ impl<'source> DispatchIndex<'source> {
         None
     }
 
+    /// Unwrap references and transparent `Deref` smart pointers (`Box<T>`, `Arc<T>`, `Rc<T>`,
+    /// `Pin<T>`) for struct-field receiver resolution, then strip remaining generic arguments.
+    fn field_receiver_type_node<'a>(mut ty: Node<'a>, source: &[u8]) -> Option<Node<'a>> {
+        for _ in 0..MAX_DEPTH {
+            match ty.kind() {
+                "reference_type" => {
+                    ty = ty.child_by_field_name("type")?;
+                }
+                "generic_type" => {
+                    let outer = ty.child_by_field_name("type")?;
+                    let outer_text = outer.utf8_text(source).ok().map(str::trim).unwrap_or("");
+                    let outer_tail = outer_text.rsplit("::").next().unwrap_or(outer_text);
+                    if matches!(outer_tail, "Box" | "Arc" | "Rc" | "Pin")
+                        && let Some(args) = ty.child_by_field_name("type_arguments")
+                    {
+                        let mut c = args.walk();
+                        let inner = args
+                            .named_children(&mut c)
+                            .find(|ch| ch.kind() != "lifetime");
+                        if let Some(inner) = inner {
+                            ty = inner;
+                            continue;
+                        }
+                    }
+                    ty = outer;
+                }
+                "dynamic_type" => {
+                    let mut c = ty.walk();
+                    let inner = ty.named_children(&mut c).next()?;
+                    ty = inner;
+                }
+                _ => return Some(ty),
+            }
+        }
+        None
+    }
+
     /// Iteratively infer the receiver type spelling of a Rust expression:
     /// - `struct_expression`: `Foo { ... }` -> `Foo`
     /// - associated constructor/factory calls: `Foo::new(...)`, `pkg::Foo::build(...)` -> `Foo` / `pkg::Foo`
@@ -477,27 +555,41 @@ impl<'source> DispatchIndex<'source> {
         }
         let mut scopes: Vec<Vec<Box<str>>> = Vec::new();
         if let Some((head, rest)) = spelling.split_once("::") {
-            let expanded = if let Some(rooted) = spelling.strip_prefix("crate::") {
-                rooted.to_string()
+            if let Some(rooted) = spelling.strip_prefix("crate::") {
+                // Keep `crate::...` first so Pass 2 resolves strictly inside the caller's
+                // enclosing crate before falling back to workspace-wide `symbols_by_qualified`.
+                scopes.push(vec![spelling.into()]);
+                scopes.push(vec![rooted.into()]);
+                scopes.push(vec![tail.into()]);
             } else if let Some(target) = self.import_targets.get(head) {
-                format!("{target}::{rest}")
+                let expanded = format!("{target}::{rest}");
+                scopes.push(vec![expanded.as_str().into()]);
+                if let Some(rooted) = expanded.strip_prefix("crate::") {
+                    scopes.push(vec![rooted.into()]);
+                }
+                scopes.push(vec![tail.into()]);
             } else {
-                spelling.trim_start_matches("::").to_string()
-            };
-            scopes.push(vec![expanded.into()]);
-            scopes.push(vec![tail.into()]);
+                let cleaned = spelling.trim_start_matches("::");
+                scopes.push(vec![cleaned.into()]);
+                scopes.push(vec![tail.into()]);
+            }
         } else if let Some(imported) = self.import_targets.get(spelling) {
-            let normalized = imported
-                .strip_prefix("crate::")
-                .unwrap_or(imported.as_ref());
-            scopes.push(vec![normalized.into()]);
-            if normalized != spelling {
+            if let Some(rooted) = imported.strip_prefix("crate::") {
+                scopes.push(vec![imported.clone()]);
+                scopes.push(vec![rooted.into()]);
+            } else {
+                scopes.push(vec![imported.clone()]);
+            }
+            if imported.as_ref() != spelling {
                 scopes.push(vec![spelling.into()]);
             }
         } else {
             scopes.push(vec![spelling.into()]);
         }
-        Some(ReceiverTypeLookup { scopes })
+        Some(ReceiverTypeLookup {
+            scopes,
+            field_chain: Vec::new(),
+        })
     }
 
     pub(crate) fn call_binding(call: Node<'_>) -> CallBinding {
@@ -536,77 +628,128 @@ impl<'source> DispatchIndex<'source> {
         };
         let mut external_lookup: Option<ReceiverTypeLookup> = None;
         let receiver = function.child_by_field_name("value").and_then(|value| {
-            if value.kind() == "self" {
-                return from.dispatch_owner.clone().map(Receiver::Concrete);
-            }
-            // Direct identifier bound to a typed parameter/local, or fluent call chain / struct expr.
-            let (ty_spelling, ty_at) = if value.kind() == "identifier" {
-                let spelling = value.utf8_text(source).ok()?;
-                let binding = visibility.binding_at(spelling, function.start_byte())?;
-                // Bound-but-untyped locals deliberately mask outer parameter types.
-                let token = binding.identifier?;
-                let (ty, at) = self.value_types.get(&token)?;
-                (ty.as_ref(), *at)
-            } else {
-                // Walk fluent builder chains / wrappers back to either a constructor call or a typed identifier.
-                let mut cur = value;
-                let mut found = None;
-                for _ in 0..MAX_DEPTH {
-                    if let Some((sp, at)) = Self::infer_expr_type_spelling(cur, source) {
-                        found = Some((sp, at));
+            // Peel any outer `field_expression` chain (`a.b.c`), references, wrappers, and
+            // fluent passthrough calls (`unwrap()`, `as_ref()`, `with_*()`) back to a root
+            // (`self`, typed identifier, struct expression, or constructor call).
+            let mut cur = value;
+            let mut field_chain: Vec<&str> = Vec::new();
+            let mut root_concrete: Option<Box<str>> = None;
+            let mut root_spelling: Option<(&str, usize)> = None;
+
+            for _ in 0..MAX_DEPTH {
+                if cur.kind() == "self" {
+                    root_concrete = from.dispatch_owner.clone();
+                    break;
+                }
+                if cur.kind() == "identifier" {
+                    if let Ok(spelling) = cur.utf8_text(source)
+                        && let Some(binding) = visibility.binding_at(spelling, cur.start_byte())
+                        && let Some(token) = binding.identifier
+                        && let Some((ty, at)) = self.value_types.get(&token)
+                    {
+                        root_spelling = Some((ty.as_ref(), *at));
+                    }
+                    break;
+                }
+                if let Some((sp, at)) = Self::infer_expr_type_spelling(cur, source) {
+                    root_spelling = Some((sp, at));
+                    break;
+                }
+                match cur.kind() {
+                    "field_expression" => {
+                        if field_chain.len() >= 32 {
+                            return None;
+                        }
+                        let field_name = cur
+                            .child_by_field_name("field")
+                            .and_then(|f| f.utf8_text(source).ok())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())?;
+                        let inner = cur.child_by_field_name("value")?;
+                        field_chain.push(field_name);
+                        cur = inner;
+                    }
+                    "try_expression" | "await_expression" | "parenthesized_expression" => {
+                        let Some(inner) = cur.named_child(0) else {
+                            break;
+                        };
+                        cur = inner;
+                    }
+                    "reference_expression" => {
+                        let Some(inner) = cur
+                            .child_by_field_name("value")
+                            .or_else(|| cur.named_child(0))
+                        else {
+                            break;
+                        };
+                        cur = inner;
+                    }
+                    "call_expression" => {
+                        let Some(func) = cur.child_by_field_name("function") else {
+                            break;
+                        };
+                        if func.kind() == "field_expression"
+                            && func
+                                .child_by_field_name("field")
+                                .and_then(|f| f.utf8_text(source).ok())
+                                .is_some_and(is_rust_fluent_passthrough)
+                            && let Some(next_val) = func.child_by_field_name("value")
+                        {
+                            cur = next_val;
+                            continue;
+                        }
                         break;
                     }
-                    match cur.kind() {
-                        "try_expression" | "await_expression" | "parenthesized_expression" => {
-                            let Some(inner) = cur.named_child(0) else {
-                                break;
-                            };
-                            cur = inner;
-                        }
-                        "reference_expression" => {
-                            let Some(inner) = cur
-                                .child_by_field_name("value")
-                                .or_else(|| cur.named_child(0))
-                            else {
-                                break;
-                            };
-                            cur = inner;
-                        }
-                        "call_expression" => {
-                            let Some(func) = cur.child_by_field_name("function") else {
-                                break;
-                            };
-                            if func.kind() == "field_expression"
-                                && func
-                                    .child_by_field_name("field")
-                                    .and_then(|f| f.utf8_text(source).ok())
-                                    .is_some_and(is_rust_fluent_passthrough)
-                                && let Some(next_val) = func.child_by_field_name("value")
-                            {
-                                cur = next_val;
-                                continue;
-                            }
-                            break;
-                        }
-                        "identifier" => {
-                            if let Ok(spelling) = cur.utf8_text(source)
-                                && let Some(binding) =
-                                    visibility.binding_at(spelling, cur.start_byte())
-                                && let Some(token) = binding.identifier
-                                && let Some((ty, at)) = self.value_types.get(&token)
-                            {
-                                found = Some((ty.as_ref(), *at));
-                            }
-                            break;
-                        }
-                        _ => break,
-                    }
+                    _ => break,
                 }
-                found?
+            }
+
+            let mut resolved = if let Some(owner) = root_concrete {
+                Receiver::Concrete(owner)
+            } else {
+                let (ty_spelling, ty_at) = root_spelling?;
+                let r = self.receiver_type(ty_spelling, from, ty_at);
+                if matches!(r, Receiver::Unknown) {
+                    external_lookup = self.external_receiver_lookup(ty_spelling, ty_at);
+                }
+                r
             };
-            let resolved = self.receiver_type(ty_spelling, from, ty_at);
-            if matches!(resolved, Receiver::Unknown) {
-                external_lookup = self.external_receiver_lookup(ty_spelling, ty_at);
+
+            if field_chain.is_empty() {
+                return Some(resolved);
+            }
+
+            // Walk `field_chain` from innermost (base struct) to outermost field.
+            let mut idx = field_chain.len();
+            while idx > 0 {
+                idx -= 1;
+                let fname = field_chain[idx];
+                match &resolved {
+                    Receiver::Concrete(owner) => {
+                        let (next_ty, next_at) = self
+                            .struct_fields
+                            .get(owner.as_ref())
+                            .and_then(|fields| fields.get(fname))?;
+                        external_lookup = None;
+                        resolved = self.receiver_type(next_ty.as_ref(), from, *next_at);
+                        if matches!(resolved, Receiver::Unknown) {
+                            external_lookup =
+                                self.external_receiver_lookup(next_ty.as_ref(), *next_at);
+                        }
+                    }
+                    Receiver::Unknown => {
+                        // Base struct is defined in another file: attach the remaining
+                        // field chain (in forward access order) for Pass 2 resolution.
+                        if let Some(ext) = external_lookup.as_mut() {
+                            for rem in (0..=idx).rev() {
+                                ext.field_chain.push(field_chain[rem].into());
+                            }
+                            return Some(Receiver::Unknown);
+                        }
+                        return None;
+                    }
+                    Receiver::Generic(_) => return None,
+                }
             }
             Some(resolved)
         });

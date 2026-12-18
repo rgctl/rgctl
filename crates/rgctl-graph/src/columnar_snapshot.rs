@@ -2437,22 +2437,24 @@ fn node_to_row(
     }
 }
 
-fn extend_u32_le_slice(buf: &mut Vec<u8>, slice: &[u32]) {
+fn write_u32_le_slice<W: std::io::Write>(w: &mut W, slice: &[u32]) -> std::io::Result<()> {
     #[cfg(target_endian = "little")]
     {
         // SAFETY: `u32` has no uninitialized padding bytes and native LE matches wire LE.
         let bytes =
             unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u8, slice.len() * 4) };
-        buf.extend_from_slice(bytes);
+        w.write_all(bytes)
     }
     #[cfg(not(target_endian = "little"))]
     {
-        buf.reserve(slice.len() * 4);
         for &v in slice {
-            buf.extend_from_slice(&v.to_le_bytes());
+            w.write_all(&v.to_le_bytes())?;
         }
+        Ok(())
     }
 }
+
+static SNAPSHOT_TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn write_columnar_assembled_csr<S: std::hash::BuildHasher>(
@@ -2528,57 +2530,98 @@ pub(crate) fn write_columnar_assembled_csr_with_schema<S: std::hash::BuildHasher
     let copy_len = digest_src.len().min(64);
     digest_bytes[..copy_len].copy_from_slice(&digest_src[..copy_len]);
 
-    let mut file = Vec::with_capacity(total_bytes);
-    file.extend_from_slice(&SNAPSHOT_MAGIC);
-    file.extend_from_slice(&COLUMNAR_SNAPSHOT_VERSION.to_le_bytes());
-    file.extend_from_slice(&schema_version.to_le_bytes());
-    file.extend_from_slice(&(node_count as u64).to_le_bytes());
-    file.extend_from_slice(&(edge_count as u64).to_le_bytes());
-    file.extend_from_slice(&digest_bytes);
-    file.extend_from_slice(&offset_nodes.to_le_bytes());
-    file.extend_from_slice(&offset_edges.to_le_bytes());
-    file.extend_from_slice(&offset_strings.to_le_bytes());
-    file.extend_from_slice(&offset_strings_len.to_le_bytes());
-    file.extend_from_slice(&[0u8; 4]);
-    file.extend_from_slice(&offset_extensions.to_le_bytes());
-    debug_assert_eq!(file.len(), HEADER_SIZE);
+    let tmp_seq = SNAPSHOT_TMP_COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
+    let tmp_name = format!(
+        ".{}.tmp.{}.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("graph.snapshot.bin"),
+        std::process::id(),
+        tmp_seq
+    );
+    let tmp_path = path.with_file_name(tmp_name);
 
-    file.extend_from_slice(&(name_index_bytes.len() as u64).to_le_bytes());
-    file.extend_from_slice(&name_index_bytes);
-    file.extend_from_slice(&(type_index_bytes.len() as u64).to_le_bytes());
-    file.extend_from_slice(&type_index_bytes);
-    if pre_nodes_pad > 0 {
-        file.extend_from_slice(&[0u8; 8][..pre_nodes_pad]);
+    let write_res: std::io::Result<()> = (|| {
+        use std::io::{BufWriter, Write};
+
+        let raw_file = std::fs::File::create(&tmp_path)?;
+        let mut w = BufWriter::with_capacity(256 * 1024, raw_file);
+        let mut written: u64 = 0;
+
+        let mut header = [0u8; HEADER_SIZE];
+        header[0..4].copy_from_slice(&SNAPSHOT_MAGIC);
+        header[4..8].copy_from_slice(&COLUMNAR_SNAPSHOT_VERSION.to_le_bytes());
+        header[8..12].copy_from_slice(&schema_version.to_le_bytes());
+        header[12..20].copy_from_slice(&(node_count as u64).to_le_bytes());
+        header[20..28].copy_from_slice(&(edge_count as u64).to_le_bytes());
+        header[28..92].copy_from_slice(&digest_bytes);
+        header[92..100].copy_from_slice(&offset_nodes.to_le_bytes());
+        header[100..108].copy_from_slice(&offset_edges.to_le_bytes());
+        header[108..116].copy_from_slice(&offset_strings.to_le_bytes());
+        header[116..124].copy_from_slice(&offset_strings_len.to_le_bytes());
+        header[124..128].copy_from_slice(&[0u8; 4]);
+        header[128..136].copy_from_slice(&offset_extensions.to_le_bytes());
+        w.write_all(&header)?;
+        written += HEADER_SIZE as u64;
+
+        w.write_all(&(name_index_bytes.len() as u64).to_le_bytes())?;
+        w.write_all(&name_index_bytes)?;
+        w.write_all(&(type_index_bytes.len() as u64).to_le_bytes())?;
+        w.write_all(&type_index_bytes)?;
+        if pre_nodes_pad > 0 {
+            w.write_all(&[0u8; 8][..pre_nodes_pad])?;
+        }
+        written += 8
+            + name_index_bytes.len() as u64
+            + 8
+            + type_index_bytes.len() as u64
+            + pre_nodes_pad as u64;
+        debug_assert_eq!(written, offset_nodes);
+
+        for row in node_rows {
+            w.write_all(&encode_node_row(row))?;
+        }
+        written += (node_count * NODE_ROW_SIZE) as u64;
+        debug_assert_eq!(written, offset_edges);
+
+        write_u32_le_slice(&mut w, csr.row_ptr())?;
+        write_u32_le_slice(&mut w, csr.in_row_ptr())?;
+        write_u32_le_slice(&mut w, csr.targets())?;
+        write_u32_le_slice(&mut w, csr.in_targets())?;
+        w.write_all(csr.edge_types())?;
+        w.write_all(csr.in_edge_types())?;
+        if csr_pad > 0 {
+            w.write_all(&[0u8; 4][..csr_pad])?;
+        }
+        w.write_all(&(sparse_pads.len() as u32).to_le_bytes())?;
+        for &(out_edge_idx, pad) in sparse_pads {
+            let mut rec = [0u8; SPARSE_EDGE_PAD_SIZE];
+            rec[0..4].copy_from_slice(&out_edge_idx.to_le_bytes());
+            rec[4..11].copy_from_slice(&pad);
+            w.write_all(&rec)?;
+        }
+        written += csr_total_bytes as u64;
+        debug_assert_eq!(written, offset_strings);
+
+        w.write_all(&strings.bytes)?;
+        w.write_all(extensions_blob)?;
+        written += offset_strings_len + extensions_blob.len() as u64;
+        debug_assert_eq!(written as usize, total_bytes);
+
+        w.flush()?;
+        let inner = w.into_inner().map_err(|e| e.into_error())?;
+        inner.sync_all()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
     }
-    debug_assert_eq!(file.len() as u64, offset_nodes);
-
-    for row in node_rows {
-        file.extend_from_slice(&encode_node_row(row));
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err.into());
     }
-    debug_assert_eq!(file.len() as u64, offset_edges);
-
-    extend_u32_le_slice(&mut file, csr.row_ptr());
-    extend_u32_le_slice(&mut file, csr.in_row_ptr());
-    extend_u32_le_slice(&mut file, csr.targets());
-    extend_u32_le_slice(&mut file, csr.in_targets());
-    file.extend_from_slice(csr.edge_types());
-    file.extend_from_slice(csr.in_edge_types());
-    if csr_pad > 0 {
-        file.extend_from_slice(&[0u8; 4][..csr_pad]);
-    }
-    file.extend_from_slice(&(sparse_pads.len() as u32).to_le_bytes());
-    for &(out_edge_idx, pad) in sparse_pads {
-        file.extend_from_slice(&out_edge_idx.to_le_bytes());
-        file.extend_from_slice(&pad);
-        file.push(0u8);
-    }
-    debug_assert_eq!(file.len() as u64, offset_strings);
-
-    file.extend_from_slice(&strings.bytes);
-    file.extend_from_slice(extensions_blob);
-    debug_assert_eq!(file.len(), total_bytes);
-
-    std::fs::write(path, file)?;
     Ok(())
 }
 

@@ -405,6 +405,7 @@ impl<'source> LocalCallables<'source> {
         if let Some(global) = raw.strip_prefix("global::") {
             return Some(Box::new(rgctl_plugin_api::ReceiverTypeLookup {
                 scopes: vec![vec![global.into()]],
+                field_chain: Vec::new(),
             }));
         }
         let (local, suffix) = raw.split_once('.').unwrap_or((raw, ""));
@@ -427,7 +428,10 @@ impl<'source> LocalCallables<'source> {
                     // Existing nested declaration QNames may omit outer types.
                     // This is exact AST ownership, not a basename guess.
                     scopes.push(vec![nested]);
-                    return Some(Box::new(rgctl_plugin_api::ReceiverTypeLookup { scopes }));
+                    return Some(Box::new(rgctl_plugin_api::ReceiverTypeLookup {
+                        scopes,
+                        field_chain: Vec::new(),
+                    }));
                 }
                 scopes.push(vec![Self::qualified(owner, raw)]);
             }
@@ -454,14 +458,20 @@ impl<'source> LocalCallables<'source> {
             if !alias.unresolved {
                 scopes.extend(self.alias_lookup(alias.binding_start, suffix)?.scopes);
             }
-            return Some(Box::new(rgctl_plugin_api::ReceiverTypeLookup { scopes }));
+            return Some(Box::new(rgctl_plugin_api::ReceiverTypeLookup {
+                scopes,
+                field_chain: Vec::new(),
+            }));
         }
         scopes.extend(self.namespace_lookup(
             raw,
             context.map_or(0, |context| context.namespace),
             true,
         ));
-        Some(Box::new(rgctl_plugin_api::ReceiverTypeLookup { scopes }))
+        Some(Box::new(rgctl_plugin_api::ReceiverTypeLookup {
+            scopes,
+            field_chain: Vec::new(),
+        }))
     }
 
     fn alias_lookup(
@@ -477,6 +487,7 @@ impl<'source> LocalCallables<'source> {
         };
         Some(Box::new(rgctl_plugin_api::ReceiverTypeLookup {
             scopes: self.namespace_lookup(&spelling, target.namespace, false),
+            field_chain: Vec::new(),
         }))
     }
 

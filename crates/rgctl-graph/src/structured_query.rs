@@ -3629,6 +3629,39 @@ fn repo_relative_path(raw: &str, common_root: Option<&str>) -> String {
     if !norm.starts_with('/') {
         return norm.to_string();
     }
+    if let Some(root) = common_root {
+        // When `common_root` itself descended into a single workspace container or
+        // source directory (e.g., `/repo/crates/foo/src/`), keep from the anchor
+        // onward so single-crate repos still retain their `crates/<name>/` or `src/`
+        // prefix. Otherwise strip `common_root` directly so nested fixture directories
+        // like `rgctl-tests/ecommerce-c/src/services/foo.c` are never truncated at an
+        // inner `/services/` segment.
+        for anchor in [
+            "/crates/",
+            "/packages/",
+            "/services/",
+            "/libs/",
+            "/apps/",
+            "/src/",
+            "/tests/",
+            "/benches/",
+            "/examples/",
+        ] {
+            if let Some(idx) = root.find(anchor) {
+                let effective_root = &root[..idx + 1];
+                if let Some(stripped) = norm.strip_prefix(effective_root)
+                    && !stripped.is_empty()
+                {
+                    return stripped.to_string();
+                }
+            }
+        }
+        if let Some(stripped) = norm.strip_prefix(root)
+            && !stripped.is_empty()
+        {
+            return stripped.to_string();
+        }
+    }
     for anchor in ["/crates/", "/packages/", "/services/", "/libs/", "/apps/"] {
         if let Some(idx) = norm.find(anchor) {
             return norm[idx + 1..].to_string();
@@ -3638,12 +3671,6 @@ fn repo_relative_path(raw: &str, common_root: Option<&str>) -> String {
         if let Some(idx) = norm.find(anchor) {
             return norm[idx + 1..].to_string();
         }
-    }
-    if let Some(root) = common_root
-        && let Some(stripped) = norm.strip_prefix(root)
-        && !stripped.is_empty()
-    {
-        return stripped.to_string();
     }
     norm.trim_start_matches('/').to_string()
 }
@@ -3672,11 +3699,11 @@ fn dir_bucket_key(rel: &str) -> String {
 
 fn crate_bucket_key(rel: &str) -> String {
     for prefix in ["crates/", "packages/", "services/", "libs/", "apps/"] {
-        if let Some(rest) = rel.strip_prefix(prefix) {
-            let name = rest.split('/').next().unwrap_or(rest);
-            if !name.is_empty() {
-                return name.to_string();
-            }
+        if let Some(rest) = rel.strip_prefix(prefix)
+            && let Some((name, _subpath)) = rest.split_once('/')
+            && !name.is_empty()
+        {
+            return name.to_string();
         }
     }
     if let Some((top, rest)) = rel.split_once('/')

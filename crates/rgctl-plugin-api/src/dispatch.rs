@@ -135,4 +135,8 @@ impl CallBinding {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReceiverTypeLookup {
     pub scopes: Vec<Vec<Box<str>>>,
+    /// Optional remaining struct-field accesses (`a.b.c` -> `["b", "c"]`) to follow
+    /// on the resolved base type during Pass 2 cross-file dispatch.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub field_chain: Vec<Box<str>>,
 }

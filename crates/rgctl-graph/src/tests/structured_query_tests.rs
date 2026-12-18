@@ -1671,3 +1671,72 @@ fn inventory_by_crate_and_dir_separates_prod_and_test_loc() {
             .all(|c| c.loc.is_none() && c.files.is_none())
     );
 }
+
+#[test]
+fn inventory_by_crate_ignores_nested_services_and_leaf_filenames() {
+    let mut b = MemoryBackend::new();
+    let files = [
+        ("/repo/crates/rgctl-graph/src/lib.rs", 200),
+        ("/repo/src/main.rs", 50),
+        (
+            "/repo/rgctl-tests/ecommerce-c/src/services/category_service.c",
+            17,
+        ),
+        ("/repo/rgctl-tests/ecommerce-py/src/services/__init__.py", 3),
+        ("/repo/services/billing/src/api.rs", 80),
+        ("/repo/services/mod.rs", 6),
+    ];
+    for (fp, loc) in files {
+        let mut n = Node::new(NodeType::File, fp).with_file_path(fp);
+        n.start_line = Some(1);
+        n.end_line = Some(loc);
+        b.insert_node(n).unwrap();
+    }
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let snap_path = tmp.path().join("graph.snapshot.bin");
+    crate::columnar_snapshot::write_columnar_from_backend(&b, &snap_path).unwrap();
+    let store = SnapshotNodeStore::open(&snap_path).unwrap();
+    let q = StructuredQuery::new(&store);
+
+    let by_crate = q
+        .inventory(InventoryBy::Crate, &QueryFilters::default())
+        .unwrap();
+    let keys: Vec<&str> = by_crate.counts.iter().map(|c| c.key.as_str()).collect();
+    assert!(
+        !keys.contains(&"category_service.c")
+            && !keys.contains(&"__init__.py")
+            && !keys.contains(&"mod.rs"),
+        "leaf filenames must never appear as crate buckets: {keys:?}"
+    );
+    assert!(
+        keys.contains(&"rgctl-graph"),
+        "expected rgctl-graph: {keys:?}"
+    );
+    assert!(
+        keys.contains(&"billing"),
+        "expected billing service: {keys:?}"
+    );
+
+    // Single-crate workspace where `common_root` descends into `/repo/crates/alpha/src/`.
+    let mut single = MemoryBackend::new();
+    for (fp, loc) in [
+        ("/single/crates/alpha/src/lib.rs", 40),
+        ("/single/crates/alpha/src/util.rs", 20),
+    ] {
+        let mut n = Node::new(NodeType::File, fp).with_file_path(fp);
+        n.start_line = Some(1);
+        n.end_line = Some(loc);
+        single.insert_node(n).unwrap();
+    }
+    let snap_single = tmp.path().join("single.snapshot.bin");
+    crate::columnar_snapshot::write_columnar_from_backend(&single, &snap_single).unwrap();
+    let store_single = SnapshotNodeStore::open(&snap_single).unwrap();
+    let q_single = StructuredQuery::new(&store_single);
+    let single_crates = q_single
+        .inventory(InventoryBy::Crate, &QueryFilters::default())
+        .unwrap();
+    assert_eq!(single_crates.counts.len(), 1);
+    assert_eq!(single_crates.counts[0].key, "alpha");
+    assert_eq!(single_crates.counts[0].loc, Some(60));
+}

@@ -909,3 +909,127 @@ fn write_columnar_assembled(
         content_digest,
     )
 }
+
+#[test]
+fn count_nodes_by_type_masks_visibility_and_declaration_bits() {
+    let mut b = MemoryBackend::new();
+    let mut pub_fn = Node::new(NodeType::Function, "pub_fn").with_file_path("src/a.rs");
+    pub_fn.visibility = rgctl_plugin_api::SymbolVisibility::Public;
+    let mut priv_decl = Node::new(NodeType::Function, "priv_decl").with_file_path("src/a.rs");
+    priv_decl.visibility = rgctl_plugin_api::SymbolVisibility::Private;
+    priv_decl
+        .properties
+        .insert("callable_role".into(), "declaration".into());
+    let plain_fn = Node::new(NodeType::Function, "plain_fn").with_file_path("src/a.rs");
+    b.insert_node(pub_fn).unwrap();
+    b.insert_node(priv_decl).unwrap();
+    b.insert_node(plain_fn).unwrap();
+
+    let tmp = TempDir::new().unwrap();
+    let snap_path = tmp.path().join("graph.snapshot.bin");
+    write_columnar_from_backend(&b, &snap_path).unwrap();
+
+    // Streaming atomic write must not leave sibling temp files behind.
+    let entries: Vec<_> = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec!["graph.snapshot.bin"]);
+
+    let store = crate::snapshot::SnapshotNodeStore::open(&snap_path).unwrap();
+    assert_eq!(store.count_nodes_by_type(NodeType::Function).unwrap(), 3);
+}
+
+#[test]
+fn cst_archive_over_u16_max_anchors_keeps_string_table_intact() {
+    let tmp = TempDir::new().unwrap();
+    let archive_path = tmp.path().join("cst.archive.bin");
+    let mut writer = crate::cst_archive::CstArchiveWriter::new();
+    let oversized_anchors: Vec<(u32, u32)> = (0..70_000u32).map(|i| (i, i)).collect();
+    writer.push_file(crate::cst_archive::CstFileColumns {
+        file_path: "src/huge.rs".into(),
+        lang_id: 1,
+        flags: 0,
+        bp_bits: vec![0b10],
+        bp_bit_len: 2,
+        kind_ids: vec![1],
+        rel_delta_and_width: vec![1],
+        graph_anchors: oversized_anchors,
+    });
+    writer.write_to_path(&archive_path).unwrap();
+
+    let reader = crate::cst_archive::CstArchiveReader::open(&archive_path).unwrap();
+    assert_eq!(reader.file_count(), 1);
+    assert_eq!(reader.file_path_at(0).unwrap(), "src/huge.rs");
+    assert_eq!(reader.find_file("src/huge.rs").unwrap(), Some(0));
+    // Verify high-bit usize index does not truncate via `idx as u32` to 0.
+    let huge_idx = (1usize << 32) | 0;
+    assert!(reader.dir_entry(huge_idx).is_err());
+}
+
+#[test]
+fn memory_backend_overwrite_reindexes_and_concurrent_read_mutate_never_deadlocks() {
+    use crate::backend::GraphBackend;
+    use std::thread;
+
+    let mut b = MemoryBackend::new();
+    let id = Uuid::new_v4();
+    let mut v1 = Node::new(NodeType::Function, "old_name").with_file_path("src/a.rs");
+    v1.id = id;
+    v1.labels.push("v1".into());
+    b.insert_node(v1).unwrap();
+
+    // Overwrite same UUID via insert_node -> old secondary indexes must be removed.
+    let mut v2 = Node::new(NodeType::Function, "new_name").with_file_path("src/a.rs");
+    v2.id = id;
+    v2.labels.push("v2".into());
+    b.insert_node(v2).unwrap();
+    assert!(b.find_nodes_by_name("old_name").unwrap().is_empty());
+    assert_eq!(b.find_nodes_by_name("new_name").unwrap().len(), 1);
+    assert!(b.find_nodes_by_label("v1").unwrap().is_empty());
+    assert_eq!(b.find_nodes_by_label("v2").unwrap().len(), 1);
+
+    // Overwrite same UUID via insert_nodes_batch -> old name removed, no duplicates.
+    let mut v3 = Node::new(NodeType::Function, "batch_name").with_file_path("src/a.rs");
+    v3.id = id;
+    b.insert_nodes_batch(vec![v3]).unwrap();
+    assert!(b.find_nodes_by_name("new_name").unwrap().is_empty());
+    assert_eq!(b.find_nodes_by_name("batch_name").unwrap().len(), 1);
+    assert_eq!(b.find_nodes_by_type(NodeType::Function).unwrap().len(), 1);
+
+    // Concurrent read + mutate stress test verifying zero AB-BA deadlocks.
+    let reader = b.clone();
+    let edge_reader = b.clone();
+    let mut writer = b.clone();
+    let t_read = thread::spawn(move || {
+        for _ in 0..200 {
+            let _ = reader.find_nodes_by_name("worker");
+            let _ = reader.find_nodes_by_type(NodeType::Function);
+            let _ = reader.find_nodes_by_label("hot");
+            let _ = reader.find_nodes_by_property("k", "v");
+        }
+    });
+    let t_edge = thread::spawn(move || {
+        for _ in 0..200 {
+            let _ = edge_reader.find_edges_by_type(EdgeType::Calls);
+        }
+    });
+    let t_write = thread::spawn(move || {
+        for i in 0..50 {
+            let mut n = Node::new(NodeType::Function, "worker").with_file_path("src/churn.rs");
+            n.labels.push("hot".into());
+            n.properties.insert("k".into(), "v".into());
+            let nid = n.id;
+            writer.insert_node(n).unwrap();
+            writer
+                .insert_edges_batch(vec![Edge::new(id, nid, EdgeType::Calls)])
+                .unwrap();
+            if i % 5 == 0 {
+                let _ = writer.remove_nodes_for_file("src/churn.rs").unwrap();
+            }
+        }
+    });
+    t_read.join().unwrap();
+    t_edge.join().unwrap();
+    t_write.join().unwrap();
+}

@@ -72,6 +72,21 @@ impl GraphBuilder {
                     .unwrap_or(&symbol.name)
                     .into(),
             );
+            if node.node_type == NodeType::Struct
+                && symbol.language_str() == Some("rust")
+                && !symbol.fields.is_empty()
+            {
+                for field in &symbol.fields {
+                    if let Some(raw_ty) = field.field_type.as_deref()
+                        && let Some(cleaned) = clean_rust_field_type(raw_ty)
+                    {
+                        self.rust_struct_field_types.insert(
+                            (node.id, field.name.as_str().into()),
+                            (cleaned.into(), file),
+                        );
+                    }
+                }
+            }
             self.dispatch_ready = false;
         }
         if !matches!(
@@ -586,21 +601,10 @@ impl GraphBuilder {
         relation: &Relation,
     ) -> Option<Uuid> {
         let is_rust = relation.language_str() == Some("rust");
+        let mut base_type = None;
         for scope in &lookup.scopes {
             let mut selected = None;
             for name in scope {
-                if let Some(ids) = self.symbols_by_qualified.get(name.as_ref()) {
-                    for id in ids.iter().filter(|id| {
-                        self.dispatch_type_kinds.contains_key(id)
-                            && !self.external_stub_ids.contains(id)
-                            && self.call_language_compatible(id, relation)
-                    }) {
-                        if selected.is_some_and(|previous| previous != *id) {
-                            return None;
-                        }
-                        selected = Some(*id);
-                    }
-                }
                 if is_rust
                     && name.contains("::")
                     && let Some(id) = self
@@ -619,6 +623,19 @@ impl GraphBuilder {
                         return None;
                     }
                     selected = Some(id);
+                    continue;
+                }
+                if let Some(ids) = self.symbols_by_qualified.get(name.as_ref()) {
+                    for id in ids.iter().filter(|id| {
+                        self.dispatch_type_kinds.contains_key(id)
+                            && !self.external_stub_ids.contains(id)
+                            && self.call_language_compatible(id, relation)
+                    }) {
+                        if selected.is_some_and(|previous| previous != *id) {
+                            return None;
+                        }
+                        selected = Some(*id);
+                    }
                 }
                 if is_rust
                     && selected.is_none()
@@ -637,6 +654,89 @@ impl GraphBuilder {
                         selected = Some(*id);
                     }
                 }
+            }
+            if selected.is_some() {
+                base_type = selected;
+                break;
+            }
+        }
+        let mut current = base_type?;
+        if lookup.field_chain.is_empty() || !is_rust {
+            return Some(current);
+        }
+        for field_name in lookup.field_chain.iter().take(16) {
+            let (field_ty, def_file_id) = self
+                .rust_struct_field_types
+                .get(&(current, field_name.clone()))?;
+            let def_file = self.file_str(*def_file_id)?;
+            current = self.resolve_rust_field_target_type(current, field_ty, def_file, relation)?;
+        }
+        Some(current)
+    }
+
+    fn resolve_rust_field_target_type(
+        &self,
+        owner_id: Uuid,
+        field_ty: &str,
+        def_file: &str,
+        relation: &Relation,
+    ) -> Option<Uuid> {
+        let is_valid = |id: &Uuid| {
+            self.dispatch_type_kinds.contains_key(id)
+                && !self.external_stub_ids.contains(id)
+                && self.call_language_compatible(id, relation)
+        };
+        // 1. Explicit module-qualified path (`crate::...`, `mod::Type`).
+        if field_ty.contains("::") {
+            if let Some(id) = self
+                .resolve_rust_crate_path(field_ty, def_file, false, Some(relation))
+                .filter(|id| is_valid(id))
+            {
+                return Some(id);
+            }
+            let stripped = field_ty.strip_prefix("crate::").unwrap_or(field_ty);
+            if let Some(ids) = self.symbols_by_qualified.get(stripped) {
+                let mut selected = None;
+                for id in ids.iter().filter(|id| is_valid(id)) {
+                    if selected.is_some_and(|prev| prev != *id) {
+                        return None;
+                    }
+                    selected = Some(*id);
+                }
+                if selected.is_some() {
+                    return selected;
+                }
+            }
+        }
+        // 2. Sibling type in the defining struct's module.
+        if let Some(owner_qn) = self.dispatch_type_names.get(&owner_id)
+            && let Some((module_prefix, _)) = owner_qn.rsplit_once("::")
+        {
+            let candidate = format!("{module_prefix}::{field_ty}");
+            if let Some(ids) = self.symbols_by_qualified.get(candidate.as_str()) {
+                let mut selected = None;
+                for id in ids.iter().filter(|id| is_valid(id)) {
+                    if selected.is_some_and(|prev| prev != *id) {
+                        return None;
+                    }
+                    selected = Some(*id);
+                }
+                if selected.is_some() {
+                    return selected;
+                }
+            }
+        }
+        // 3. Unambiguous Rust type by exact simple suffix (bounded `<= 16` candidates).
+        if !field_ty.contains("::")
+            && let Some(ids) = self.symbols_by_suffix.get(field_ty)
+            && ids.len() <= 16
+        {
+            let mut selected = None;
+            for id in ids.iter().filter(|id| is_valid(id)) {
+                if selected.is_some_and(|prev| prev != *id) {
+                    return None;
+                }
+                selected = Some(*id);
             }
             if selected.is_some() {
                 return selected;
@@ -882,4 +982,79 @@ impl GraphBuilder {
         }
         Some(unique_matching(&candidates, |_| true))
     }
+}
+
+/// Strip Rust reference, lifetime, smart-pointer (`Box`/`Arc`/`Rc`/`Pin`), and generic
+/// argument syntax from a declared struct field type to recover its nominal target type.
+fn clean_rust_field_type(raw: &str) -> Option<&str> {
+    let mut s = raw.trim();
+    for _ in 0..8 {
+        s = s.trim();
+        if let Some(rest) = s.strip_prefix('&') {
+            s = rest.trim_start();
+            if s.starts_with('\'') {
+                let ws = s.find(char::is_whitespace)?;
+                s = s[ws..].trim_start();
+            }
+            if let Some(rest) = s.strip_prefix("mut ") {
+                s = rest.trim_start();
+            }
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("dyn ") {
+            s = rest.trim_start();
+            continue;
+        }
+        if let Some(lt) = s.find('<')
+            && s.ends_with('>')
+        {
+            let outer = s[..lt].trim();
+            let outer_tail = outer.rsplit("::").next().unwrap_or(outer);
+            if matches!(outer_tail, "Box" | "Arc" | "Rc" | "Pin") {
+                let inner = s[lt + 1..s.len() - 1].trim();
+                // Skip leading lifetime argument if present (`Pin<&'a mut T>` / `Box<T>`).
+                let chosen = inner
+                    .split(',')
+                    .map(str::trim)
+                    .find(|part| !part.is_empty() && !part.starts_with('\''))?;
+                s = chosen;
+                continue;
+            }
+            s = outer;
+            break;
+        }
+        break;
+    }
+    let s = s.trim();
+    let tail = s.rsplit("::").next().unwrap_or(s);
+    if tail.is_empty()
+        || !tail.starts_with(|c: char| c.is_ascii_uppercase())
+        || matches!(
+            tail,
+            "String"
+                | "Vec"
+                | "Option"
+                | "Result"
+                | "Box"
+                | "Arc"
+                | "Rc"
+                | "HashMap"
+                | "HashSet"
+                | "BTreeMap"
+                | "BTreeSet"
+                | "VecDeque"
+                | "Path"
+                | "PathBuf"
+                | "Cow"
+                | "Cell"
+                | "RefCell"
+                | "Mutex"
+                | "RwLock"
+                | "OnceLock"
+                | "PhantomData"
+        )
+    {
+        return None;
+    }
+    Some(s)
 }
