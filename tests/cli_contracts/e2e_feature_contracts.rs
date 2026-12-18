@@ -228,3 +228,153 @@ fn review_export_contract() {
         );
     }
 }
+
+#[test]
+fn refactoring_query_gaps_cli_contract() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+
+    fs::create_dir_all(repo.join("crates/core-lib/src/tests")).unwrap();
+    fs::create_dir_all(repo.join("crates/app-bin/src")).unwrap();
+    fs::write(
+        repo.join("crates/core-lib/Cargo.toml"),
+        "[package]\nname = \"core-lib\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("crates/core-lib/src/lib.rs"),
+        "pub mod a;\npub mod b;\npub const MAGIC: &str = \"ok\";\npub struct QueryArgs { pub q: String }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("crates/core-lib/src/a.rs"),
+        "pub fn fa() { crate::b::fb(); }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("crates/core-lib/src/b.rs"),
+        "pub fn fb() { crate::a::fa(); }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("crates/core-lib/src/tests/core_tests.rs"),
+        "#[test]\nfn t() { let _ = crate::MAGIC; }\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("crates/app-bin/Cargo.toml"),
+        "[package]\nname = \"app-bin\"\nversion = \"0.1.0\"\n\n[dependencies]\ncore-lib = { path = \"../core-lib\" }\n\n[dev-dependencies]\ntempfile = \"3\"\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("crates/app-bin/src/lib.rs"),
+        "use core_lib::QueryArgs;\npub fn run(a: &QueryArgs) -> &'static str { let _ = a; core_lib::MAGIC }\n",
+    )
+    .unwrap();
+
+    let _ = run_json(repo, &["-f", "json", "discover", "."]);
+
+    // 1. `rgctl refs` JSON + text
+    let refs_json = run_json(repo, &["-f", "json", "refs", "QueryArgs"]);
+    assert_eq!(refs_json["schema_version"], 2);
+    assert!(refs_json["total"].as_u64().unwrap() >= 1, "{refs_json}");
+    let refs_text = Command::new(rgctl_bin())
+        .current_dir(repo)
+        .args(["refs", "QueryArgs"])
+        .output()
+        .unwrap();
+    assert!(refs_text.status.success());
+    assert!(
+        !String::from_utf8_lossy(&refs_text.stdout).trim().is_empty(),
+        "human text refs output should not be empty"
+    );
+
+    // 2. `rgctl relations --edge calls --scope crates/core-lib/src --group-by module`
+    let grouped = run_json(
+        repo,
+        &[
+            "-f",
+            "json",
+            "relations",
+            "--edge",
+            "calls",
+            "--scope",
+            "crates/core-lib/src",
+            "--group-by",
+            "module",
+        ],
+    );
+    assert_eq!(grouped["group_by"], "module");
+    assert!(
+        !grouped["groups"].as_array().unwrap().is_empty(),
+        "expected grouped module edges: {grouped}"
+    );
+    assert!(
+        !grouped["cycles"].as_array().unwrap().is_empty(),
+        "expected bidirectional cycle a <-> b: {grouped}"
+    );
+
+    // 3. `rgctl relations --edge dependson --dep-scope runtime|dev`
+    let dep_rt = run_json(
+        repo,
+        &[
+            "-f",
+            "json",
+            "relations",
+            "--edge",
+            "dependson",
+            "--dep-scope",
+            "runtime",
+        ],
+    );
+    assert!(
+        dep_rt["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["target"]["name"] == "core-lib"),
+        "expected runtime core-lib dep: {dep_rt}"
+    );
+    let dep_dev = run_json(
+        repo,
+        &[
+            "-f",
+            "json",
+            "relations",
+            "--edge",
+            "dependson",
+            "--dep-scope",
+            "dev",
+        ],
+    );
+    assert!(
+        dep_dev["edges"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["target"]["name"] == "tempfile"),
+        "expected dev tempfile dep: {dep_dev}"
+    );
+
+    // 4. `rgctl inventory --by crate` + `--by dir`
+    let inv_crate = run_json(repo, &["-f", "json", "inventory", "--by", "crate"]);
+    assert_eq!(inv_crate["by"], "crate");
+    let core_bucket = inv_crate["counts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["key"] == "core-lib")
+        .expect("core-lib crate bucket");
+    assert!(
+        core_bucket["prod_loc"].as_u64().unwrap() > 0,
+        "{core_bucket}"
+    );
+    assert!(
+        core_bucket["test_loc"].as_u64().unwrap() > 0,
+        "{core_bucket}"
+    );
+    assert_eq!(
+        core_bucket["loc"].as_u64().unwrap(),
+        core_bucket["prod_loc"].as_u64().unwrap() + core_bucket["test_loc"].as_u64().unwrap()
+    );
+}

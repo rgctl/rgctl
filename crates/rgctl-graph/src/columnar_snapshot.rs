@@ -902,7 +902,7 @@ impl ColumnarGraphMmap {
     }
 
     /// Stream edges along with their optional 7-byte compact metadata pad.
-    pub(crate) fn for_each_edge_with_pad(
+    pub fn for_each_edge_with_pad(
         &self,
         mut f: impl FnMut(Uuid, Uuid, EdgeType, [u8; 7]) -> Result<()>,
     ) -> Result<()> {
@@ -2034,6 +2034,65 @@ fn encode_node_row(row: &NodeRow) -> [u8; NODE_ROW_SIZE] {
     buf
 }
 
+/// `pad[4]` bitflags for `EdgeType::DependsOn` normalized dependency scope (high nibble; bit 0 is `cross_repo`).
+pub const DEP_SCOPE_RUNTIME_BIT: u8 = 1 << 4;
+/// `pad[4]` bitflag for `dev` / `test` dependency scope.
+pub const DEP_SCOPE_DEV_BIT: u8 = 1 << 5;
+/// `pad[4]` bitflag for `build` dependency scope.
+pub const DEP_SCOPE_BUILD_BIT: u8 = 1 << 6;
+/// `pad[4]` bitflag for `peer` dependency scope.
+pub const DEP_SCOPE_PEER_BIT: u8 = 1 << 7;
+
+/// Encode a canonical or comma-joined dependency scope string into `pad[4]` high-nibble bits.
+pub fn dep_scope_bits_from_str(scope: &str) -> u8 {
+    let mut bits = 0u8;
+    for part in scope.split(',') {
+        match part.trim().to_ascii_lowercase().as_str() {
+            "runtime"
+            | "normal"
+            | "compile"
+            | "dependencies"
+            | "require"
+            | "implementation"
+            | "api"
+            | "runtimeonly"
+            | "compileonly"
+            | "provided"
+            | "optional"
+            | "import"
+            | "dependencymanagement" => bits |= DEP_SCOPE_RUNTIME_BIT,
+            "dev" | "test" | "devdependencies" | "testimplementation" | "testcompileonly"
+            | "testruntimeonly" => bits |= DEP_SCOPE_DEV_BIT,
+            "build" | "build-dependencies" | "builddependencies" => bits |= DEP_SCOPE_BUILD_BIT,
+            "peer" | "peerdependencies" => bits |= DEP_SCOPE_PEER_BIT,
+            _ => {}
+        }
+    }
+    bits
+}
+
+/// Decode `pad[4]` high-nibble dependency scope bits into a canonical comma-joined label.
+pub fn dep_scope_str_from_bits(bits: u8) -> Option<String> {
+    let mut parts = Vec::new();
+    if (bits & DEP_SCOPE_RUNTIME_BIT) != 0 {
+        parts.push("runtime");
+    }
+    if (bits & DEP_SCOPE_DEV_BIT) != 0 {
+        parts.push("dev");
+    }
+    if (bits & DEP_SCOPE_BUILD_BIT) != 0 {
+        parts.push("build");
+    }
+    if (bits & DEP_SCOPE_PEER_BIT) != 0 {
+        parts.push("peer");
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(","))
+    }
+}
+
 pub(crate) fn encode_edge_pad(edge: &Edge) -> [u8; 7] {
     if edge.properties.is_empty() {
         return [0u8; 7];
@@ -2056,7 +2115,12 @@ pub(crate) fn encode_edge_pad(edge: &Edge) -> [u8; 7] {
         pad[2..4].copy_from_slice(&jaccard_bp.to_le_bytes());
     }
     if edge.properties.get("cross_repo").map(String::as_str) == Some("true") {
-        pad[4] = 1;
+        pad[4] |= 1;
+    }
+    if edge.edge_type == EdgeType::DependsOn
+        && let Some(scope) = edge.properties.get("scope")
+    {
+        pad[4] |= dep_scope_bits_from_str(scope);
     }
     if let Some(line) = edge
         .properties
@@ -2111,9 +2175,14 @@ pub(crate) fn edge_from_parts(from: Uuid, to: Uuid, edge_type: EdgeType, pad: [u
                 );
             }
         }
-        if pad[4] == 1 {
+        if (pad[4] & 0x01) != 0 {
             edge.properties
                 .insert("cross_repo".to_string(), "true".to_string());
+        }
+        if edge_type == EdgeType::DependsOn
+            && let Some(scope) = dep_scope_str_from_bits(pad[4] & 0xF0)
+        {
+            edge.properties.insert("scope".to_string(), scope);
         }
         let line = u16::from_le_bytes([pad[5], pad[6]]);
         if line > 0 {

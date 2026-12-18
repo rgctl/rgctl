@@ -15,8 +15,9 @@ Prefer the **Canonical** column in examples and agent workflows. Aliases/façade
 | Session freshness | `status` → `update` | `serve --watch` / `watch` (+ queue) |
 | Symbol lookup | `find` | `query find` |
 | Callers / callees | `callers` / `callees` | `query …`, `cpg calls` |
-| Typed edges | `relations` (`overrides`, `cochangeswith`, …) | `query relations` |
-| Counts | `inventory` | `query inventory` |
+| Symbol references | `refs` | `query refs` |
+| Typed edges | `relations` (`overrides`, `cochangeswith`, `--group-by`, `--dep-scope`) | `query relations` |
+| Counts & LOC | `inventory` (`--by type\|edge\|crate\|dir\|…`) | `query inventory` |
 | Line slice / flow | `slice` (lazy CFG; optional `--function`, `--with-alias`) | `cpg slice`, `cpg flows` |
 | Raw CFG / PDG | `inspect` | `cpg pdg` |
 | Impact | `blast-radius` | — |
@@ -183,10 +184,13 @@ rgctl -f json find --type function --count-only
 rgctl -f json find --annotation @MessageDriven --type class
 rgctl -f json find --annotation @Stateful,@Stateless,@Singleton --type class
 rgctl -f json find '*MDB*' --type class --limit 50          # bare-name suffix scan
-rgctl -f json callers <SYMBOL> --depth 1 --file PATH --class NAME --line N
+rgctl -f json callers <SYMBOL> --depth 1 --file PATH --class NAME --line N [--include-untyped-method-matches]
 rgctl -f json callees <SYMBOL> --depth 1
+rgctl -f json refs <SYMBOL> [--type struct|enum|variable|…] [--edge references|uses|imports|calls|all] [--scope PATH]
 rgctl -f json relations [SYMBOL] --edge annotatedwith --from-type function --to-type annotation --scope pkg
 rgctl -f json relations --edge extends --from-type class   # seedless
+rgctl -f json relations --edge dependson --dep-scope runtime   # runtime|dev|build|peer manifest deps
+rgctl -f json relations --edge calls --scope crates/foo/src --group-by module   # bucketed matrix + cycles[]
 rgctl -f json relations <SYM> --edge overrides --direction both   # cross-language MRO
 rgctl -f json relations "src/checkout.rs" --edge cochangeswith    # needs discover --with-git
 rgctl -f json relations --edge exposesroute --limit 100           # framework routes
@@ -194,6 +198,8 @@ rgctl -f json relations --edge injects --limit 100                # DI wiring
 rgctl -f json inventory --by type   # includes zero-count kinds
 rgctl -f json inventory --by edge
 rgctl -f json inventory --by import-prefix   # javax.ejb / javax.jms / org.eclipse …
+rgctl -f json inventory --by crate  # per-crate files, loc, prod_loc, test_loc
+rgctl -f json inventory --by dir    # per-directory files, loc, prod_loc, test_loc
 rgctl -f json status                # snapshot + index_current / dirty_files
 rgctl update                        # patch structural graph when status is dirty
 rgctl discover . --find '*coolstore*'   # locate candidate project roots (no index)
@@ -201,7 +207,11 @@ rgctl -f json find --annotation @Resource --show-attributes  # needs annotation_
 rgctl -f json query find …          # alias namespace
 ```
 
-**Purpose:** Deterministic mmap structured query (no Cypher, no `MemoryBackend` hydrate). **Agents must use these verbs** — do not invent MATCH strings. Relations `total` is distinct `(source,target,edge)`; duplicates collapse with `occurrences` (`schema_version` ≥ 2). `inventory --by edge` uses the same rule: `count` = distinct, `occurrences` = raw stored edges.
+**Purpose:** Deterministic mmap structured query (no Cypher, no `MemoryBackend` hydrate). **Agents must use these verbs** — do not invent MATCH strings.
+
+- **`relations` JSON fields:** Each entry in `edges[]` carries `source` (edge origin entity, filtered by `--from-type`), `target` (edge destination entity, filtered by `--to-type`), `edge`, `direction`, `occurrences` (raw stored edge instances collapsed into that distinct `(source, target, edge)` relationship; `total` is the distinct count, `schema_version` ≥ 2), and optional `dep_scope` on `dependson` edges. Passing `--group-by file|module|dir` aggregates edges into `groups[]` (`source`, `target`, `count`, `occurrences`, excluding self-loops) and reports bidirectional dependency cut-sets in `cycles[]` (`a`, `b`, `a_to_b`, `b_to_a`).
+- **`refs` limitations:** `rgctl refs <SYMBOL>` queries typed AST/graph edges (`References`, `Uses`, `Instantiates`, `Implements`, `Extends`, `AnnotatedWith`, `Injects`, and optionally `Calls`) across symbols and imports. For untyped string literals (such as HTTP route strings `"/api/query"` or CLI subcommand literals), use text search (`rg`).
+- **`inventory`:** `--by edge` uses the same rule as `relations`: `count` = distinct, `occurrences` = raw stored edges. `--by crate` and `--by dir` report hot-column `files`, `loc`, `prod_loc`, and `test_loc` rollups across workspace crates/directories.
 
 **Notable edges:** `overrides` (cross-language MRO / polymorphic dispatch), `cochangeswith` (git temporal co-change from `discover --with-git`), `exposesroute` / `injects` (framework routes & DI from compiled `frameworks.bin`).
 

@@ -43,29 +43,83 @@ pub fn extract_declarations(path: &Path, source: &[u8]) -> Vec<DependencyDeclara
     }
 }
 
-/// Extract Dependency symbols and File→Dependency `DependsOn` relations.
+/// Normalize ecosystem dependency scopes to canonical values (`runtime` | `dev` | `build` | `peer`).
+pub fn normalize_dep_scope(raw: Option<&str>) -> &'static str {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "runtime";
+    };
+    match s.to_ascii_lowercase().as_str() {
+        "dev" | "test" | "devdependencies" | "testimplementation" | "testcompileonly"
+        | "testruntimeonly" => "dev",
+        "build" | "build-dependencies" | "builddependencies" => "build",
+        "peer" | "peerdependencies" => "peer",
+        _ => "runtime",
+    }
+}
+
+/// Extract declared package identity `(ecosystem, package_name)` from a build manifest.
+pub fn extract_package_identity(path: &Path, source: &[u8]) -> Option<(&'static str, String)> {
+    let basename = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match basename.as_str() {
+        "cargo.toml" => cargo::extract_package_name(source).map(|n| ("cargo", n)),
+        "package.json" => npm::extract_package_name(source).map(|n| ("npm", n)),
+        "pom.xml" => maven::extract_package_name(source).map(|n| ("maven", n)),
+        "go.mod" => go_mod::extract_package_name(source).map(|n| ("golang", n)),
+        _ => None,
+    }
+}
+
+/// Extract Dependency symbols, workspace Package symbols, and `DependsOn` relations.
 pub fn extract_manifest(path: &Path, source: &[u8]) -> (Vec<Symbol>, Vec<Relation>) {
-    declarations_to_graph(path, extract_declarations(path, source))
+    let pkg = extract_package_identity(path, source);
+    declarations_to_graph(path, pkg, extract_declarations(path, source))
 }
 
 fn declarations_to_graph(
     path: &Path,
+    package_identity: Option<(&'static str, String)>,
     decls: Vec<DependencyDeclaration>,
 ) -> (Vec<Symbol>, Vec<Relation>) {
     let file = path.to_string_lossy().to_string();
-    let mut symbols = Vec::with_capacity(decls.len());
-    let mut relations = Vec::with_capacity(decls.len());
+    let mut symbols = Vec::with_capacity(decls.len() + usize::from(package_identity.is_some()));
+    let mut relations = Vec::with_capacity(decls.len() * 2);
+
+    let pkg_qn = package_identity.map(|(eco, name)| {
+        let qn = format!("pkg:{eco}:{name}");
+        symbols.push(Symbol {
+            name: name.clone(),
+            symbol_type: SymbolType::Module,
+            qualified_name: Some(qn.clone()),
+            location: loc(path, 1, 1),
+            signature: Some(format!("{eco}:{name}")),
+            metadata: serde_json::json!({
+                "ecosystem": eco,
+                "manifest_package": true,
+            }),
+            ..Default::default()
+        });
+        qn
+    });
+
     for d in decls {
+        let norm_scope = normalize_dep_scope(d.scope.as_deref());
         let qn = format!("{}:{}", d.ecosystem, d.name);
         let mut meta = serde_json::json!({
             "ecosystem": d.ecosystem,
             "optional": d.optional,
+            "scope": norm_scope,
         });
         if let Some(v) = &d.version_requirement {
             meta["version"] = serde_json::Value::String(v.clone());
         }
-        if let Some(s) = &d.scope {
-            meta["scope"] = serde_json::Value::String(s.clone());
+        if let Some(raw_s) = &d.scope
+            && raw_s != norm_scope
+        {
+            meta["raw_scope"] = serde_json::Value::String(raw_s.clone());
         }
         if d.unresolved {
             meta["unresolved"] = serde_json::Value::Bool(true);
@@ -84,16 +138,32 @@ fn declarations_to_graph(
             metadata: meta,
             ..Default::default()
         });
+        let rel_meta = serde_json::json!({
+            "ecosystem": d.ecosystem,
+            "scope": norm_scope,
+        });
         relations.push(Relation {
             from: file.clone(),
-            to: d.name,
+            to: d.name.clone(),
             relation_type: RelationType::DependsOn,
-            location: d.location,
-            metadata: serde_json::json!({ "ecosystem": d.ecosystem }),
+            location: d.location.clone(),
+            metadata: rel_meta.clone(),
             to_qualified_hint: None,
             to_type_hint: Some("dependency".to_string()),
             ..Default::default()
         });
+        if let Some(ref from_pkg_qn) = pkg_qn {
+            relations.push(Relation {
+                from: from_pkg_qn.clone(),
+                to: d.name.clone(),
+                relation_type: RelationType::DependsOn,
+                location: d.location,
+                metadata: rel_meta,
+                to_qualified_hint: Some(format!("pkg:{}:{}", d.ecosystem, d.name)),
+                to_type_hint: Some("manifest_package".to_string()),
+                ..Default::default()
+            });
+        }
     }
     (symbols, relations)
 }

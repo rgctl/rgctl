@@ -2906,3 +2906,301 @@ fn parallel_pass2_matches_single_thread_snapshot_digest_bit_for_bit() {
         "1-thread and 4-thread Pass-2 snapshot digests must match bit-for-bit"
     );
 }
+
+#[test]
+fn rust_cross_crate_closures_builders_and_tests_resolve_calls() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+
+    // Crate 1: rgctl-svc (defines `query::run_query` + `QueryArgs` + `GRAPH_DIR`)
+    std::fs::create_dir_all(root.join("crates/rgctl-svc/src")).unwrap();
+    std::fs::write(
+        root.join("crates/rgctl-svc/Cargo.toml"),
+        "[package]\nname = \"rgctl-svc\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("crates/rgctl-svc/src/lib.rs"),
+        "pub mod query;\npub use query::{QueryArgs, run_query};\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("crates/rgctl-svc/src/query.rs"),
+        "pub const GRAPH_DIR: &str = \".rgctl\";\npub struct QueryArgs { pub q: String }\npub fn run_query(_args: &QueryArgs) -> usize { 1 }\n",
+    )
+    .unwrap();
+
+    // Crate 2: rgctl-anl (defines `BlastRadiusAnalyzer` with fluent builder + `BlastRadiusEngine`)
+    std::fs::create_dir_all(root.join("crates/rgctl-anl/src")).unwrap();
+    std::fs::write(
+        root.join("crates/rgctl-anl/Cargo.toml"),
+        "[package]\nname = \"rgctl-anl\"\nversion = \"0.1.0\"\n\n[dependencies]\nrgctl-svc = { path = \"../rgctl-svc\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("crates/rgctl-anl/src/lib.rs"),
+        "pub mod blast;\npub use blast::{BlastRadiusAnalyzer, BlastRadiusEngine};\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("crates/rgctl-anl/src/blast.rs"),
+        r#"
+pub struct BlastRadiusAnalyzer;
+impl BlastRadiusAnalyzer {
+    pub fn new() -> Self { BlastRadiusAnalyzer }
+    pub fn with_flow_cache(self, _c: usize) -> Self { self }
+    pub fn analyze(&self) -> usize { 42 }
+}
+pub struct BlastRadiusEngine;
+impl BlastRadiusEngine {
+    pub fn build() -> Result<Self, ()> { Ok(BlastRadiusEngine) }
+    pub fn analyze_with_policy(&self) -> usize { 7 }
+}
+"#,
+    )
+    .unwrap();
+
+    // Root crate: calls inside spawn_blocking closure + tests/ + benches/
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nrgctl-svc = { path = \"crates/rgctl-svc\" }\n\n[dev-dependencies]\nrgctl-anl = { path = \"crates/rgctl-anl\" }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("src/lib.rs"),
+        r#"
+use rgctl_svc::query::run_query;
+use rgctl_svc::QueryArgs;
+
+fn spawn_blocking<F: FnOnce() -> usize>(f: F) -> usize { f() }
+
+pub fn api_handler() -> usize {
+    let args = QueryArgs { q: String::new() };
+    let _dir = rgctl_svc::query::GRAPH_DIR;
+    spawn_blocking(move || run_query(&args))
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("tests/integration.rs"),
+        r#"
+use rgctl_anl::{BlastRadiusAnalyzer, BlastRadiusEngine};
+
+pub fn test_fluent_and_engine() -> Result<usize, ()> {
+    let a = BlastRadiusAnalyzer::new()
+        .with_flow_cache(1)
+        .analyze();
+    let engine = BlastRadiusEngine::build()?;
+    let b = (|| engine.analyze_with_policy())();
+    Ok(a + b)
+}
+"#,
+    )
+    .unwrap();
+
+    let out_dir = tempfile::tempdir().unwrap();
+    let snap = out_dir.path().join("graph.snapshot.bin");
+    let mut cfg = rgctl_pipeline::PipelineConfig::default();
+    cfg.show_progress = false;
+    cfg.thread_count = Some(2);
+    let pipeline = rgctl_pipeline::ProcessingPipeline::with_config(
+        std::sync::Arc::new(rgctl_languages::default_registry()),
+        cfg,
+    );
+    pipeline
+        .process_repository_to_snapshot(root, &snap, Some(out_dir.path()))
+        .unwrap();
+
+    let store = rgctl_graph::SnapshotNodeStore::open(&snap).unwrap();
+    let q = rgctl_graph::StructuredQuery::new(&store);
+
+    // 1. Cross-crate call inside spawn_blocking closure
+    let rq_callers = q
+        .call_neighbors("run_query", true, 1, &rgctl_graph::QueryFilters::default())
+        .unwrap();
+    assert!(
+        rq_callers.neighbors.iter().any(|n| n.name == "api_handler"),
+        "expected api_handler in run_query callers: {:?}",
+        rq_callers.neighbors
+    );
+
+    // 2. Fluent builder chain call in tests/
+    let wfc_callers = q
+        .call_neighbors(
+            "with_flow_cache",
+            true,
+            1,
+            &rgctl_graph::QueryFilters::default(),
+        )
+        .unwrap();
+    assert!(
+        wfc_callers
+            .neighbors
+            .iter()
+            .any(|n| n.name == "test_fluent_and_engine"),
+        "expected test_fluent_and_engine in with_flow_cache callers: {:?}",
+        wfc_callers.neighbors
+    );
+
+    // 3. Constructor let-binding + closure call in tests/
+    let awp_callers = q
+        .call_neighbors(
+            "analyze_with_policy",
+            true,
+            1,
+            &rgctl_graph::QueryFilters::default(),
+        )
+        .unwrap();
+    assert!(
+        awp_callers
+            .neighbors
+            .iter()
+            .any(|n| n.name == "test_fluent_and_engine"),
+        "expected test_fluent_and_engine in analyze_with_policy callers: {:?}",
+        awp_callers.neighbors
+    );
+
+    // 4. Cross-crate refs for QueryArgs struct and GRAPH_DIR constant
+    let qa_refs = q
+        .refs(
+            "QueryArgs",
+            rgctl_graph::RefsEdgeFilter::Default,
+            &rgctl_graph::QueryFilters::default(),
+        )
+        .unwrap();
+    assert!(
+        qa_refs
+            .references
+            .iter()
+            .any(|r| r.node.name == "api_handler"),
+        "expected api_handler in QueryArgs refs: {:?}",
+        qa_refs.references
+    );
+    let gd_refs = q
+        .refs(
+            "GRAPH_DIR",
+            rgctl_graph::RefsEdgeFilter::Default,
+            &rgctl_graph::QueryFilters::default(),
+        )
+        .unwrap();
+    assert!(
+        gd_refs
+            .references
+            .iter()
+            .any(|r| r.node.name == "api_handler"),
+        "expected api_handler in GRAPH_DIR refs: {:?}",
+        gd_refs.references
+    );
+
+    // 5. Intra-workspace Package -> Package DependsOn edges filtered by --dep-scope
+    let runtime_deps = q
+        .relations(
+            None,
+            EdgeType::DependsOn,
+            rgctl_graph::RelationDirection::Out,
+            Some(NodeType::Module),
+            Some(NodeType::Module),
+            1,
+            &rgctl_graph::QueryFilters {
+                dep_scope: Some(rgctl_graph::DepScopeFilter::Runtime),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        runtime_deps
+            .edges
+            .iter()
+            .any(|e| e.source.name == "app" && e.target.name == "rgctl-svc"),
+        "expected runtime Package->Package edge app -> rgctl-svc: {:?}",
+        runtime_deps.edges
+    );
+    assert!(
+        !runtime_deps
+            .edges
+            .iter()
+            .any(|e| e.source.name == "app" && e.target.name == "rgctl-anl"),
+        "dev dep app -> rgctl-anl must be excluded from runtime scope: {:?}",
+        runtime_deps.edges
+    );
+
+    let dev_deps = q
+        .relations(
+            None,
+            EdgeType::DependsOn,
+            rgctl_graph::RelationDirection::Out,
+            Some(NodeType::Module),
+            Some(NodeType::Module),
+            1,
+            &rgctl_graph::QueryFilters {
+                dep_scope: Some(rgctl_graph::DepScopeFilter::Dev),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        dev_deps
+            .edges
+            .iter()
+            .any(|e| e.source.name == "app" && e.target.name == "rgctl-anl"),
+        "expected dev Package->Package edge app -> rgctl-anl: {:?}",
+        dev_deps.edges
+    );
+}
+
+#[test]
+fn manifest_scope_normalization_and_workspace_links_for_npm_and_maven() {
+    let npm_pkg_a = br#"{"name":"@acme/web","dependencies":{"@acme/shared":"1.0.0"},"devDependencies":{"jest":"29.0.0"},"peerDependencies":{"react":"^18.0.0"}}"#;
+    let npm_pkg_b = br#"{"name":"@acme/shared","dependencies":{}}"#;
+    let (syms_a, rels_a) =
+        crate::manifests::extract_manifest(Path::new("packages/web/package.json"), npm_pkg_a);
+    let (syms_b, _rels_b) =
+        crate::manifests::extract_manifest(Path::new("packages/shared/package.json"), npm_pkg_b);
+    assert!(
+        syms_a
+            .iter()
+            .any(|s| s.name == "@acme/web" && s.symbol_type == SymbolType::Module)
+    );
+    assert!(
+        syms_b
+            .iter()
+            .any(|s| s.name == "@acme/shared" && s.symbol_type == SymbolType::Module)
+    );
+    assert!(rels_a.iter().any(|r| r.to == "@acme/shared"
+        && r.metadata.get("scope").and_then(|v| v.as_str()) == Some("runtime")));
+    assert!(
+        rels_a
+            .iter()
+            .any(|r| r.to == "jest"
+                && r.metadata.get("scope").and_then(|v| v.as_str()) == Some("dev"))
+    );
+    assert!(rels_a.iter().any(
+        |r| r.to == "react" && r.metadata.get("scope").and_then(|v| v.as_str()) == Some("peer")
+    ));
+
+    let maven_pom = br#"<project>
+      <groupId>com.acme</groupId>
+      <artifactId>orders</artifactId>
+      <dependencies>
+        <dependency><groupId>com.acme</groupId><artifactId>core</artifactId><scope>compile</scope></dependency>
+        <dependency><groupId>org.junit.jupiter</groupId><artifactId>junit-jupiter</artifactId><scope>test</scope></dependency>
+      </dependencies>
+    </project>"#;
+    let (msyms, mrels) = crate::manifests::extract_manifest(Path::new("orders/pom.xml"), maven_pom);
+    assert!(
+        msyms
+            .iter()
+            .any(|s| s.name == "com.acme:orders" && s.symbol_type == SymbolType::Module)
+    );
+    assert!(mrels.iter().any(|r| r.to == "com.acme:core"
+        && r.metadata.get("scope").and_then(|v| v.as_str()) == Some("runtime")));
+    assert!(
+        mrels
+            .iter()
+            .any(|r| r.to == "org.junit.jupiter:junit-jupiter"
+                && r.metadata.get("scope").and_then(|v| v.as_str()) == Some("dev"))
+    );
+}

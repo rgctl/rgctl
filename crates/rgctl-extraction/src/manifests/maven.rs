@@ -4,6 +4,22 @@ use super::{DependencyDeclaration, loc};
 use std::collections::HashMap;
 use std::path::Path;
 
+pub fn extract_package_name(source: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(source).ok()?;
+    let doc = roxmltree::Document::parse(text).ok()?;
+    let root = doc.root_element();
+    let artifact = child_text(root, "artifactId")?;
+    let group = child_text(root, "groupId").or_else(|| {
+        root.children()
+            .find(|n| n.is_element() && n.tag_name().name() == "parent")
+            .and_then(|p| child_text(p, "groupId"))
+    });
+    Some(match group {
+        Some(g) => format!("{g}:{artifact}"),
+        None => artifact,
+    })
+}
+
 pub fn extract(path: &Path, source: &[u8]) -> Vec<DependencyDeclaration> {
     let Ok(text) = std::str::from_utf8(source) else {
         return Vec::new();

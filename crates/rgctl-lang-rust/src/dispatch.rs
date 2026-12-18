@@ -1,7 +1,7 @@
 //! Rust source dispatch facts; declaration identities remain owned by the identity helper.
 use rgctl_plugin_api::{
-    BindingVisibility, CallBinding, CallDispatch, DispatchKind, Relation, RelationType, Symbol,
-    SymbolType,
+    BindingVisibility, CallBinding, CallDispatch, DispatchKind, ReceiverTypeLookup, Relation,
+    RelationType, Symbol, SymbolType,
 };
 use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
@@ -22,6 +22,7 @@ struct CallableScope {
 #[derive(Default)]
 pub(crate) struct DispatchIndex<'source> {
     types: HashSet<Box<str>>,
+    import_targets: HashMap<Box<str>, Box<str>>,
     type_visibility: Option<rgctl_plugin_api::BindingVisibility<'source>>,
     declared_types: HashMap<(usize, usize), Option<Box<str>>>,
     generic_tokens: HashSet<(usize, usize)>,
@@ -41,6 +42,18 @@ impl<'source> DispatchIndex<'source> {
         }) {
             let qualified = symbol.qualified_name.as_deref().unwrap_or(&symbol.name);
             index.types.insert(qualified.into());
+        }
+        for symbol in symbols.iter() {
+            if let Some(binding) = &symbol.import_binding
+                && !binding.local.is_empty()
+                && binding.local.as_ref() != "*"
+                && !binding.target.is_empty()
+            {
+                index
+                    .import_targets
+                    .entry(binding.local.clone())
+                    .or_insert_with(|| binding.target.clone());
+            }
         }
         for symbol in symbols.iter_mut().filter(|symbol| {
             matches!(
@@ -189,17 +202,18 @@ impl<'source> DispatchIndex<'source> {
                 && let Some(pattern) = node.child_by_field_name("pattern")
                 && let Some(identifier) = Self::plain_binding(pattern)
             {
-                let ty = node.child_by_field_name("type").or_else(|| {
+                let explicit = node
+                    .child_by_field_name("type")
+                    .and_then(Self::receiver_type_node)
+                    .and_then(|ty| ty.utf8_text(source).ok().map(|s| (s, ty.start_byte())));
+                let inferred = explicit.or_else(|| {
                     node.child_by_field_name("value")
-                        .filter(|value| value.kind() == "struct_expression")
-                        .and_then(|value| value.child_by_field_name("name"))
+                        .and_then(|val| Self::infer_expr_type_spelling(val, source))
                 });
-                if let Some(ty) = ty.and_then(Self::receiver_type_node)
-                    && let Ok(spelling) = ty.utf8_text(source)
-                {
+                if let Some((spelling, at)) = inferred {
                     index.value_types.insert(
                         (identifier.start_byte(), identifier.end_byte()),
-                        (spelling.into(), ty.start_byte()),
+                        (spelling.into(), at),
                     );
                 }
             }
@@ -375,6 +389,117 @@ impl<'source> DispatchIndex<'source> {
         None
     }
 
+    /// Iteratively infer the receiver type spelling of a Rust expression:
+    /// - `struct_expression`: `Foo { ... }` -> `Foo`
+    /// - associated constructor/factory calls: `Foo::new(...)`, `pkg::Foo::build(...)` -> `Foo` / `pkg::Foo`
+    /// - fluent builder / passthrough chains: `Foo::new().with_x().unwrap()` -> `Foo`
+    /// - wrappers: `expr?`, `expr.await`, `&expr`, `(expr)`
+    fn infer_expr_type_spelling<'a>(
+        mut expr: Node<'_>,
+        source: &'a [u8],
+    ) -> Option<(&'a str, usize)> {
+        for _ in 0..MAX_DEPTH {
+            match expr.kind() {
+                "try_expression" | "await_expression" | "parenthesized_expression" => {
+                    expr = expr.named_child(0)?;
+                }
+                "reference_expression" => {
+                    expr = expr
+                        .child_by_field_name("value")
+                        .or_else(|| expr.named_child(0))?;
+                }
+                "struct_expression" => {
+                    let name = expr.child_by_field_name("name")?;
+                    let ty = Self::receiver_type_node(name)?;
+                    let spelling = ty.utf8_text(source).ok()?.trim();
+                    return (!spelling.is_empty()).then_some((spelling, ty.start_byte()));
+                }
+                "call_expression" => {
+                    let mut func = expr.child_by_field_name("function")?;
+                    for _ in 0..32 {
+                        if func.kind() != "generic_function" {
+                            break;
+                        }
+                        func = func.child_by_field_name("function")?;
+                    }
+                    match func.kind() {
+                        "scoped_identifier" => {
+                            let path = func.child_by_field_name("path")?;
+                            let method = func
+                                .child_by_field_name("name")
+                                .and_then(|n| n.utf8_text(source).ok())?;
+                            if !is_rust_constructor_method(method) {
+                                return None;
+                            }
+                            let raw_path = path.utf8_text(source).ok()?.trim();
+                            let tail = raw_path.rsplit("::").next().unwrap_or(raw_path);
+                            if tail.starts_with(|c: char| c.is_ascii_uppercase()) {
+                                return Some((raw_path, path.start_byte()));
+                            }
+                            return None;
+                        }
+                        "field_expression" => {
+                            let field = func
+                                .child_by_field_name("field")
+                                .and_then(|n| n.utf8_text(source).ok())?;
+                            if !is_rust_fluent_passthrough(field) {
+                                return None;
+                            }
+                            expr = func.child_by_field_name("value")?;
+                        }
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn external_receiver_lookup(&self, spelling: &str, at: usize) -> Option<ReceiverTypeLookup> {
+        let spelling = spelling.trim();
+        if spelling.is_empty() || spelling == "Self" {
+            return None;
+        }
+        // Do not override a local type alias declaration (explicitly mapped to None).
+        if let Some(binding) = self
+            .type_visibility
+            .as_ref()
+            .and_then(|visibility| visibility.binding_at(spelling, at))
+            && let Some(token) = binding.identifier
+            && self.declared_types.contains_key(&token)
+        {
+            return None;
+        }
+        let tail = spelling.rsplit("::").next().unwrap_or(spelling);
+        if !tail.starts_with(|c: char| c.is_ascii_uppercase()) || is_rust_stdlib_type(tail) {
+            return None;
+        }
+        let mut scopes: Vec<Vec<Box<str>>> = Vec::new();
+        if let Some((head, rest)) = spelling.split_once("::") {
+            let expanded = if let Some(rooted) = spelling.strip_prefix("crate::") {
+                rooted.to_string()
+            } else if let Some(target) = self.import_targets.get(head) {
+                format!("{target}::{rest}")
+            } else {
+                spelling.trim_start_matches("::").to_string()
+            };
+            scopes.push(vec![expanded.into()]);
+            scopes.push(vec![tail.into()]);
+        } else if let Some(imported) = self.import_targets.get(spelling) {
+            let normalized = imported
+                .strip_prefix("crate::")
+                .unwrap_or(imported.as_ref());
+            scopes.push(vec![normalized.into()]);
+            if normalized != spelling {
+                scopes.push(vec![spelling.into()]);
+            }
+        } else {
+            scopes.push(vec![spelling.into()]);
+        }
+        Some(ReceiverTypeLookup { scopes })
+    }
+
     pub(crate) fn call_binding(call: Node<'_>) -> CallBinding {
         let Some(mut function) = call.child_by_field_name("function") else {
             return CallBinding::Named;
@@ -409,19 +534,81 @@ impl<'source> DispatchIndex<'source> {
         else {
             return;
         };
+        let mut external_lookup: Option<ReceiverTypeLookup> = None;
         let receiver = function.child_by_field_name("value").and_then(|value| {
-            let spelling = value.utf8_text(source).ok()?;
             if value.kind() == "self" {
                 return from.dispatch_owner.clone().map(Receiver::Concrete);
             }
-            if value.kind() != "identifier" {
-                return None;
+            // Direct identifier bound to a typed parameter/local, or fluent call chain / struct expr.
+            let (ty_spelling, ty_at) = if value.kind() == "identifier" {
+                let spelling = value.utf8_text(source).ok()?;
+                let binding = visibility.binding_at(spelling, function.start_byte())?;
+                // Bound-but-untyped locals deliberately mask outer parameter types.
+                let token = binding.identifier?;
+                let (ty, at) = self.value_types.get(&token)?;
+                (ty.as_ref(), *at)
+            } else {
+                // Walk fluent builder chains / wrappers back to either a constructor call or a typed identifier.
+                let mut cur = value;
+                let mut found = None;
+                for _ in 0..MAX_DEPTH {
+                    if let Some((sp, at)) = Self::infer_expr_type_spelling(cur, source) {
+                        found = Some((sp, at));
+                        break;
+                    }
+                    match cur.kind() {
+                        "try_expression" | "await_expression" | "parenthesized_expression" => {
+                            let Some(inner) = cur.named_child(0) else {
+                                break;
+                            };
+                            cur = inner;
+                        }
+                        "reference_expression" => {
+                            let Some(inner) = cur
+                                .child_by_field_name("value")
+                                .or_else(|| cur.named_child(0))
+                            else {
+                                break;
+                            };
+                            cur = inner;
+                        }
+                        "call_expression" => {
+                            let Some(func) = cur.child_by_field_name("function") else {
+                                break;
+                            };
+                            if func.kind() == "field_expression"
+                                && func
+                                    .child_by_field_name("field")
+                                    .and_then(|f| f.utf8_text(source).ok())
+                                    .is_some_and(is_rust_fluent_passthrough)
+                                && let Some(next_val) = func.child_by_field_name("value")
+                            {
+                                cur = next_val;
+                                continue;
+                            }
+                            break;
+                        }
+                        "identifier" => {
+                            if let Ok(spelling) = cur.utf8_text(source)
+                                && let Some(binding) =
+                                    visibility.binding_at(spelling, cur.start_byte())
+                                && let Some(token) = binding.identifier
+                                && let Some((ty, at)) = self.value_types.get(&token)
+                            {
+                                found = Some((ty.as_ref(), *at));
+                            }
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+                found?
+            };
+            let resolved = self.receiver_type(ty_spelling, from, ty_at);
+            if matches!(resolved, Receiver::Unknown) {
+                external_lookup = self.external_receiver_lookup(ty_spelling, ty_at);
             }
-            let binding = visibility.binding_at(spelling, function.start_byte())?;
-            // Bound-but-untyped locals deliberately mask outer parameter types.
-            let token = binding.identifier?;
-            let (ty, at) = self.value_types.get(&token)?;
-            Some(self.receiver_type(ty, from, *at))
+            Some(resolved)
         });
         let owner = match receiver {
             Some(Receiver::Concrete(owner)) => Some(owner),
@@ -458,6 +645,11 @@ impl<'source> DispatchIndex<'source> {
                     selector: None,
                 })
             });
+            relation.receiver_type_lookup = if owner.is_none() {
+                external_lookup.as_ref().map(|l| Box::new(l.clone()))
+            } else {
+                None
+            };
         }
     }
 
@@ -617,4 +809,73 @@ impl<'source> DispatchIndex<'source> {
             relation.indirect_call = true;
         }
     }
+}
+
+fn is_rust_constructor_method(name: &str) -> bool {
+    matches!(
+        name,
+        "new" | "default" | "build" | "open" | "create" | "builder" | "empty" | "load" | "init"
+    ) || name.starts_with("new_")
+        || name.starts_with("from_")
+        || name.starts_with("with_")
+        || name.starts_with("open_")
+}
+
+fn is_rust_fluent_passthrough(name: &str) -> bool {
+    matches!(
+        name,
+        "unwrap"
+            | "expect"
+            | "clone"
+            | "ok"
+            | "as_ref"
+            | "as_mut"
+            | "deref"
+            | "borrow"
+            | "into_inner"
+            | "build"
+    ) || name.starts_with("with_")
+        || name.starts_with("set_")
+        || name.starts_with("add_")
+        || name.starts_with("enable_")
+        || name.starts_with("disable_")
+        || name.starts_with("for_")
+        || name.starts_with("in_")
+}
+
+fn is_rust_stdlib_type(name: &str) -> bool {
+    matches!(
+        name,
+        "String"
+            | "Vec"
+            | "Option"
+            | "Result"
+            | "Box"
+            | "Arc"
+            | "Rc"
+            | "HashMap"
+            | "HashSet"
+            | "BTreeMap"
+            | "BTreeSet"
+            | "VecDeque"
+            | "Path"
+            | "PathBuf"
+            | "OsStr"
+            | "OsString"
+            | "Cow"
+            | "Cell"
+            | "RefCell"
+            | "Mutex"
+            | "RwLock"
+            | "OnceLock"
+            | "Pin"
+            | "PhantomData"
+            | "Duration"
+            | "Instant"
+            | "File"
+            | "BufReader"
+            | "BufWriter"
+            | "Value"
+            | "Map"
+    )
 }

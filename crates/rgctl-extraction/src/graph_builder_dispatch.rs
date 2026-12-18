@@ -585,10 +585,47 @@ impl GraphBuilder {
         lookup: &rgctl_plugin_api::ReceiverTypeLookup,
         relation: &Relation,
     ) -> Option<Uuid> {
+        let is_rust = relation.language_str() == Some("rust");
         for scope in &lookup.scopes {
             let mut selected = None;
             for name in scope {
                 if let Some(ids) = self.symbols_by_qualified.get(name.as_ref()) {
+                    for id in ids.iter().filter(|id| {
+                        self.dispatch_type_kinds.contains_key(id)
+                            && !self.external_stub_ids.contains(id)
+                            && self.call_language_compatible(id, relation)
+                    }) {
+                        if selected.is_some_and(|previous| previous != *id) {
+                            return None;
+                        }
+                        selected = Some(*id);
+                    }
+                }
+                if is_rust
+                    && name.contains("::")
+                    && let Some(id) = self
+                        .resolve_rust_crate_path(
+                            name,
+                            &relation.location.file,
+                            false,
+                            Some(relation),
+                        )
+                        .filter(|id| {
+                            self.dispatch_type_kinds.contains_key(id)
+                                && !self.external_stub_ids.contains(id)
+                        })
+                {
+                    if selected.is_some_and(|previous| previous != id) {
+                        return None;
+                    }
+                    selected = Some(id);
+                }
+                if is_rust
+                    && selected.is_none()
+                    && !name.contains("::")
+                    && let Some(ids) = self.symbols_by_suffix.get(name.as_ref())
+                    && ids.len() <= 16
+                {
                     for id in ids.iter().filter(|id| {
                         self.dispatch_type_kinds.contains_key(id)
                             && !self.external_stub_ids.contains(id)

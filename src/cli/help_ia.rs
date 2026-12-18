@@ -28,6 +28,7 @@ const GROUPS: &[(&str, &[&str])] = &[
             "find",
             "callers",
             "callees",
+            "refs",
             "relations",
             "inventory",
             "query",

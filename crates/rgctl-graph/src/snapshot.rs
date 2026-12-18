@@ -217,6 +217,27 @@ impl MmappedGraphSnapshot {
         Ok(())
     }
 
+    /// Stream edges along with their compact 7-byte metadata pad.
+    pub fn for_each_edge_with_pad(
+        &self,
+        mut f: impl FnMut(Uuid, Uuid, EdgeType, [u8; 7]) -> Result<()>,
+    ) -> Result<()> {
+        match &self.backing {
+            SnapshotBacking::Legacy(p) => {
+                for e in &p.edges {
+                    f(
+                        e.from,
+                        e.to,
+                        e.edge_type,
+                        crate::columnar_snapshot::encode_edge_pad(e),
+                    )?;
+                }
+            }
+            SnapshotBacking::Columnar(c) => c.for_each_edge_with_pad(f)?,
+        }
+        Ok(())
+    }
+
     /// Columnar view when available.
     pub fn columnar(&self) -> Option<&ColumnarGraphMmap> {
         match &self.backing {
@@ -431,6 +452,14 @@ impl SnapshotNodeStore {
     /// Stream edges without allocating a full topology `Vec`.
     pub fn for_each_edge(&self, f: impl FnMut(Uuid, Uuid, EdgeType) -> Result<()>) -> Result<()> {
         self.snapshot.for_each_edge(f)
+    }
+
+    /// Stream edges along with their compact 7-byte metadata pad.
+    pub fn for_each_edge_with_pad(
+        &self,
+        f: impl FnMut(Uuid, Uuid, EdgeType, [u8; 7]) -> Result<()>,
+    ) -> Result<()> {
+        self.snapshot.for_each_edge_with_pad(f)
     }
 
     /// Columnar mmap view when the snapshot uses v2 layout.

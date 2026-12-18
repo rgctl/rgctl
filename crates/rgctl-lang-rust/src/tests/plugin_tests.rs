@@ -531,3 +531,183 @@ struct AppState { name: String }
         result.relations
     );
 }
+
+#[test]
+fn extracts_pub_use_alias_wildcard_and_function_body_use() {
+    let source = br#"
+pub use rgctl_gql as gql;
+pub use rgctl_pipeline::prelude::*;
+
+fn run() {
+    use crate::gql::execute;
+    let _ = execute();
+}
+"#;
+    let plugin = RustPlugin::new().unwrap();
+    let result = plugin.extract_all(Path::new("src/lib.rs"), source).unwrap();
+    let imports: Vec<_> = result
+        .symbols
+        .iter()
+        .filter(|s| s.symbol_type == SymbolType::Import)
+        .collect();
+
+    assert!(
+        imports
+            .iter()
+            .any(|s| s.name == "gql" && s.qualified_name.as_deref() == Some("rgctl_gql")),
+        "pub use alias missing: {imports:?}"
+    );
+    assert!(
+        imports.iter().any(|s| {
+            s.name == "*" && s.qualified_name.as_deref() == Some("rgctl_pipeline::prelude::*")
+        }),
+        "wildcard path missing: {imports:?}"
+    );
+    assert!(
+        imports
+            .iter()
+            .any(|s| s.name == "execute"
+                && s.qualified_name.as_deref() == Some("crate::gql::execute")),
+        "function-body use missing: {imports:?}"
+    );
+}
+
+#[test]
+fn extracts_const_static_and_qualified_constant_references() {
+    let source = br#"
+pub const GRAPH_DIR: &str = ".rgctl";
+pub(crate) static COUNTER: usize = 0;
+const _: usize = 1;
+
+pub struct Config;
+impl Config {
+    pub const DEFAULT_LIMIT: usize = 50;
+}
+
+pub fn use_consts() -> (&'static str, usize) {
+    let a = rgctl_graph::code_graph::GRAPH_DIR;
+    let b = crate::config::MAX_ITEMS;
+    (a, b)
+}
+"#;
+    let plugin = RustPlugin::new().unwrap();
+    let result = plugin
+        .extract_all(Path::new("src/code_graph.rs"), source)
+        .unwrap();
+
+    let graph_dir = result
+        .symbols
+        .iter()
+        .find(|s| s.name == "GRAPH_DIR" && s.symbol_type == SymbolType::Variable)
+        .expect("GRAPH_DIR const extracted");
+    assert_eq!(
+        graph_dir.qualified_name.as_deref(),
+        Some("code_graph::GRAPH_DIR")
+    );
+    assert_eq!(graph_dir.visibility, SymbolVisibility::Public);
+    assert!(graph_dir.modifiers.contains(&"const".to_string()));
+    assert_eq!(graph_dir.return_type.as_deref(), Some("&str"));
+    assert!(graph_dir.start_byte.is_some());
+
+    let counter = result
+        .symbols
+        .iter()
+        .find(|s| s.name == "COUNTER" && s.symbol_type == SymbolType::Variable)
+        .expect("COUNTER static extracted");
+    assert_eq!(counter.visibility, SymbolVisibility::Internal);
+    assert!(counter.modifiers.contains(&"static".to_string()));
+
+    // Unnamed `const _` should not pollute symbols.
+    assert!(
+        !result.symbols.iter().any(|s| s.name == "_"),
+        "const _ should be ignored"
+    );
+
+    // Impl associated const
+    let assoc = result
+        .symbols
+        .iter()
+        .find(|s| s.name == "DEFAULT_LIMIT" && s.symbol_type == SymbolType::Variable)
+        .expect("associated const extracted");
+    assert_eq!(
+        assoc.qualified_name.as_deref(),
+        Some("code_graph::Config::DEFAULT_LIMIT")
+    );
+
+    // Qualified constant references
+    let refs: Vec<_> = result
+        .relations
+        .iter()
+        .filter(|r| r.relation_type == RelationType::References)
+        .collect();
+    assert!(
+        refs.iter().any(|r| {
+            r.to == "GRAPH_DIR"
+                && r.to_qualified_hint.as_deref() == Some("rgctl_graph::code_graph::GRAPH_DIR")
+                && r.from.contains("use_consts")
+        }),
+        "cross-crate qualified constant reference missing: {refs:?}"
+    );
+    assert!(
+        refs.iter().any(|r| {
+            r.to == "MAX_ITEMS"
+                && r.to_qualified_hint.as_deref() == Some("config::MAX_ITEMS")
+                && r.from.contains("use_consts")
+        }),
+        "crate:: qualified constant reference missing: {refs:?}"
+    );
+}
+
+#[test]
+fn extracts_references_for_type_annotations_struct_literals_and_enum_variants() {
+    let source = br#"
+use rgctl_service::query::QueryArgs;
+use rgctl_service::Command;
+
+pub struct Wrapper {
+    pub args: QueryArgs,
+}
+
+pub fn handle(input: &QueryArgs, cmd: Command) -> Option<QueryArgs> {
+    let local: QueryArgs = QueryArgs { limit: 10 };
+    match cmd {
+        Command::Query(_) => Some(local),
+        _ => None,
+    }
+}
+"#;
+    let plugin = RustPlugin::new().unwrap();
+    let result = plugin
+        .extract_all(Path::new("src/handler.rs"), source)
+        .unwrap();
+    let refs: Vec<_> = result
+        .relations
+        .iter()
+        .filter(|r| r.relation_type == RelationType::References)
+        .collect();
+
+    assert!(
+        refs.iter().any(|r| {
+            r.from.contains("Wrapper")
+                && r.to == "QueryArgs"
+                && r.to_qualified_hint.as_deref() == Some("rgctl_service::query::QueryArgs")
+        }),
+        "field type annotation ref missing: {refs:?}"
+    );
+    assert!(
+        refs.iter().any(|r| {
+            r.from.contains("handle")
+                && r.to == "QueryArgs"
+                && r.to_qualified_hint.as_deref() == Some("rgctl_service::query::QueryArgs")
+        }),
+        "fn param/struct literal ref missing: {refs:?}"
+    );
+    assert!(
+        refs.iter().any(|r| {
+            r.from.contains("handle")
+                && r.to == "Query"
+                && r.to_qualified_hint.as_deref() == Some("rgctl_service::Command::Query")
+        }),
+        "enum variant ref missing: {refs:?}"
+    );
+}

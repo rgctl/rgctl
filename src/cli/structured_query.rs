@@ -5,8 +5,8 @@ use super::context::CliContext;
 use anyhow::{Context, Result};
 use rgctl_error::Error as GraphError;
 use rgctl_graph::{
-    InventoryBy, QueryFilters, RelationDirection, STRUCTURED_QUERY_SCHEMA_VERSION, ScopeMode,
-    StructuredQuery, parse_edge_type, parse_node_type,
+    DepScopeFilter, InventoryBy, QueryFilters, RefsEdgeFilter, RelationDirection, RelationGroupBy,
+    STRUCTURED_QUERY_SCHEMA_VERSION, ScopeMode, StructuredQuery, parse_edge_type, parse_node_type,
 };
 
 /// Shared filter flags for structured query verbs.
@@ -24,6 +24,8 @@ pub struct SharedQueryArgs {
     pub package: Option<String>,
     /// Optional method name filters for callers (`--methods`).
     pub methods: Option<Vec<String>>,
+    /// Conservative audit flag: include same-name / untyped method callers.
+    pub include_untyped_method_matches: bool,
 }
 
 impl SharedQueryArgs {
@@ -52,6 +54,9 @@ impl SharedQueryArgs {
             annotation_names: None,
             show_attributes: false,
             annotation_arg_index: None,
+            include_untyped_method_matches: self.include_untyped_method_matches,
+            dep_scope: None,
+            group_by: None,
         })
     }
 }
@@ -372,14 +377,27 @@ pub fn run_call_neighbors(
     }
     let q = StructuredQuery::new(store.as_ref());
     let mut all_neighbors = Vec::new();
+    let mut all_untyped: Vec<rgctl_graph::EntityRow> = Vec::new();
     let mut seen = std::collections::HashSet::new();
+    let mut seen_untyped = std::collections::HashSet::new();
+    let mut hint: Option<String> = None;
     for sym in &symbols {
         let result = q
             .call_neighbors(sym, incoming, depth, &filters)
             .map_err(|e| map_sq_err(ctx, e))?;
+        if hint.is_none() {
+            hint = result.hint;
+        }
         for n in result.neighbors {
             if seen.insert(n.id.clone()) {
                 all_neighbors.push(n);
+            }
+        }
+        if let Some(extra) = result.untyped_method_matches {
+            for n in extra {
+                if !seen.contains(&n.id) && seen_untyped.insert(n.id.clone()) {
+                    all_untyped.push(n);
+                }
             }
         }
     }
@@ -399,9 +417,84 @@ pub fn run_call_neighbors(
         if !methods.is_empty() {
             obj.insert("methods_filter".into(), serde_json::to_value(&methods)?);
         }
+        if filters.include_untyped_method_matches {
+            obj.insert(
+                "untyped_method_matches".into(),
+                serde_json::to_value(&all_untyped)?,
+            );
+        }
+        if let Some(h) = hint {
+            obj.insert("hint".into(), serde_json::json!(h));
+        }
         return ctx.emit_json_value(&serde_json::Value::Object(obj));
     }
     emit_text_entity_rows(ctx, &all_neighbors)?;
+    if filters.include_untyped_method_matches && !all_untyped.is_empty() {
+        for e in &all_untyped {
+            let loc = match (&e.file, e.line) {
+                (Some(f), Some(l)) => format!("{f}:{l}"),
+                (Some(f), None) => f.clone(),
+                _ => "-".into(),
+            };
+            ctx.stdout_line(&format!("[untyped] {}  {}  {loc}", e.node_type, e.name))?;
+        }
+    }
+    if let Some(h) = hint {
+        eprintln!("note: {h}");
+    }
+    Ok(())
+}
+
+/// `rgctl refs <SYMBOL>`
+pub fn run_refs(
+    ctx: &CliContext,
+    symbol: String,
+    type_name: Option<String>,
+    edge: Option<String>,
+    shared: SharedQueryArgs,
+) -> Result<()> {
+    let store = open_store(ctx)?;
+    let node_type = type_name
+        .as_deref()
+        .map(parse_node_type)
+        .transpose()
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let edge_filter = edge
+        .as_deref()
+        .map(RefsEdgeFilter::parse)
+        .transpose()
+        .map_err(|e| anyhow::anyhow!("{e}"))?
+        .unwrap_or_default();
+    let mut filters = shared.into_filters(node_type)?;
+    if filters.limit.is_none() {
+        filters.limit = Some(50);
+    }
+    let q = StructuredQuery::new(store.as_ref());
+    let result = q
+        .refs(&symbol, edge_filter, &filters)
+        .map_err(|e| map_sq_err(ctx, e))?;
+    if ctx.format == OutputFormat::Json {
+        return emit_json(ctx, &result);
+    }
+    let tty = ctx.output.is_none() && stdout_is_tty();
+    for r in &result.references {
+        let loc = match (&r.file, r.line) {
+            (Some(f), Some(l)) => format!("{f}:{l}"),
+            (Some(f), None) => f.clone(),
+            _ => "-".into(),
+        };
+        if tty {
+            ctx.stdout_line(&format!(
+                "{:<10}  {:<12}  {}  {loc}",
+                r.node.node_type, r.edge, r.node.name
+            ))?;
+        } else {
+            ctx.stdout_line(&format!(
+                "{} -[{}]-> {} ({loc})",
+                r.node.name, r.edge, result.target.name
+            ))?;
+        }
+    }
     Ok(())
 }
 
@@ -415,6 +508,8 @@ pub fn run_relations(
     from_type: Option<String>,
     to_type: Option<String>,
     depth: usize,
+    dep_scope: Option<String>,
+    group_by: Option<String>,
     shared: SharedQueryArgs,
 ) -> Result<()> {
     let store = open_store(ctx)?;
@@ -430,7 +525,19 @@ pub fn run_relations(
         .map(parse_node_type)
         .transpose()
         .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let parsed_dep_scope = dep_scope
+        .as_deref()
+        .map(DepScopeFilter::parse)
+        .transpose()
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let parsed_group_by = group_by
+        .as_deref()
+        .map(RelationGroupBy::parse)
+        .transpose()
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
     let mut filters = shared.into_filters(None)?;
+    filters.dep_scope = parsed_dep_scope;
+    filters.group_by = parsed_group_by;
     if filters.limit.is_none() {
         filters.limit = Some(50);
     }
@@ -454,6 +561,26 @@ pub fn run_relations(
         .map_err(|e| map_sq_err(ctx, e))?;
     if ctx.format == OutputFormat::Json {
         return emit_json(ctx, &result);
+    }
+    if let Some(groups) = result.groups {
+        for g in &groups {
+            ctx.stdout_line(&format!(
+                "{} -> {}\t{} (occurrences={})",
+                g.source, g.target, g.count, g.occurrences
+            ))?;
+        }
+        if let Some(cycles) = result.cycles
+            && !cycles.is_empty()
+        {
+            ctx.stdout_line("# cycles:")?;
+            for c in &cycles {
+                ctx.stdout_line(&format!(
+                    "{} <-> {}\t({} / {})",
+                    c.a, c.b, c.a_to_b, c.b_to_a
+                ))?;
+            }
+        }
+        return Ok(());
     }
     let tty = ctx.output.is_none() && stdout_is_tty();
     for e in result.edges {
@@ -510,7 +637,14 @@ pub fn run_inventory(
         return emit_json(ctx, &result);
     }
     for c in result.counts {
-        if let Some(occ) = c.occurrences {
+        if let (Some(files), Some(loc), Some(prod_loc), Some(test_loc)) =
+            (c.files, c.loc, c.prod_loc, c.test_loc)
+        {
+            ctx.stdout_line(&format!(
+                "{}\tfiles={}\tloc={}\tprod_loc={}\ttest_loc={}",
+                c.key, files, loc, prod_loc, test_loc
+            ))?;
+        } else if let Some(occ) = c.occurrences {
             if occ != c.count {
                 ctx.stdout_line(&format!("{}\t{}\toccurrences={}", c.key, c.count, occ))?;
             } else {

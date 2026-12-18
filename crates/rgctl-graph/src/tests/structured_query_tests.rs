@@ -970,3 +970,704 @@ fn callers_scope_inside_and_outside_partition_neighbors_without_rejecting_seed()
     assert_eq!(out.neighbors.len(), 1);
     assert_eq!(out.neighbors[0].name, "checkout");
 }
+
+#[test]
+fn find_import_scope_falls_back_to_file_path_and_excludes_siblings() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("snap.bin");
+    let mut backend = MemoryBackend::new();
+
+    let in_scope = Node::new(NodeType::Import, "Node")
+        .with_qualified_name("rgctl_graph::schema::Node")
+        .with_file_path("/abs/repo/crates/rgctl-semantic/src/type_inference.rs");
+    let sibling = Node::new(NodeType::Import, "Edge")
+        .with_qualified_name("rgctl_graph::schema::Edge")
+        .with_file_path("/abs/repo/crates/rgctl-semantic-extra/src/lib.rs");
+    let other_crate = Node::new(NodeType::Import, "Graph")
+        .with_qualified_name("rgctl_graph::schema::Graph")
+        .with_file_path("/abs/repo/crates/rgctl-graph/src/lib.rs");
+    backend.insert_node(in_scope).unwrap();
+    backend.insert_node(sibling).unwrap();
+    backend.insert_node(other_crate).unwrap();
+
+    write_columnar_from_backend(&backend, &path).unwrap();
+    let store = SnapshotNodeStore::open(&path).unwrap();
+    let q = StructuredQuery::new(&store);
+
+    // Hot-scan path (no pattern)
+    let no_pat = q
+        .find(
+            None,
+            &QueryFilters {
+                node_type: Some(NodeType::Import),
+                scope: Some("crates/rgctl-semantic".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(no_pat.total, 1);
+    assert_eq!(no_pat.entities[0].name, "Node");
+
+    // Pattern path (indexed / import scan) must agree with hot-scan
+    let with_pat = q
+        .find(
+            Some("rgctl_graph"),
+            &QueryFilters {
+                node_type: Some(NodeType::Import),
+                scope: Some("crates/rgctl-semantic".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(with_pat.total, 1);
+    assert_eq!(with_pat.entities[0].name, "Node");
+}
+
+#[test]
+fn find_import_matches_namespace_prefix_aliases_and_globs() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("snap.bin");
+    let mut backend = MemoryBackend::new();
+
+    let deep = Node::new(NodeType::Import, "run")
+        .with_qualified_name("rgctl_pipeline::runner::run")
+        .with_file_path("src/a.rs");
+    let alias = Node::new(NodeType::Import, "pipeline")
+        .with_qualified_name("rgctl_pipeline")
+        .with_file_path("src/lib.rs");
+    let wildcard = Node::new(NodeType::Import, "*")
+        .with_qualified_name("rgctl_pipeline::prelude::*")
+        .with_file_path("src/b.rs");
+    let similar_prefix = Node::new(NodeType::Import, "x")
+        .with_qualified_name("rgctl_pipeline_extra::x")
+        .with_file_path("src/c.rs");
+    let java_imp = Node::new(NodeType::Import, "Entity")
+        .with_qualified_name("javax.persistence.Entity")
+        .with_file_path("src/A.java");
+    let ts_imp = Node::new(NodeType::Import, "Controller")
+        .with_qualified_name("@scope/pkg/http")
+        .with_file_path("src/a.ts");
+
+    for n in [deep, alias, wildcard, similar_prefix, java_imp, ts_imp] {
+        backend.insert_node(n).unwrap();
+    }
+
+    write_columnar_from_backend(&backend, &path).unwrap();
+    let store = SnapshotNodeStore::open(&path).unwrap();
+    let q = StructuredQuery::new(&store);
+
+    let by_crate = q
+        .find(
+            Some("rgctl_pipeline"),
+            &QueryFilters {
+                node_type: Some(NodeType::Import),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(by_crate.total, 3, "{:?}", by_crate.entities);
+
+    let by_alias = q
+        .find(
+            Some("pipeline"),
+            &QueryFilters {
+                node_type: Some(NodeType::Import),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(by_alias.total, 1);
+    assert_eq!(
+        by_alias.entities[0].qualified_name.as_deref(),
+        Some("rgctl_pipeline")
+    );
+
+    let by_java = q
+        .find(
+            Some("javax.persistence"),
+            &QueryFilters {
+                node_type: Some(NodeType::Import),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(by_java.total, 1);
+
+    let by_ts = q
+        .find(
+            Some("@scope/pkg"),
+            &QueryFilters {
+                node_type: Some(NodeType::Import),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(by_ts.total, 1);
+
+    // --exact requires exact match on name or qualified_name (excludes deep paths)
+    let exact = q
+        .find(
+            Some("rgctl_pipeline"),
+            &QueryFilters {
+                node_type: Some(NodeType::Import),
+                exact: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(exact.total, 1);
+    assert_eq!(exact.entities[0].name, "pipeline");
+}
+
+#[test]
+fn callers_excludes_import_nodes_by_default_avoiding_ambiguity() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("snap.bin");
+    let mut backend = MemoryBackend::new();
+
+    let def = Node::new(NodeType::Function, "run_query")
+        .with_qualified_name("rgctl_service::query::run_query")
+        .with_file_path("crates/rgctl-service/src/query.rs")
+        .with_location(10, 30);
+    let def_id = def.id;
+    let imp1 = Node::new(NodeType::Import, "run_query")
+        .with_qualified_name("rgctl_service::query::run_query")
+        .with_file_path("src/cli/query.rs")
+        .with_location(3, 3);
+    let imp2 = Node::new(NodeType::Import, "run_query")
+        .with_qualified_name("rgctl_service::query::run_query")
+        .with_file_path("src/serve/mod.rs")
+        .with_location(5, 5);
+    let caller = Node::new(NodeType::Function, "handle_query")
+        .with_qualified_name("cli::query::handle_query")
+        .with_file_path("src/cli/query.rs")
+        .with_location(20, 40);
+    let caller_id = caller.id;
+
+    backend.insert_node(def).unwrap();
+    backend.insert_node(imp1).unwrap();
+    backend.insert_node(imp2).unwrap();
+    backend.insert_node(caller).unwrap();
+    backend
+        .insert_edge(Edge::new(caller_id, def_id, EdgeType::Calls))
+        .unwrap();
+
+    write_columnar_from_backend(&backend, &path).unwrap();
+    let store = SnapshotNodeStore::open(&path).unwrap();
+    let q = StructuredQuery::new(&store);
+
+    let res = q
+        .call_neighbors("run_query", true, 1, &QueryFilters::default())
+        .unwrap();
+    assert_eq!(res.target.id, def_id.to_string());
+    assert_eq!(res.target.node_type, "function");
+    assert_eq!(res.total, 1);
+    assert_eq!(res.neighbors[0].name, "handle_query");
+}
+
+#[test]
+fn callers_module_excludes_unrelated_bare_name_collisions_and_includes_direct_consumers() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("snap.bin");
+    let mut backend = MemoryBackend::new();
+
+    let module = Node::new(NodeType::Module, "override_resolution")
+        .with_qualified_name("override_resolution")
+        .with_file_path("/repo/crates/rgctl-graph/src/lib.rs");
+    let mod_id = module.id;
+
+    let mod_fn = Node::new(NodeType::Function, "build")
+        .with_qualified_name("override_resolution::OverrideResolver::build")
+        .with_file_path("/repo/crates/rgctl-graph/src/override_resolution.rs");
+    let mod_fn_id = mod_fn.id;
+
+    let genuine_caller = Node::new(NodeType::Function, "init_resolver")
+        .with_qualified_name("dispatch::init_resolver")
+        .with_file_path("/repo/crates/rgctl-extraction/src/dispatch.rs");
+    let genuine_caller_id = genuine_caller.id;
+
+    let direct_consumer = Node::new(NodeType::Import, "override_resolution")
+        .with_qualified_name("rgctl_graph::override_resolution")
+        .with_file_path("/repo/crates/rgctl-extraction/src/lib.rs");
+    let direct_consumer_id = direct_consumer.id;
+
+    // Unrelated crate with a colliding module name/function should NEVER leak into callers.
+    let unrelated_fn = Node::new(NodeType::Function, "build")
+        .with_qualified_name("override_resolution::OtherBuilder::build")
+        .with_file_path("/repo/crates/other-crate/src/other.rs");
+    let unrelated_fn_id = unrelated_fn.id;
+
+    let unrelated_caller = Node::new(NodeType::Function, "unrelated_entry")
+        .with_qualified_name("other::unrelated_entry")
+        .with_file_path("/repo/crates/other-crate/src/main.rs");
+    let unrelated_caller_id = unrelated_caller.id;
+
+    for n in [
+        module,
+        mod_fn,
+        genuine_caller,
+        direct_consumer,
+        unrelated_fn,
+        unrelated_caller,
+    ] {
+        backend.insert_node(n).unwrap();
+    }
+    backend
+        .insert_edge(Edge::new(genuine_caller_id, mod_fn_id, EdgeType::Calls))
+        .unwrap();
+    backend
+        .insert_edge(Edge::new(direct_consumer_id, mod_id, EdgeType::Uses))
+        .unwrap();
+    backend
+        .insert_edge(Edge::new(
+            unrelated_caller_id,
+            unrelated_fn_id,
+            EdgeType::Calls,
+        ))
+        .unwrap();
+
+    write_columnar_from_backend(&backend, &path).unwrap();
+    let store = SnapshotNodeStore::open(&path).unwrap();
+    let q = StructuredQuery::new(&store);
+
+    let res = q
+        .call_neighbors("override_resolution", true, 1, &QueryFilters::default())
+        .unwrap();
+    let names: HashSet<_> = res.neighbors.iter().map(|n| n.name.as_str()).collect();
+    assert!(names.contains("init_resolver"), "{names:?}");
+    assert!(names.contains("override_resolution"), "{names:?}");
+    assert!(
+        !names.contains("unrelated_entry"),
+        "unrelated crate caller leaked into module callers: {names:?}"
+    );
+}
+
+#[test]
+fn callers_include_untyped_method_matches_opt_in() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("snap.bin");
+    let mut backend = MemoryBackend::new();
+
+    let target = Node::new(NodeType::Function, "analyze_with_policy")
+        .with_qualified_name("blast::Engine::analyze_with_policy")
+        .with_file_path("crates/a/src/blast.rs");
+    let target_id = target.id;
+
+    let sibling = Node::new(NodeType::Function, "analyze_with_policy")
+        .with_qualified_name("taint::Analyzer::analyze_with_policy")
+        .with_file_path("crates/a/src/taint.rs");
+    let sibling_id = sibling.id;
+
+    let direct_caller = Node::new(NodeType::Function, "run_check")
+        .with_qualified_name("cli::run_check")
+        .with_file_path("src/cli/check.rs");
+    let direct_caller_id = direct_caller.id;
+
+    let other_caller = Node::new(NodeType::Function, "run_taint")
+        .with_qualified_name("cli::run_taint")
+        .with_file_path("src/cli/taint.rs");
+    let other_caller_id = other_caller.id;
+
+    for n in [target, sibling, direct_caller, other_caller] {
+        backend.insert_node(n).unwrap();
+    }
+    backend
+        .insert_edge(Edge::new(direct_caller_id, target_id, EdgeType::Calls))
+        .unwrap();
+    backend
+        .insert_edge(Edge::new(other_caller_id, sibling_id, EdgeType::Calls))
+        .unwrap();
+
+    write_columnar_from_backend(&backend, &path).unwrap();
+    let store = SnapshotNodeStore::open(&path).unwrap();
+    let q = StructuredQuery::new(&store);
+
+    let default_res = q
+        .call_neighbors(
+            "analyze_with_policy",
+            true,
+            1,
+            &QueryFilters {
+                file_glob: Some("crates/a/src/blast.rs".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(default_res.total, 1);
+    assert!(default_res.untyped_method_matches.is_none());
+
+    let opt_in = q
+        .call_neighbors(
+            "analyze_with_policy",
+            true,
+            1,
+            &QueryFilters {
+                file_glob: Some("crates/a/src/blast.rs".into()),
+                include_untyped_method_matches: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(opt_in.total, 1);
+    let extra = opt_in.untyped_method_matches.expect("opt-in matches");
+    assert_eq!(extra.len(), 1);
+    assert_eq!(extra[0].name, "run_taint");
+}
+
+#[test]
+fn refs_returns_references_uses_instantiates_and_filters_by_edge_and_scope() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("snap.bin");
+    let mut backend = MemoryBackend::new();
+
+    let target = Node::new(NodeType::Struct, "QueryArgs")
+        .with_qualified_name("query::QueryArgs")
+        .with_file_path("/repo/crates/rgctl-service/src/query.rs")
+        .with_location(12, 20);
+    let target_id = target.id;
+
+    let ref_fn = Node::new(NodeType::Function, "api_query")
+        .with_qualified_name("cli::http_serve::api_query")
+        .with_file_path("/repo/src/cli/http_serve.rs")
+        .with_location(660, 680);
+    let ref_fn_id = ref_fn.id;
+
+    let test_fn = Node::new(NodeType::Function, "test_query_args")
+        .with_qualified_name("tests::test_query_args")
+        .with_file_path("/repo/tests/cli_contracts/query.rs")
+        .with_location(15, 30);
+    let test_fn_id = test_fn.id;
+
+    let imp = Node::new(NodeType::Import, "QueryArgs")
+        .with_qualified_name("rgctl_service::query::QueryArgs")
+        .with_file_path("/repo/src/cli/http_serve.rs")
+        .with_location(5, 5);
+    let imp_id = imp.id;
+
+    for n in [target, ref_fn, test_fn, imp] {
+        backend.insert_node(n).unwrap();
+    }
+    backend
+        .insert_edge(Edge::new(ref_fn_id, target_id, EdgeType::References))
+        .unwrap();
+    backend
+        .insert_edge(Edge::new(test_fn_id, target_id, EdgeType::Instantiates))
+        .unwrap();
+    backend
+        .insert_edge(Edge::new(imp_id, target_id, EdgeType::Uses))
+        .unwrap();
+
+    write_columnar_from_backend(&backend, &path).unwrap();
+    let store = SnapshotNodeStore::open(&path).unwrap();
+    let q = StructuredQuery::new(&store);
+
+    // Default resolves QueryArgs (excluding Import seed) and returns all 3 incoming usages
+    let all = q
+        .refs(
+            "QueryArgs",
+            RefsEdgeFilter::Default,
+            &QueryFilters::default(),
+        )
+        .unwrap();
+    assert_eq!(all.target.id, target_id.to_string());
+    assert_eq!(all.total, 3);
+    assert_eq!(all.returned, 3);
+
+    // --edge imports filters to Import consumers only
+    let imps = q
+        .refs(
+            "QueryArgs",
+            RefsEdgeFilter::Imports,
+            &QueryFilters::default(),
+        )
+        .unwrap();
+    assert_eq!(imps.total, 1);
+    assert_eq!(imps.references[0].node.node_type, "import");
+
+    // --scope tests filters referencing nodes by path segment
+    let scoped = q
+        .refs(
+            "QueryArgs",
+            RefsEdgeFilter::Default,
+            &QueryFilters {
+                scope: Some("tests/cli_contracts".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(scoped.total, 1);
+    assert_eq!(scoped.references[0].node.name, "test_query_args");
+}
+
+#[test]
+fn relations_dependson_filters_by_dep_scope_from_edge_pad() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("snap.bin");
+    let mut backend = MemoryBackend::new();
+
+    let pkg_a = Node::new(NodeType::Module, "crate-a")
+        .with_qualified_name("pkg:cargo:crate-a")
+        .with_file_path("crates/crate-a/Cargo.toml");
+    let pkg_b = Node::new(NodeType::Module, "crate-b")
+        .with_qualified_name("pkg:cargo:crate-b")
+        .with_file_path("crates/crate-b/Cargo.toml");
+    let pkg_c = Node::new(NodeType::Module, "crate-c")
+        .with_qualified_name("pkg:cargo:crate-c")
+        .with_file_path("crates/crate-c/Cargo.toml");
+    let (a_id, b_id, c_id) = (pkg_a.id, pkg_b.id, pkg_c.id);
+    backend.insert_node(pkg_a).unwrap();
+    backend.insert_node(pkg_b).unwrap();
+    backend.insert_node(pkg_c).unwrap();
+
+    backend
+        .insert_edge(
+            Edge::new(a_id, b_id, EdgeType::DependsOn)
+                .with_property("scope".into(), "runtime".into()),
+        )
+        .unwrap();
+    backend
+        .insert_edge(
+            Edge::new(a_id, c_id, EdgeType::DependsOn).with_property("scope".into(), "dev".into()),
+        )
+        .unwrap();
+
+    write_columnar_from_backend(&backend, &path).unwrap();
+    let store = SnapshotNodeStore::open(&path).unwrap();
+    let q = StructuredQuery::new(&store);
+
+    let runtime = q
+        .relations(
+            None,
+            EdgeType::DependsOn,
+            RelationDirection::Out,
+            Some(NodeType::Module),
+            Some(NodeType::Module),
+            1,
+            &QueryFilters {
+                dep_scope: Some(DepScopeFilter::Runtime),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(runtime.total, 1);
+    assert_eq!(runtime.edges[0].target.name, "crate-b");
+    assert_eq!(runtime.edges[0].dep_scope.as_deref(), Some("runtime"));
+
+    let dev = q
+        .relations(
+            None,
+            EdgeType::DependsOn,
+            RelationDirection::Out,
+            Some(NodeType::Module),
+            Some(NodeType::Module),
+            1,
+            &QueryFilters {
+                dep_scope: Some(DepScopeFilter::Dev),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(dev.total, 1);
+    assert_eq!(dev.edges[0].target.name, "crate-c");
+    assert_eq!(dev.edges[0].dep_scope.as_deref(), Some("dev"));
+}
+
+#[test]
+fn relations_group_by_module_dir_file_and_cycle_detection() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("snap.bin");
+    let mut backend = MemoryBackend::new();
+
+    let fa = Node::new(NodeType::Function, "f_a")
+        .with_qualified_name("a::f_a")
+        .with_file_path("/repo/crates/rgctl-analysis/src/a.rs");
+    let fa2 = Node::new(NodeType::Function, "f_a2")
+        .with_qualified_name("a::f_a2")
+        .with_file_path("/repo/crates/rgctl-analysis/src/a.rs");
+    let fb = Node::new(NodeType::Function, "f_b")
+        .with_qualified_name("b::f_b")
+        .with_file_path("/repo/crates/rgctl-analysis/src/b.rs");
+    let fc = Node::new(NodeType::Function, "f_c")
+        .with_qualified_name("sub::c::f_c")
+        .with_file_path("/repo/crates/rgctl-analysis/src/sub/c.rs");
+    let other = Node::new(NodeType::Function, "other_fn")
+        .with_qualified_name("other::other_fn")
+        .with_file_path("/repo/crates/other/src/lib.rs");
+
+    let (a1, a2, b1, c1, o1) = (fa.id, fa2.id, fb.id, fc.id, other.id);
+    for n in [fa, fa2, fb, fc, other] {
+        backend.insert_node(n).unwrap();
+    }
+    // Self-loop in module `a` (must be excluded from grouped output)
+    backend
+        .insert_edge(Edge::new(a1, a2, EdgeType::Calls))
+        .unwrap();
+    // Mutual cycle: a <-> b (2 edges a->b, 1 edge b->a)
+    backend
+        .insert_edge(Edge::new(a1, b1, EdgeType::Calls))
+        .unwrap();
+    backend
+        .insert_edge(Edge::new(a2, b1, EdgeType::Calls))
+        .unwrap();
+    backend
+        .insert_edge(Edge::new(b1, a1, EdgeType::Calls))
+        .unwrap();
+    // One-way: b -> sub/c
+    backend
+        .insert_edge(Edge::new(b1, c1, EdgeType::Calls))
+        .unwrap();
+    // Out-of-scope edge
+    backend
+        .insert_edge(Edge::new(o1, a1, EdgeType::Calls))
+        .unwrap();
+
+    write_columnar_from_backend(&backend, &path).unwrap();
+    let store = SnapshotNodeStore::open(&path).unwrap();
+    let q = StructuredQuery::new(&store);
+
+    let grouped = q
+        .relations(
+            None,
+            EdgeType::Calls,
+            RelationDirection::Out,
+            None,
+            None,
+            1,
+            &QueryFilters {
+                scope: Some("crates/rgctl-analysis/src".into()),
+                group_by: Some(RelationGroupBy::Module),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(grouped.group_by.as_deref(), Some("module"));
+    assert!(grouped.edges.is_empty());
+    let groups = grouped.groups.as_ref().expect("groups present");
+    assert_eq!(groups.len(), 3, "{groups:?}");
+    // Top bucket is a -> b with count 2
+    assert_eq!(groups[0].source, "crates/rgctl-analysis/src/a");
+    assert_eq!(groups[0].target, "crates/rgctl-analysis/src/b");
+    assert_eq!(groups[0].count, 2);
+
+    let cycles = grouped.cycles.as_ref().expect("cycles present");
+    assert_eq!(cycles.len(), 1, "{cycles:?}");
+    assert_eq!(cycles[0].a, "crates/rgctl-analysis/src/a");
+    assert_eq!(cycles[0].b, "crates/rgctl-analysis/src/b");
+    assert_eq!(cycles[0].a_to_b, 2);
+    assert_eq!(cycles[0].b_to_a, 1);
+
+    // Group by dir collapses a & b into same dir, leaving only src -> src/sub
+    let by_dir = q
+        .relations(
+            None,
+            EdgeType::Calls,
+            RelationDirection::Out,
+            None,
+            None,
+            1,
+            &QueryFilters {
+                scope: Some("crates/rgctl-analysis/src".into()),
+                group_by: Some(RelationGroupBy::Dir),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let dir_groups = by_dir.groups.as_ref().expect("dir groups");
+    assert_eq!(dir_groups.len(), 1, "{dir_groups:?}");
+    assert_eq!(dir_groups[0].source, "crates/rgctl-analysis/src");
+    assert_eq!(dir_groups[0].target, "crates/rgctl-analysis/src/sub");
+    assert!(by_dir.cycles.as_ref().unwrap().is_empty());
+
+    // Ungrouped relations remain strictly schema v2 without group_by/groups/cycles
+    let ungrouped = q
+        .relations(
+            None,
+            EdgeType::Calls,
+            RelationDirection::Out,
+            None,
+            None,
+            1,
+            &QueryFilters::default(),
+        )
+        .unwrap();
+    assert!(ungrouped.group_by.is_none());
+    assert!(ungrouped.groups.is_none());
+    assert!(ungrouped.cycles.is_none());
+    assert_eq!(ungrouped.total, 6);
+}
+
+#[test]
+fn inventory_by_crate_and_dir_separates_prod_and_test_loc() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("snap.bin");
+    let mut backend = MemoryBackend::new();
+
+    let prod_a = Node::new(NodeType::File, "/repo/crates/foo/src/lib.rs")
+        .with_file_path("/repo/crates/foo/src/lib.rs")
+        .with_location(1, 100);
+    let test_a = Node::new(NodeType::File, "/repo/crates/foo/src/tests/lib_tests.rs")
+        .with_file_path("/repo/crates/foo/src/tests/lib_tests.rs")
+        .with_location(1, 40);
+    let prod_root = Node::new(NodeType::File, "/repo/src/main.rs")
+        .with_file_path("/repo/src/main.rs")
+        .with_location(1, 60);
+    let bench_root = Node::new(NodeType::File, "/repo/benches/perf.rs")
+        .with_file_path("/repo/benches/perf.rs")
+        .with_location(1, 25);
+
+    for n in [prod_a, test_a, prod_root, bench_root] {
+        backend.insert_node(n).unwrap();
+    }
+
+    write_columnar_from_backend(&backend, &path).unwrap();
+    let store = SnapshotNodeStore::open(&path).unwrap();
+    let q = StructuredQuery::new(&store);
+
+    let by_crate = q
+        .inventory(InventoryBy::Crate, &QueryFilters::default())
+        .unwrap();
+    assert_eq!(by_crate.by, "crate");
+    let foo = by_crate
+        .counts
+        .iter()
+        .find(|c| c.key == "foo")
+        .expect("foo crate");
+    assert_eq!(foo.files, Some(2));
+    assert_eq!(foo.loc, Some(140));
+    assert_eq!(foo.prod_loc, Some(100));
+    assert_eq!(foo.test_loc, Some(40));
+
+    let root = by_crate
+        .counts
+        .iter()
+        .find(|c| c.key == "<root>")
+        .expect("root crate");
+    assert_eq!(root.files, Some(2));
+    assert_eq!(root.loc, Some(85));
+    assert_eq!(root.prod_loc, Some(60));
+    assert_eq!(root.test_loc, Some(25));
+
+    let by_dir = q
+        .inventory(InventoryBy::Dir, &QueryFilters::default())
+        .unwrap();
+    assert_eq!(by_dir.by, "dir");
+    let foo_src = by_dir
+        .counts
+        .iter()
+        .find(|c| c.key == "crates/foo/src")
+        .expect("crates/foo/src dir");
+    assert_eq!(foo_src.loc, Some(100));
+    assert_eq!(foo_src.prod_loc, Some(100));
+    assert_eq!(foo_src.test_loc, Some(0));
+
+    // Existing `--by type` omits LOC fields cleanly
+    let by_type = q
+        .inventory(InventoryBy::Type, &QueryFilters::default())
+        .unwrap();
+    assert!(
+        by_type
+            .counts
+            .iter()
+            .all(|c| c.loc.is_none() && c.files.is_none())
+    );
+}
