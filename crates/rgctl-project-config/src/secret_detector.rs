@@ -135,11 +135,19 @@ fn is_false_positive(value: &str) -> bool {
 }
 
 fn redact(value: &str) -> String {
-    if value.len() <= 8 {
-        "***".to_string()
-    } else {
-        format!("{}...{}", &value[..4], &value[value.len() - 4..])
+    // Keep head and tail as UTF-8 byte offsets without allocating a char buffer.
+    let char_count = value.chars().count();
+    if char_count <= 8 {
+        return "***".to_string();
     }
+
+    let mut chars = value.char_indices();
+    let head_end = chars.nth(4).map(|(index, _)| index);
+    let tail_start = value.char_indices().rev().nth(3).map(|(index, _)| index);
+    let (Some(head_end), Some(tail_start)) = (head_end, tail_start) else {
+        return "***".to_string();
+    };
+    format!("{}...{}", &value[..head_end], &value[tail_start..])
 }
 
 fn detect_high_entropy(line: &str) -> Option<DetectedSecret> {
@@ -178,27 +186,5 @@ fn shannon_entropy(s: &str) -> f64 {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_secret_detection() {
-        let config = r#"
-api_key: "sk_live_1234567890abcdef"
-password: "mysecretpassword123"
-debug: true
-"#;
-        let detector = SecretDetector::new();
-        let secrets = detector.scan(config);
-        assert!(secrets.len() >= 2);
-        assert!(secrets.iter().any(|s| s.severity == Severity::Critical));
-    }
-
-    #[test]
-    fn test_false_positive_filtering() {
-        let config = "password: changeme\napi_key: your_api_key_here\n";
-        let detector = SecretDetector::new();
-        let secrets = detector.scan(config);
-        assert!(secrets.is_empty());
-    }
-}
+#[path = "tests/secret_detector_tests.rs"]
+mod secret_detector_tests;

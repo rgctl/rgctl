@@ -73,9 +73,13 @@ fn local_osv_cache_has_json(repo: &Path) -> bool {
 fn extract_call_callee(stmt: &str, fallback: &str) -> String {
     if let Some(paren_pos) = stmt.find('(') {
         let prefix = stmt[..paren_pos].trim_end();
+        // Advance past the *whole* separator character: `i + 1` would land inside a
+        // multi-byte character and make the slice below panic.
         let start = prefix
-            .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | ':' | '\\')))
-            .map(|i| i + 1)
+            .char_indices()
+            .rev()
+            .find(|(_, c)| !c.is_ascii_alphanumeric() && !matches!(*c, '_' | '.' | ':' | '\\'))
+            .map(|(i, c)| i + c.len_utf8())
             .unwrap_or(0);
         let cand = &prefix[start..];
         if !cand.is_empty()
@@ -476,3 +480,7 @@ fn evaluate_single_function_pdg(
         sinks: by_line.into_values().collect(),
     }
 }
+
+#[cfg(test)]
+#[path = "../tests/threat_model_tests.rs"]
+mod threat_model_tests;

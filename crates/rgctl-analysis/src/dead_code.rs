@@ -1087,7 +1087,12 @@ fn simple_name_segment(name: &str) -> &str {
 }
 
 /// ASCII case-insensitive suffix check on a borrowed slice.
+///
+/// Compares bytes: `haystack[haystack.len() - suffix.len()..]` would panic when
+/// the byte offset falls inside a multi-byte character of `haystack`.
 fn ends_with_ignore_ascii_case(haystack: &str, suffix: &str) -> bool {
+    let haystack = haystack.as_bytes();
+    let suffix = suffix.as_bytes();
     haystack.len() >= suffix.len()
         && haystack[haystack.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
 }

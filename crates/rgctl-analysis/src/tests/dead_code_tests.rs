@@ -681,3 +681,12 @@ fn simple_name_segments() {
     assert_eq!(simple_name_segment("Mod#inner"), "inner");
     assert_eq!(simple_name_segment("__init__"), "__init__");
 }
+
+#[test]
+fn ends_with_ignore_ascii_case_is_byte_safe() {
+    // `haystack[len - suffix.len()..]` used to land inside a multi-byte char.
+    assert!(!ends_with_ignore_ascii_case("aé", "x"));
+    assert!(ends_with_ignore_ascii_case("aé", "é"));
+    assert!(ends_with_ignore_ascii_case("Foo.EX", ".ex"));
+    assert!(!ends_with_ignore_ascii_case("short", "longer-suffix"));
+}

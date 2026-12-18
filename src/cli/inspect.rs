@@ -207,7 +207,9 @@ fn print_dom_text_summary(dom: &DominatorTree, frontiers: bool) {
 }
 
 fn short_id(id: &uuid::Uuid) -> String {
-    id.to_string()[..8].to_string()
+    // UUIDs are ASCII, but take chars instead of a fixed byte slice so a future
+    // non-ASCII identifier cannot panic on `&s[..8]`.
+    id.to_string().chars().take(8).collect()
 }
 
 fn cfg_to_dot(cfg: &crate::analysis::ControlFlowGraph) -> String {

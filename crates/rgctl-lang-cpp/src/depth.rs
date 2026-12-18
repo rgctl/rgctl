@@ -326,7 +326,7 @@ pub fn extract_lambda_expression(
         signature: node.utf8_text(source).ok().map(|s| {
             let t = s.trim();
             if t.len() > 120 {
-                format!("{}…", &t[..117])
+                format!("{}…", char_safe_prefix(t, 117))
             } else {
                 t.to_string()
             }
@@ -453,3 +453,20 @@ pub fn using_declaration_relation(node: Node, source: &[u8], file_path: &str) ->
         ..Default::default()
     })
 }
+
+/// Longest prefix of `s` whose byte length is at most `max_bytes`, always cut on
+/// a UTF-8 character boundary.
+///
+/// Signatures are truncated for display only. A fixed byte slice (`&s[..n]`)
+/// panics whenever `n` lands inside a multi-byte character, aborting `discover`
+/// for a long C++ lambda signature containing CJK text.
+fn char_safe_prefix(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    &s[..s.floor_char_boundary(max_bytes)]
+}
+
+#[cfg(test)]
+#[path = "tests/depth_tests.rs"]
+mod depth_tests;
