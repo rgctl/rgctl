@@ -206,6 +206,7 @@ pub fn extract_all_single_pass_in_repo(
     let mut depth_warned = false;
 
     let mut stack = vec![Visit::Pre(root, 0)];
+    let mut type_ref_stack: Vec<(Node<'_>, usize)> = Vec::new();
 
     while let Some(visit) = stack.pop() {
         match visit {
@@ -261,6 +262,37 @@ pub fn extract_all_single_pass_in_repo(
                     }
                     "type_spec" | "short_var_declaration" => {
                         dispatch_nodes.push((node, current_body));
+                        if kind == "type_spec"
+                            && let Some(ty_node) = node.child_by_field_name("type")
+                            && ty_node.kind() == "struct_type"
+                            && let Some(owner) = node
+                                .child_by_field_name("name")
+                                .and_then(|n| n.utf8_text(source).ok())
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                        {
+                            let mut sc = ty_node.walk();
+                            for fl in ty_node.children(&mut sc) {
+                                if fl.kind() == "field_declaration_list" {
+                                    let mut fc = fl.walk();
+                                    for field in fl.children(&mut fc) {
+                                        if field.kind() == "field_declaration"
+                                            && let Some(ft) = field.child_by_field_name("type")
+                                        {
+                                            rgctl_plugin_helpers::emit_type_refs(
+                                                ft,
+                                                owner,
+                                                "go",
+                                                source,
+                                                &file_path_str,
+                                                &mut type_ref_stack,
+                                                &mut relations,
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     "import_declaration" => {
                         ctx.symbols
@@ -330,11 +362,38 @@ pub fn extract_all_single_pass_in_repo(
                         ctx.enter_scope(
                             ScopeKind::Function,
                             Some(name),
-                            qn,
+                            qn.clone(),
                             node.start_byte(),
                             node.end_byte(),
                             true,
                         );
+                        if let Some(params_node) = node.child_by_field_name("parameters") {
+                            let mut pc = params_node.walk();
+                            for param in params_node.children(&mut pc) {
+                                if let Some(ty) = param.child_by_field_name("type") {
+                                    rgctl_plugin_helpers::emit_type_refs(
+                                        ty,
+                                        &qn,
+                                        "go",
+                                        source,
+                                        &file_path_str,
+                                        &mut type_ref_stack,
+                                        &mut relations,
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(res) = node.child_by_field_name("result") {
+                            rgctl_plugin_helpers::emit_type_refs(
+                                res,
+                                &qn,
+                                "go",
+                                source,
+                                &file_path_str,
+                                &mut type_ref_stack,
+                                &mut relations,
+                            );
+                        }
                         if let Some(f) = ctx.scopes.current_function_mut() {
                             f.complexity.cyclomatic = 1;
                             f.complexity.param_count = params;

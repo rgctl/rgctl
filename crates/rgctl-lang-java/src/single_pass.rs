@@ -147,6 +147,7 @@ pub fn extract_all_single_pass(
     let mut pending_calls: Vec<PendingCall<'_>> = Vec::new();
 
     let mut stack = vec![Visit::Pre(root, 0)];
+    let mut type_ref_stack: Vec<(Node<'_>, usize)> = Vec::new();
 
     while let Some(visit) = stack.pop() {
         match visit {
@@ -182,7 +183,38 @@ pub fn extract_all_single_pass(
                     "method_declaration" => {
                         let sym =
                             plugin.extract_method(node, source, &file_path_str, &extract_ctx)?;
+                        let owner = sym
+                            .qualified_name
+                            .clone()
+                            .unwrap_or_else(|| sym.name.clone());
                         enter_function_scope(&mut ctx, node, sym, ScopeKind::Method);
+                        if let Some(ty) = node.child_by_field_name("type") {
+                            rgctl_plugin_helpers::emit_type_refs(
+                                ty,
+                                &owner,
+                                "java",
+                                source,
+                                &file_path_str,
+                                &mut type_ref_stack,
+                                &mut relations,
+                            );
+                        }
+                        if let Some(params) = node.child_by_field_name("parameters") {
+                            let mut pc = params.walk();
+                            for param in params.children(&mut pc) {
+                                if let Some(ty) = param.child_by_field_name("type") {
+                                    rgctl_plugin_helpers::emit_type_refs(
+                                        ty,
+                                        &owner,
+                                        "java",
+                                        source,
+                                        &file_path_str,
+                                        &mut type_ref_stack,
+                                        &mut relations,
+                                    );
+                                }
+                            }
+                        }
                         pushed_scope = true;
                     }
                     "constructor_declaration" => {
@@ -192,7 +224,27 @@ pub fn extract_all_single_pass(
                             &file_path_str,
                             &extract_ctx,
                         )?;
+                        let owner = sym
+                            .qualified_name
+                            .clone()
+                            .unwrap_or_else(|| sym.name.clone());
                         enter_function_scope(&mut ctx, node, sym, ScopeKind::Function);
+                        if let Some(params) = node.child_by_field_name("parameters") {
+                            let mut pc = params.walk();
+                            for param in params.children(&mut pc) {
+                                if let Some(ty) = param.child_by_field_name("type") {
+                                    rgctl_plugin_helpers::emit_type_refs(
+                                        ty,
+                                        &owner,
+                                        "java",
+                                        source,
+                                        &file_path_str,
+                                        &mut type_ref_stack,
+                                        &mut relations,
+                                    );
+                                }
+                            }
+                        }
                         pushed_scope = true;
                     }
                     "compact_constructor_declaration" => {
@@ -312,6 +364,39 @@ pub fn extract_all_single_pass(
                             owner_qn.as_deref(),
                             &mut ctx.symbols,
                         );
+                        if let Some(owner) = owner_qn.as_deref()
+                            && let Some(ty) = node.child_by_field_name("type")
+                        {
+                            rgctl_plugin_helpers::emit_type_refs(
+                                ty,
+                                owner,
+                                "java",
+                                source,
+                                &file_path_str,
+                                &mut type_ref_stack,
+                                &mut relations,
+                            );
+                        }
+                    }
+                    "local_variable_declaration" => {
+                        if let Some(ty) = node.child_by_field_name("type")
+                            && let Some(from_fn) =
+                                containing_function_from_scope(&ctx.scopes, &ctx.symbols)
+                        {
+                            let owner = from_fn
+                                .qualified_name
+                                .as_deref()
+                                .unwrap_or(from_fn.name.as_str());
+                            rgctl_plugin_helpers::emit_type_refs(
+                                ty,
+                                owner,
+                                "java",
+                                source,
+                                &file_path_str,
+                                &mut type_ref_stack,
+                                &mut relations,
+                            );
+                        }
                     }
                     "import_declaration" => {
                         let text = node.utf8_text(source)?.trim().to_string();

@@ -688,6 +688,13 @@ impl<'source> LocalCallables<'source> {
                                 })
                         })
                         .or_else(|| {
+                            member.and_then(|(expr_node, _)| {
+                                infer_csharp_fluent_receiver_type(
+                                    expr_node, source, signatures, visibility,
+                                )
+                            })
+                        })
+                        .or_else(|| {
                             (!relation.inferred_callable_owner)
                                 .then_some(relation.to_type_hint.as_deref())
                                 .flatten()
@@ -719,6 +726,74 @@ impl<'source> LocalCallables<'source> {
             }
         }
     }
+}
+
+/// Iteratively infer a receiver type from C# `new T()`, static factories (`T.Create()`),
+/// and fluent builder chains (`new Builder().WithX()`, `builder.WithX()`).
+fn infer_csharp_fluent_receiver_type<'a>(
+    mut expr: Node<'_>,
+    source: &'a [u8],
+    signatures: &'a crate::signature::Index,
+    visibility: &rgctl_plugin_api::BindingVisibility<'_>,
+) -> Option<&'a str> {
+    if !matches!(
+        expr.kind(),
+        "object_creation_expression"
+            | "invocation_expression"
+            | "parenthesized_expression"
+            | "await_expression"
+    ) {
+        return None;
+    }
+    for _ in 0..32 {
+        match expr.kind() {
+            "parenthesized_expression" | "await_expression" => {
+                expr = expr.named_child(0)?;
+            }
+            "object_creation_expression" => {
+                let ty = expr
+                    .child_by_field_name("type")?
+                    .utf8_text(source)
+                    .ok()?
+                    .trim();
+                return (!ty.is_empty()).then_some(ty);
+            }
+            "invocation_expression" => {
+                let func = expr.child_by_field_name("function")?;
+                if func.kind() != "member_access_expression" {
+                    return None;
+                }
+                let method = func
+                    .child_by_field_name("name")
+                    .and_then(|n| n.utf8_text(source).ok())
+                    .map(str::trim)?;
+                let inner = func.child_by_field_name("expression")?;
+                if rgctl_plugin_helpers::is_factory_constructor_method(method)
+                    && matches!(inner.kind(), "identifier" | "member_access_expression")
+                    && let Ok(raw_ty) = inner.utf8_text(source)
+                {
+                    let raw_ty = raw_ty.trim();
+                    let leaf = raw_ty.rsplit('.').next().unwrap_or(raw_ty);
+                    if rgctl_plugin_helpers::is_user_type_name(leaf) {
+                        return Some(raw_ty);
+                    }
+                }
+                if rgctl_plugin_helpers::is_fluent_builder_method(method) {
+                    expr = inner;
+                    continue;
+                }
+                return None;
+            }
+            "identifier" => {
+                let name = expr.utf8_text(source).ok()?.trim();
+                return signatures
+                    .binding_type(name, expr.start_byte(), visibility)
+                    .map(|ty| ty.spelling.as_ref());
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// Expand conjunctions such as `T : U` / `U : ILeft, IRight` without

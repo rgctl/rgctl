@@ -4055,15 +4055,59 @@ impl JavaPlugin {
             return (owner_simple.or(owner_fqn), qh, false);
         };
 
-        // Parentheses preserve the receiver value and its lexical type proof.
-        for _ in 0..2048 {
-            if object.kind() != "parenthesized_expression" {
-                break;
+        // Parentheses and fluent builder chains preserve the receiver type proof
+        // (e.g. `new Builder().withX().run()`, `Builder.create().withX().run()`, `b.withX().run()`).
+        for _ in 0..32 {
+            match object.kind() {
+                "parenthesized_expression" => {
+                    let Some(inner) = object.named_child(0) else {
+                        return (None, None, true);
+                    };
+                    object = inner;
+                }
+                "object_creation_expression" | "cast_expression" => {
+                    if let Some(raw) = object
+                        .child_by_field_name("type")
+                        .and_then(|ty| ty.utf8_text(source).ok())
+                        .map(str::trim)
+                        .filter(|ty| !ty.is_empty())
+                    {
+                        let fqn = extract_ctx
+                            .resolve_type_fqn(raw, same_file_types)
+                            .unwrap_or_else(|| strip_java_type_sugar(raw));
+                        return (
+                            Some(strip_java_type_sugar(&fqn)),
+                            Some(format!("{fqn}.{callee}")),
+                            false,
+                        );
+                    }
+                    break;
+                }
+                "method_invocation" => {
+                    if let Some(raw) = crate::semantics::infer_java_fluent_type(object, source) {
+                        let fqn = extract_ctx
+                            .resolve_type_fqn(raw, same_file_types)
+                            .unwrap_or_else(|| strip_java_type_sugar(raw));
+                        return (
+                            Some(strip_java_type_sugar(&fqn)),
+                            Some(format!("{fqn}.{callee}")),
+                            false,
+                        );
+                    }
+                    if let Some(method) = object
+                        .child_by_field_name("name")
+                        .and_then(|n| n.utf8_text(source).ok())
+                        .map(str::trim)
+                        && rgctl_plugin_helpers::is_fluent_builder_method(method)
+                        && let Some(inner_obj) = object.child_by_field_name("object")
+                    {
+                        object = inner_obj;
+                        continue;
+                    }
+                    break;
+                }
+                _ => break,
             }
-            let Some(inner) = object.named_child(0) else {
-                return (None, None, true);
-            };
-            object = inner;
         }
         let Ok(obj_text) = object.utf8_text(source).map(str::trim) else {
             return (None, None, false);

@@ -221,6 +221,7 @@ pub fn extract_all_single_pass_in_repo(
     let mut depth_warned = false;
 
     let mut stack = vec![Visit::Pre(root, 0)];
+    let mut type_ref_stack: Vec<(Node<'_>, usize)> = Vec::new();
 
     while let Some(visit) = stack.pop() {
         match visit {
@@ -275,7 +276,7 @@ pub fn extract_all_single_pass_in_repo(
                         ctx.enter_scope(
                             ScopeKind::Function,
                             Some(name),
-                            qn,
+                            qn.clone(),
                             node.start_byte(),
                             node.end_byte(),
                             true,
@@ -286,6 +287,33 @@ pub fn extract_all_single_pass_in_repo(
                             f.complexity.loc = loc;
                         }
                         emit_decorators_for_node(node, source, &file_path_str, &mut relations);
+                        if let Some(params_node) = node.child_by_field_name("parameters") {
+                            let mut pc = params_node.walk();
+                            for param in params_node.children(&mut pc) {
+                                if let Some(ty) = param.child_by_field_name("type") {
+                                    rgctl_plugin_helpers::emit_type_refs(
+                                        ty,
+                                        &qn,
+                                        "python",
+                                        source,
+                                        &file_path_str,
+                                        &mut type_ref_stack,
+                                        &mut relations,
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(ret) = node.child_by_field_name("return_type") {
+                            rgctl_plugin_helpers::emit_type_refs(
+                                ret,
+                                &qn,
+                                "python",
+                                source,
+                                &file_path_str,
+                                &mut type_ref_stack,
+                                &mut relations,
+                            );
+                        }
                         pushed_scope = true;
                     }
                     "class_definition" => {
@@ -352,17 +380,76 @@ pub fn extract_all_single_pass_in_repo(
                             ctx.symbols.push(sym);
                         }
                     }
-                    "assignment"
-                        if typing_guard_depth > 0 && ctx.scopes.current_function().is_none() =>
-                    {
-                        if let Some(mut sym) = depth::extract_simple_binding(
-                            node,
-                            source,
-                            &file_path_str,
-                            "guard_binding",
-                        ) {
-                            sym.metadata["guard"] = serde_json::json!("typing");
+                    "assignment" => {
+                        if typing_guard_depth > 0 && ctx.scopes.current_function().is_none() {
+                            if let Some(mut sym) = depth::extract_simple_binding(
+                                node,
+                                source,
+                                &file_path_str,
+                                "guard_binding",
+                            ) {
+                                sym.metadata["guard"] = serde_json::json!("typing");
+                                ctx.symbols.push(sym);
+                            }
+                        } else if ctx.scopes.current_function().is_none()
+                            && ctx.scopes.current_type().is_none()
+                            && let Some(lhs) = node
+                                .child_by_field_name("left")
+                                .filter(|n| n.kind() == "identifier")
+                            && let Ok(name) = lhs.utf8_text(source)
+                            && is_python_module_constant(name.trim())
+                        {
+                            let name = name.trim();
+                            let mut sym = Symbol {
+                                name: name.to_string(),
+                                symbol_type: SymbolType::Variable,
+                                qualified_name: Some(name.to_string()),
+                                location: python_source_location(node, &file_path_str),
+                                signature: node
+                                    .utf8_text(source)
+                                    .ok()
+                                    .map(|s| s.lines().next().unwrap_or(s).trim().to_string()),
+                                modifiers: vec!["const".to_string()],
+                                language: Some(std::borrow::Cow::Borrowed("python")),
+                                visibility: if name.starts_with('_') {
+                                    SymbolVisibility::Private
+                                } else {
+                                    SymbolVisibility::Public
+                                },
+                                ..Default::default()
+                            };
+                            rgctl_plugin_helpers::record_symbol_spans(&mut sym, node, Some(lhs));
                             ctx.symbols.push(sym);
+                            if let Some(ty) = node.child_by_field_name("type") {
+                                rgctl_plugin_helpers::emit_type_refs(
+                                    ty,
+                                    name,
+                                    "python",
+                                    source,
+                                    &file_path_str,
+                                    &mut type_ref_stack,
+                                    &mut relations,
+                                );
+                            }
+                        } else if let Some(ty) = node.child_by_field_name("type") {
+                            let owner = containing_function_from_scope(&ctx.scopes, &ctx.symbols)
+                                .map(|s| s.qualified_name.as_deref().unwrap_or(s.name.as_str()))
+                                .or_else(|| {
+                                    ctx.scopes
+                                        .current_type()
+                                        .map(|t| t.qualified_prefix.as_str())
+                                });
+                            if let Some(owner) = owner {
+                                rgctl_plugin_helpers::emit_type_refs(
+                                    ty,
+                                    owner,
+                                    "python",
+                                    source,
+                                    &file_path_str,
+                                    &mut type_ref_stack,
+                                    &mut relations,
+                                );
+                            }
                         }
                     }
                     _ => {}
@@ -599,4 +686,21 @@ pub fn extract_all_single_pass_in_repo(
         }
     }
     Ok(result)
+}
+
+#[inline]
+fn is_python_module_constant(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.len() < 2 || name.starts_with("__") {
+        return false;
+    }
+    let mut has_upper = false;
+    for &b in bytes {
+        if b.is_ascii_uppercase() {
+            has_upper = true;
+        } else if !b.is_ascii_digit() && b != b'_' {
+            return false;
+        }
+    }
+    has_upper
 }

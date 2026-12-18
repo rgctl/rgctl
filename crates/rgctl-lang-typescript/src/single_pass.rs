@@ -221,6 +221,7 @@ pub fn extract_all_single_pass_in_repo(
         })?;
     let root = tree.root_node();
     let file_path_str = file_path.to_string_lossy();
+    let is_dts = file_path_str.ends_with(".d.ts");
     let dispatch = ts_dispatch();
 
     let mut ctx = SinglePassCtx::new(dispatch);
@@ -231,6 +232,7 @@ pub fn extract_all_single_pass_in_repo(
     let mut constructor_sites = Vec::new();
 
     let mut stack = vec![Visit::Pre(root, 0)];
+    let mut type_ref_stack: Vec<(Node<'_>, usize)> = Vec::new();
 
     while let Some(visit) = stack.pop() {
         match visit {
@@ -265,9 +267,11 @@ pub fn extract_all_single_pass_in_repo(
                     let mut sym = plugin.extract_function(node, source, &file_path_str)?;
                     sym.visibility = exported_visibility(node);
                     let params = sym.parameters.len() as u32;
+                    let has_return_type = sym.return_type.is_some();
                     let loc =
                         ((node.end_position().row - node.start_position().row) + 1).max(1) as u32;
                     let name = sym.name.clone();
+                    let is_anonymous = name.starts_with("anonymous");
                     let qn = sym.qualified_name.clone().unwrap_or_else(|| name.clone());
                     let sk = function_scope_kind(node);
                     ctx.symbols.push(sym);
@@ -279,6 +283,44 @@ pub fn extract_all_single_pass_in_repo(
                     }
                     pushed_scope = true;
                     plugin.emit_decorators_for_node(node, source, file_path, &mut relations);
+                    if !is_anonymous && !is_dts && (params > 0 || has_return_type) {
+                        let owner = ctx
+                            .scopes
+                            .current_function()
+                            .map(|f| f.qualified_prefix.as_str())
+                            .unwrap_or_default();
+                        if params > 0
+                            && let Some(params_node) = node.child_by_field_name("parameters")
+                        {
+                            let mut pc = params_node.walk();
+                            for param in params_node.children(&mut pc) {
+                                if let Some(ty) = param.child_by_field_name("type") {
+                                    rgctl_plugin_helpers::emit_type_refs(
+                                        ty,
+                                        owner,
+                                        "typescript",
+                                        source,
+                                        &file_path_str,
+                                        &mut type_ref_stack,
+                                        &mut relations,
+                                    );
+                                }
+                            }
+                        }
+                        if has_return_type
+                            && let Some(ret) = node.child_by_field_name("return_type")
+                        {
+                            rgctl_plugin_helpers::emit_type_refs(
+                                ret,
+                                owner,
+                                "typescript",
+                                source,
+                                &file_path_str,
+                                &mut type_ref_stack,
+                                &mut relations,
+                            );
+                        }
+                    }
                 }
 
                 match kind {
@@ -408,7 +450,129 @@ pub fn extract_all_single_pass_in_repo(
                     "type_alias_declaration" => {
                         let mut alias = plugin.extract_type_alias(node, source, &file_path_str)?;
                         alias.visibility = exported_visibility(node);
+                        let owner = if !is_dts {
+                            Some(
+                                alias
+                                    .qualified_name
+                                    .clone()
+                                    .unwrap_or_else(|| alias.name.clone()),
+                            )
+                        } else {
+                            None
+                        };
                         ctx.symbols.push(alias);
+                        if let Some(owner) = owner
+                            && let Some(val) = node.child_by_field_name("value")
+                        {
+                            rgctl_plugin_helpers::emit_type_refs(
+                                val,
+                                &owner,
+                                "typescript",
+                                source,
+                                &file_path_str,
+                                &mut type_ref_stack,
+                                &mut relations,
+                            );
+                        }
+                    }
+                    "public_field_definition" | "property_signature" if !is_dts => {
+                        if let Some(owner) = ctx
+                            .scopes
+                            .current_type()
+                            .map(|f| f.qualified_prefix.as_str())
+                            && let Some(ty) = node.child_by_field_name("type")
+                        {
+                            rgctl_plugin_helpers::emit_type_refs(
+                                ty,
+                                owner,
+                                "typescript",
+                                source,
+                                &file_path_str,
+                                &mut type_ref_stack,
+                                &mut relations,
+                            );
+                        }
+                    }
+                    "lexical_declaration"
+                        if ctx.scopes.current_function().is_none()
+                            && ctx.scopes.current_type().is_none()
+                            && node.child(0).is_some_and(|k| k.kind() == "const") =>
+                    {
+                        let vis = exported_visibility(node);
+                        let mut dc = node.walk();
+                        for child in node.children(&mut dc) {
+                            if child.kind() != "variable_declarator" {
+                                continue;
+                            }
+                            let Some(name_node) = child
+                                .child_by_field_name("name")
+                                .filter(|n| n.kind() == "identifier")
+                            else {
+                                continue;
+                            };
+                            if child
+                                .child_by_field_name("value")
+                                .is_some_and(is_ecmascript_function_node)
+                            {
+                                continue;
+                            }
+                            let Ok(name) = name_node.utf8_text(source) else {
+                                continue;
+                            };
+                            let name = name.trim();
+                            if name.is_empty() {
+                                continue;
+                            }
+                            // Only index exported or SCREAMING_CASE constants (skip module-private scratch consts).
+                            let is_upper_const = name.len() >= 2
+                                && name
+                                    .bytes()
+                                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                                && name.bytes().any(|b| b.is_ascii_uppercase());
+                            if vis != SymbolVisibility::Public && !is_upper_const {
+                                continue;
+                            }
+                            let sig = {
+                                let s = child.start_byte().min(source.len());
+                                let e = child.end_byte().min(source.len());
+                                let slice = &source[s..e];
+                                let line_end = slice
+                                    .iter()
+                                    .position(|&b| b == b'\n')
+                                    .unwrap_or(slice.len());
+                                std::str::from_utf8(&slice[..line_end])
+                                    .ok()
+                                    .map(|txt| txt.trim().to_string())
+                            };
+                            let mut sym = Symbol {
+                                name: name.to_string(),
+                                symbol_type: SymbolType::Variable,
+                                qualified_name: Some(name.to_string()),
+                                location: source_location(child, &file_path_str),
+                                signature: sig,
+                                modifiers: vec!["const".to_string()],
+                                language: Some(std::borrow::Cow::Borrowed("typescript")),
+                                visibility: vis,
+                                ..Default::default()
+                            };
+                            rgctl_plugin_helpers::record_symbol_spans(
+                                &mut sym,
+                                child,
+                                Some(name_node),
+                            );
+                            ctx.symbols.push(sym);
+                            if let Some(ty) = child.child_by_field_name("type") {
+                                rgctl_plugin_helpers::emit_type_refs(
+                                    ty,
+                                    name,
+                                    "typescript",
+                                    source,
+                                    &file_path_str,
+                                    &mut type_ref_stack,
+                                    &mut relations,
+                                );
+                            }
+                        }
                     }
                     "import_statement" => {
                         ctx.symbols.extend(extract_import_symbols(

@@ -287,6 +287,58 @@ pub fn extract_all_single_pass_in_repo(
                         );
                         plugin.emit_decorators_for_node(node, source, file_path, &mut relations);
                     }
+                    "lexical_declaration"
+                        if ctx.scopes.current_function().is_none()
+                            && ctx.scopes.current_type().is_none()
+                            && node.child(0).is_some_and(|k| k.kind() == "const") =>
+                    {
+                        let vis = exported_visibility(node);
+                        let mut dc = node.walk();
+                        for child in node.children(&mut dc) {
+                            if child.kind() != "variable_declarator" {
+                                continue;
+                            }
+                            let Some(name_node) = child
+                                .child_by_field_name("name")
+                                .filter(|n| n.kind() == "identifier")
+                            else {
+                                continue;
+                            };
+                            if child
+                                .child_by_field_name("value")
+                                .is_some_and(is_ecmascript_function_node)
+                            {
+                                continue;
+                            }
+                            let Ok(name) = name_node.utf8_text(source) else {
+                                continue;
+                            };
+                            let name = name.trim();
+                            if name.is_empty() {
+                                continue;
+                            }
+                            let mut sym = Symbol {
+                                name: name.to_string(),
+                                symbol_type: SymbolType::Variable,
+                                qualified_name: Some(name.to_string()),
+                                location: source_location(child, &file_path_str),
+                                signature: child
+                                    .utf8_text(source)
+                                    .ok()
+                                    .map(|s| s.lines().next().unwrap_or(s).trim().to_string()),
+                                modifiers: vec!["const".to_string()],
+                                language: Some(std::borrow::Cow::Borrowed("javascript")),
+                                visibility: vis,
+                                ..Default::default()
+                            };
+                            rgctl_plugin_helpers::record_symbol_spans(
+                                &mut sym,
+                                child,
+                                Some(name_node),
+                            );
+                            ctx.symbols.push(sym);
+                        }
+                    }
                     "import_statement" => {
                         ctx.symbols.extend(extract_import_symbols(
                             node,

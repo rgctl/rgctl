@@ -602,6 +602,60 @@ impl Index {
                 let binding = visibility.binding_at(text, node.start_byte())?;
                 return self.parameters.get(&binding.identifier?).cloned();
             }
+            "parenthesized_expression" => {
+                let inner = node.named_child(0)?;
+                return self.expression(inner, source, visibility, vars);
+            }
+            "call_expression" => {
+                // Fluent builder / constructor / static factory chains:
+                // `Builder().withX()`, `Builder.create().withX()`, `b.withX()`.
+                let mut cur = node;
+                for _ in 0..32 {
+                    match cur.kind() {
+                        "parenthesized_expression" => cur = cur.named_child(0)?,
+                        "call_expression" => {
+                            let callee = cur.named_child(0)?;
+                            if matches!(callee.kind(), "identifier" | "simple_identifier") {
+                                let name = callee.utf8_text(source).ok()?.trim();
+                                if self.types.get(name).and_then(Option::as_deref).is_some()
+                                    || self.imports.contains_key(name)
+                                {
+                                    return Some(evidence(name, vars));
+                                }
+                                return None;
+                            }
+                            if callee.kind() == "navigation_expression" {
+                                let recv = callee.named_child(0)?;
+                                let sel = callee
+                                    .named_child(callee.named_child_count().saturating_sub(1))?;
+                                let sel_text = sel.utf8_text(source).ok()?.trim();
+                                if rgctl_plugin_helpers::is_factory_constructor_method(sel_text)
+                                    && matches!(recv.kind(), "identifier" | "simple_identifier")
+                                {
+                                    let rname = recv.utf8_text(source).ok()?.trim();
+                                    if self.types.get(rname).and_then(Option::as_deref).is_some()
+                                        || self.imports.contains_key(rname)
+                                    {
+                                        return Some(evidence(rname, vars));
+                                    }
+                                }
+                                if rgctl_plugin_helpers::is_fluent_builder_method(sel_text) {
+                                    cur = recv;
+                                    continue;
+                                }
+                            }
+                            return None;
+                        }
+                        "identifier" | "simple_identifier" => {
+                            let ident = cur.utf8_text(source).ok()?.trim();
+                            let binding = visibility.binding_at(ident, cur.start_byte())?;
+                            return self.parameters.get(&binding.identifier?).cloned();
+                        }
+                        _ => return None,
+                    }
+                }
+                return None;
+            }
             _ => return None,
         };
         Some(evidence(ty, vars))

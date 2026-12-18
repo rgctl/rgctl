@@ -435,14 +435,7 @@ fn declared_type(raw: Option<&str>, variable: Node<'_>, source: &[u8]) -> Option
     if raw == "var" {
         return variable
             .child_by_field_name("value")
-            .filter(|value| {
-                matches!(
-                    value.kind(),
-                    "object_creation_expression" | "cast_expression"
-                )
-            })
-            .and_then(|value| value.child_by_field_name("type"))
-            .and_then(|ty| ty.utf8_text(source).ok())
+            .and_then(|value| infer_java_fluent_type(value, source))
             .map(Into::into);
     }
     if raw.is_empty() || raw.contains('|') {
@@ -453,6 +446,50 @@ fn declared_type(raw: Option<&str>, variable: Node<'_>, source: &[u8]) -> Option
         .and_then(|node| node.utf8_text(source).ok())
         .unwrap_or("");
     Some(format!("{raw}{dimensions}").into_boxed_str())
+}
+
+/// Iteratively infer a receiver type from Java constructors, casts, static factories,
+/// and fluent builder chains (`new Builder().withX()`, `Builder.create().setY()`).
+pub(crate) fn infer_java_fluent_type<'a>(mut expr: Node<'_>, source: &'a [u8]) -> Option<&'a str> {
+    for _ in 0..32 {
+        match expr.kind() {
+            "parenthesized_expression" => {
+                expr = expr.named_child(0)?;
+            }
+            "object_creation_expression" | "cast_expression" => {
+                let ty = expr
+                    .child_by_field_name("type")?
+                    .utf8_text(source)
+                    .ok()?
+                    .trim();
+                return (!ty.is_empty()).then_some(ty);
+            }
+            "method_invocation" => {
+                let method = expr
+                    .child_by_field_name("name")
+                    .and_then(|n| n.utf8_text(source).ok())
+                    .map(str::trim)?;
+                let obj = expr.child_by_field_name("object")?;
+                if rgctl_plugin_helpers::is_factory_constructor_method(method)
+                    && matches!(obj.kind(), "identifier" | "field_access")
+                    && let Ok(raw_obj) = obj.utf8_text(source)
+                {
+                    let raw_obj = raw_obj.trim();
+                    let leaf = raw_obj.rsplit('.').next().unwrap_or(raw_obj);
+                    if rgctl_plugin_helpers::is_user_type_name(leaf) {
+                        return Some(raw_obj);
+                    }
+                }
+                if rgctl_plugin_helpers::is_fluent_builder_method(method) {
+                    expr = obj;
+                    continue;
+                }
+                return None;
+            }
+            _ => return None,
+        }
+    }
+    None
 }
 
 /// Source type declarations are indexed once; qualification never scans symbols

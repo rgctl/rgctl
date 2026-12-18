@@ -1,10 +1,14 @@
 //! Build-manifest extractors → `SymbolType::Dependency` + `DependsOn`.
 
 mod cargo;
+mod csharp;
 mod go_mod;
 mod gradle;
 mod maven;
 mod npm;
+mod php;
+mod python;
+mod ruby;
 
 use rgctl_plugin_api::{Relation, RelationType, SourceLocation, Symbol, SymbolType};
 use std::path::Path;
@@ -39,6 +43,10 @@ pub fn extract_declarations(path: &Path, source: &[u8]) -> Vec<DependencyDeclara
         "package.json" => npm::extract(path, source),
         "go.mod" => go_mod::extract(path, source),
         "build.gradle" | "build.gradle.kts" => gradle::extract(path, source),
+        "pyproject.toml" => python::extract(path, source),
+        "composer.json" => php::extract(path, source),
+        "gemfile" => ruby::extract(path, source),
+        _ if basename.ends_with(".csproj") => csharp::extract(path, source),
         _ => Vec::new(),
     }
 }
@@ -49,9 +57,9 @@ pub fn normalize_dep_scope(raw: Option<&str>) -> &'static str {
         return "runtime";
     };
     match s.to_ascii_lowercase().as_str() {
-        "dev" | "test" | "devdependencies" | "testimplementation" | "testcompileonly"
-        | "testruntimeonly" => "dev",
-        "build" | "build-dependencies" | "builddependencies" => "build",
+        "dev" | "test" | "development" | "require-dev" | "devdependencies"
+        | "testimplementation" | "testcompileonly" | "testruntimeonly" => "dev",
+        "build" | "build-dependencies" | "builddependencies" | "build-system" => "build",
         "peer" | "peerdependencies" => "peer",
         _ => "runtime",
     }
@@ -69,6 +77,14 @@ pub fn extract_package_identity(path: &Path, source: &[u8]) -> Option<(&'static 
         "package.json" => npm::extract_package_name(source).map(|n| ("npm", n)),
         "pom.xml" => maven::extract_package_name(source).map(|n| ("maven", n)),
         "go.mod" => go_mod::extract_package_name(source).map(|n| ("golang", n)),
+        "build.gradle" | "build.gradle.kts" => {
+            gradle::extract_package_name(path, source).map(|n| ("gradle", n))
+        }
+        "pyproject.toml" => python::extract_package_name(source).map(|n| ("pypi", n)),
+        "composer.json" => php::extract_package_name(source).map(|n| ("composer", n)),
+        _ if basename.ends_with(".csproj") => {
+            csharp::extract_package_name(path, source).map(|n| ("nuget", n))
+        }
         _ => None,
     }
 }
