@@ -52,13 +52,21 @@ rayon = { workspace = true }
 smallvec = { version = "1", features = ["serde"] }
 rustc-hash = "2"
 blake3 = "1"
+dirs = "6"
+sha2 = "0.10"
 # Optional SCIP protobuf overlay (`--scip`); pinned by the `scip` crate.
 scip = "0.10"
 protobuf = "=3.7.2"
 
 [features]
 default = []
-semantic-onnx = ["dep:ort", "dep:ndarray", "dep:sentencepiece-rs"]
+semantic-onnx = ["dep:ort", "dep:ndarray", "dep:sentencepiece-rs", "dep:reqwest"]
+
+[dependencies.reqwest]
+version = "0.12"
+optional = true
+default-features = false
+features = ["blocking", "rustls-tls"]
 
 [dependencies.ort]
 # Exact pin: ort 2.0.0-rc.14 requires Session::builder(&Environment); our call sites

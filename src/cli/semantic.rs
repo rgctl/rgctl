@@ -8,8 +8,9 @@ use super::semantic_output::{
 use crate::analysis::{
     BlastRadiusEngine, BlastSummaryProvider, CODE_DAEMON_MRL_DIMS, EmbedderChoice,
     SemanticBuildOptions, SemanticExpansion, SemanticIndex, VOCAB_ACCUMULATE_DISTILLED_ID,
-    blast_summary_from_result, build_index, default_tokenizer_path, distill_vocab_matrix,
-    parse_vocab_token_list, resolve_embedder, try_load_engine, validate_mrl_dimensions,
+    blast_summary_from_result, build_index, default_model_path, default_tokenizer_path,
+    distill_vocab_matrix, parse_vocab_token_list, resolve_embedder, try_load_engine,
+    validate_mrl_dimensions,
 };
 use crate::graph::backend::{GraphBackend, MemoryBackend};
 use anyhow::{Context, Result, bail};
@@ -362,7 +363,7 @@ pub fn run_query(ctx: &CliContext, args: SemanticQueryArgs) -> Result<()> {
 }
 
 fn resolve_embedder_choice(
-    _repo: &Path,
+    repo: &Path,
     args: &SemanticIndexArgs,
 ) -> Result<(PathBuf, EmbedderChoice)> {
     match args.embedder {
@@ -379,10 +380,13 @@ fn resolve_embedder_choice(
             ))
         }
         CliEmbedderKind::CodeDaemon => {
-            let model = args
-                .model
-                .clone()
-                .filter(|path| !path.as_os_str().is_empty() && path.is_file());
+            let model = match args.model.clone() {
+                Some(path) if !path.as_os_str().is_empty() => Some(path),
+                _ => {
+                    let repo_local = default_model_path(repo);
+                    repo_local.is_file().then_some(repo_local)
+                }
+            };
             Ok((
                 model.clone().unwrap_or_default(),
                 EmbedderChoice::CodeDaemon {

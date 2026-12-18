@@ -91,9 +91,9 @@ pub enum EmbedderChoice {
         tokenizer: Option<PathBuf>,
     },
     /// [`faxenoff/code-daemon-embed-v1`](https://huggingface.co/faxenoff/code-daemon-embed-v1).
-    /// When `model` is `None`, loads the embedder bundled in the rgctl binary.
+    /// When `model` is `None`, loads from the local cache (downloading on first use).
     CodeDaemon {
-        /// Optional on-disk model path; `None` uses the embedded model.
+        /// Optional on-disk model path; `None` uses the runtime-cached model bundle.
         model: Option<PathBuf>,
         /// Optional SentencePiece tokenizer path.
         tokenizer: Option<PathBuf>,
@@ -206,7 +206,7 @@ fn code_daemon_embedder(
             Some(model_path) => super::semantic_code_daemon::load_code_daemon_embedder(
                 model_path, tokenizer, dimensions,
             )?,
-            None => super::semantic_code_daemon::load_embedded_code_daemon_embedder(dimensions)?,
+            None => super::semantic_code_daemon::load_cached_code_daemon_embedder(dimensions)?,
         }))
     }
     #[cfg(not(feature = "semantic-onnx"))]

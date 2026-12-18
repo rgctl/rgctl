@@ -94,9 +94,6 @@ Requires **Rust 1.85+** (Edition 2024; [rustup.rs](https://rustup.rs/)).
 ```bash
 git clone https://github.com/rgctl/rgctl.git
 cd rgctl
-# Optional: code-daemon ONNX weights (~206 MB via Git LFS) if you use
-# `semantic index --embedder code-daemon`. Skip for the default vocab embedder.
-git lfs pull
 cargo build --release --bin rgctl
 ./target/release/rgctl --version
 ```
@@ -980,7 +977,7 @@ Semantic search is **opt-in** — it does not run during `discover`. Build a sep
 
 **Default index scope:** `:Function` symbols. **Doc headings:** `semantic index --scope docs` (or `--scope all` for functions + docs). See [Markdown context graph guide](https://rgctl.io/docs/guides/markdown-context-graph/).
 
-**Prerequisites:** `discover` completed. Default embedder is **vocab** (compiled token table, no ONNX). Quality extra: `--embedder code-daemon` (needs `git lfs pull` for bundled ONNX). CI smoke: `--embedder hash`.
+**Prerequisites:** `discover` completed. Default embedder is **vocab** (compiled token table, no ONNX). Quality extra: `--embedder code-daemon` (downloads and caches verified ONNX weights on first use, or pass `--model <path>` offline). CI smoke: `--embedder hash`.
 
 ```bash
 # Build semantic index (default: vocab, 256-d, declaration metadata only)

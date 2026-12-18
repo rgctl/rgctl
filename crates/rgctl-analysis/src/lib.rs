@@ -58,8 +58,6 @@ pub mod scip_overlay;
 pub mod scoped_policy;
 pub mod semantic_code_daemon;
 pub mod semantic_diffuse;
-#[cfg(feature = "semantic-onnx")]
-pub mod semantic_embedded;
 pub mod semantic_embedder;
 pub mod semantic_extract;
 pub mod semantic_fusion;
@@ -252,12 +250,17 @@ pub use scoped_policy::{
     load_centrality_cache, scope_entity_ids, scope_entity_ids_with_roots,
 };
 pub use semantic_code_daemon::{
-    CODE_DAEMON_MAX_SEQ_LEN, CODE_DAEMON_MODEL_ID, CODE_DAEMON_MRL_DIMS, CODE_DAEMON_NATIVE_DIMS,
-    CODE_DAEMON_ONNX_FILE, CODE_DAEMON_TOKENIZER_FILE, default_model_dir, default_model_path,
-    default_tokenizer_path, validate_mrl_dimensions,
+    CODE_DAEMON_ASSETS, CODE_DAEMON_BASE_URL_ENV, CODE_DAEMON_CACHE_ENV, CODE_DAEMON_HF_REPO,
+    CODE_DAEMON_HF_REVISION, CODE_DAEMON_MAX_SEQ_LEN, CODE_DAEMON_MODEL_DATA_FILE,
+    CODE_DAEMON_MODEL_ID, CODE_DAEMON_MRL_DIMS, CODE_DAEMON_NATIVE_DIMS, CODE_DAEMON_ONNX_FILE,
+    CODE_DAEMON_TOKENIZER_FILE, CodeDaemonAssetSpec, CodeDaemonBundlePaths, asset_download_url,
+    default_model_dir, default_model_path, default_tokenizer_path, ensure_assets_in_dir,
+    user_model_cache_dir, validate_mrl_dimensions,
 };
 #[cfg(feature = "semantic-onnx")]
-pub use semantic_code_daemon::{load_code_daemon_embedder, load_embedded_code_daemon_embedder};
+pub use semantic_code_daemon::{
+    ensure_code_daemon_model_cached, load_cached_code_daemon_embedder, load_code_daemon_embedder,
+};
 pub use semantic_diffuse::{DiffuseConfig, DiffuseNeighborMode, diffuse_call_topology};
 pub use semantic_embedder::{
     EmbedderChoice, OnnxReloadOptions, SemanticEmbedder, SignHashEmbedder, embedder_for_index,

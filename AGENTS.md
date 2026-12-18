@@ -20,7 +20,7 @@
 - **Typed graph:** Respect `EdgeType` / node kinds; do not invent ad-hoc string edges for hot paths.
 - **Artifacts:** Session data lives in `{repo}/.rgctl/`. Warm caches invalidate wall-time claims.
 - **Constrained discover (opt-in):** Prefer `rgctl discover . --with-limits max-mem-mb=4096,threads=1` (or `RGCTL_WITH_LIMITS`) in containers / cgroups — do **not** change default desktop discover for memory. Soft RSS tripwire at ~95%; smaller spill sort-runs and stream channel when `max-mem-mb` is set. Container smoke: `./scripts/run-container-with-limits-smoke.sh` (`tests/Containerfile`, mounts `example/linux`).
-- **Features:** Default semantic embedder is compiled **vocab**. Do not require ONNX / Python ML unless behind an explicit feature (e.g. `semantic-onnx` / code-daemon + Git LFS).
+- **Features:** Default semantic embedder is compiled **vocab**. Do not require ONNX / Python ML unless behind an explicit feature (e.g. `semantic-onnx` / `code-daemon`, whose weights are downloaded and cached on demand at runtime).
 - **OpenSpec language work:** Cite the OpenSpec starting context that ships with the change proposals (`starting-context.md`) and follow the sections below. It is not in this checkout: `openspec/` here is a gitignored, config-only pointer to the OpenSpec store, and the canonical policy for process and release is this file (`PRACTICES.md` is normative for code rules; `REVIEW.md` for review procedure).
 - **Grammar bumps:** When you bump a tree-sitter grammar pin, update that language’s `*-ast-coverage.json` (and add the language to `rgctl-ast-coverage::bundled_specs` for new languages). Unit tests hard-fail the same drift; `cargo check -p rgctl-languages` warns (`RGCTL_AST_COVERAGE_STRICT=1` fails). The [rgctl-website](https://github.com/rgctl/rgctl-website) `/docs/languages/` pages are generated from those JSON files — do not maintain parallel tables under `docs/languages/`. User-facing guides are edited in **rgctl-website** (`docs/guides/`), not here.
 - **Releases:** Follow **Releases** below (and [docs/releasing.md](docs/releasing.md)). Do not hand-edit dozens of crate `version =` lines.
@@ -200,7 +200,7 @@ Dashboard UI changes:
 cargo build --release
 ```
 
-Code-daemon / ONNX weights: `git lfs pull` when using that embedder feature.
+Code-daemon / ONNX weights: downloaded on demand to the local cache (`RGCTL_MODEL_CACHE_DIR` or platform cache dir) on first `--embedder code-daemon` use (no Git LFS required).
 
 Dogfood fixtures: `rgctl-tests/` (e.g. ecommerce-*). Consumer agent pack: `rgctl install --skill --tools cursor`.
 
