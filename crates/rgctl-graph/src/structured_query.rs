@@ -1211,8 +1211,24 @@ impl<'a> StructuredQuery<'a> {
         Self::finish_find_annotated(candidates, filters, &normalized, &matched_annots)
     }
 
+    fn sort_find_candidates(candidates: &mut [Node]) {
+        candidates.sort_unstable_by(|a, b| {
+            a.file_path
+                .as_deref()
+                .cmp(&b.file_path.as_deref())
+                .then_with(|| a.start_line.cmp(&b.start_line))
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| {
+                    a.qualified_name
+                        .as_deref()
+                        .cmp(&b.qualified_name.as_deref())
+                })
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
+
     fn finish_find_annotated(
-        candidates: Vec<Node>,
+        mut candidates: Vec<Node>,
         filters: &QueryFilters,
         annots: &[String],
         matched_annots: &HashMap<Uuid, Vec<String>>,
@@ -1223,6 +1239,7 @@ impl<'a> StructuredQuery<'a> {
         let entities: Vec<EntityRow> = if filters.count_only {
             Vec::new()
         } else {
+            Self::sort_find_candidates(&mut candidates);
             candidates
                 .into_iter()
                 .take(limit)
@@ -1249,12 +1266,13 @@ impl<'a> StructuredQuery<'a> {
         })
     }
 
-    fn finish_find(candidates: Vec<Node>, filters: &QueryFilters) -> Result<FindResult> {
+    fn finish_find(mut candidates: Vec<Node>, filters: &QueryFilters) -> Result<FindResult> {
         let total = candidates.len();
         let limit = filters.limit.unwrap_or(total);
         let entities: Vec<EntityRow> = if filters.count_only {
             Vec::new()
         } else {
+            Self::sort_find_candidates(&mut candidates);
             candidates
                 .into_iter()
                 .take(limit)
@@ -3032,22 +3050,43 @@ fn node_in_scope(node: &Node, scope_prefix: &str) -> bool {
     )
 }
 
-/// Match `file_path` against `--file` glob, repo-relative segment suffix, or basename glob.
+/// Match `file_path` against `--file` glob, repo-relative segment suffix/glob, or basename glob.
 fn file_path_matches_glob(path: &str, raw: &str) -> bool {
     let pat = normalize_file_glob(raw);
     if glob_match(&pat, path) {
         return true;
     }
-    let norm_raw = raw.replace('\\', "/");
-    let norm_raw = norm_raw.trim_start_matches("./");
-    if norm_raw.contains('/') && !is_glob_pattern(norm_raw) {
-        let norm_path = path.replace('\\', "/");
-        if norm_path == norm_raw
-            || norm_path
-                .strip_suffix(norm_raw)
-                .is_some_and(|prefix| prefix.ends_with('/'))
-        {
-            return true;
+    let norm_raw_owned: std::borrow::Cow<'_, str> = if raw.contains('\\') {
+        std::borrow::Cow::Owned(raw.replace('\\', "/"))
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
+    let norm_raw = norm_raw_owned.trim_start_matches("./");
+    if norm_raw.contains('/') {
+        let norm_path: std::borrow::Cow<'_, str> = if path.contains('\\') {
+            std::borrow::Cow::Owned(path.replace('\\', "/"))
+        } else {
+            std::borrow::Cow::Borrowed(path)
+        };
+        if !is_glob_pattern(norm_raw) {
+            if norm_path.as_ref() == norm_raw
+                || norm_path
+                    .strip_suffix(norm_raw)
+                    .is_some_and(|prefix| prefix.ends_with('/'))
+            {
+                return true;
+            }
+        } else {
+            // Repo-relative glob containing `/` (e.g. `crates/rgctl-lang-*`, `src/*.rs`)
+            // matches stored absolute paths on a `/` segment boundary (`*/<pattern>`).
+            let is_abs =
+                norm_raw.starts_with('/') || norm_raw.as_bytes().get(1).is_some_and(|b| *b == b':');
+            if !is_abs && !norm_raw.starts_with('*') {
+                let anchored = format!("*/{norm_raw}");
+                if glob_match(&anchored, norm_path.as_ref()) {
+                    return true;
+                }
+            }
         }
     }
     if !raw.contains('/') && !raw.contains('\\') {

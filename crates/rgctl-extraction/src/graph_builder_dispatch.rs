@@ -446,6 +446,15 @@ impl GraphBuilder {
                     .copied()
             } else {
                 self.resolve_exact_dispatch_type(&method.owner, file)
+                    .or_else(|| {
+                        file.filter(|f| {
+                            self.import_file_languages
+                                .get(&method.file)
+                                .is_some_and(|l| l.as_ref() == "rust")
+                                || f.ends_with(".rs")
+                        })
+                        .and_then(|f| self.resolve_rust_same_crate_type(&method.owner, f, None))
+                    })
             };
             let Some(owner) = owner else {
                 unresolved.push(method);
@@ -657,6 +666,27 @@ impl GraphBuilder {
                     }
                     selected = Some(id);
                 }
+                if is_rust
+                    && selected.is_none()
+                    && (!name.contains("::")
+                        || Path::new(&relation.location.file)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .is_some_and(|stem| {
+                                name.strip_prefix(stem)
+                                    .is_some_and(|rest| rest.starts_with("::"))
+                            }))
+                    && let Some(id) = self.resolve_rust_same_crate_type(
+                        name.as_ref(),
+                        &relation.location.file,
+                        Some(relation),
+                    )
+                {
+                    if selected.is_some_and(|previous| previous != id) {
+                        return None;
+                    }
+                    selected = Some(id);
+                }
                 if (is_rust || !lookup.field_chain.is_empty())
                     && selected.is_none()
                     && !name.contains("::")
@@ -811,6 +841,38 @@ impl GraphBuilder {
             }
         }
         None
+    }
+
+    /// Resolve a Rust split-`impl` type name (e.g. `graph_builder_dispatch::GraphBuilder`
+    /// or `GraphBuilder`) to the unique `struct`/`enum`/`trait` declared in the same Rust crate.
+    /// Rust's orphan rule guarantees inherent `impl` blocks live in the defining crate.
+    fn resolve_rust_same_crate_type(
+        &self,
+        name: &str,
+        anchor_file: &str,
+        proof: Option<&Relation>,
+    ) -> Option<Uuid> {
+        let leaf = name.rsplit("::").next().unwrap_or(name);
+        if leaf.is_empty() || !leaf.starts_with(|c: char| c.is_ascii_uppercase()) {
+            return None;
+        }
+        let anchor_crate = rust_crate_scope_key(anchor_file)?;
+        let ids = self.symbols_by_suffix.get(leaf)?;
+        if ids.len() > 64 {
+            return None;
+        }
+        unique_matching(ids, |id| {
+            self.dispatch_type_kinds.contains_key(id)
+                && !self.external_stub_ids.contains(id)
+                && proof.is_none_or(|rel| self.call_language_compatible(id, rel))
+                && self
+                    .symbol_files
+                    .get(id)
+                    .and_then(|f| self.file_str(*f))
+                    .is_some_and(|path| {
+                        path.ends_with(".rs") && rust_crate_scope_key(path) == Some(anchor_crate)
+                    })
+        })
     }
 
     /// Resolve a simple type name via `file_path`'s explicit import table (e.g.
@@ -1140,6 +1202,20 @@ impl GraphBuilder {
 
 /// Strip language-specific reference, pointer, nullable, smart-pointer, and generic
 /// wrappers from a declared field type to recover its nominal target type.
+fn rust_crate_scope_key(path: &str) -> Option<&str> {
+    let trimmed = path.trim_start_matches("./");
+    if let Some(idx) = trimmed.rfind("/src/") {
+        return Some(&trimmed[..idx + 4]);
+    }
+    if trimmed.starts_with("src/") {
+        return Some("src");
+    }
+    if let Some((parent, _)) = trimmed.rsplit_once('/') {
+        return Some(parent);
+    }
+    Some("")
+}
+
 fn infer_dispatch_lang_from_path(path: &str) -> Option<&'static str> {
     let ext = Path::new(path).extension()?.to_str()?;
     match ext.to_ascii_lowercase().as_str() {

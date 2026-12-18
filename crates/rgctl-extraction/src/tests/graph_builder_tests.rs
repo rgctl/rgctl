@@ -4085,3 +4085,190 @@ struct App {
         &["negative_unknown"],
     );
 }
+
+#[test]
+fn rust_split_impl_blocks_resolve_self_calls_in_both_directions_and_stay_crate_scoped() {
+    // Issue #331: `impl Type` blocks split across sibling files inside a Rust crate
+    // must attach all methods to the canonical `Type` and resolve `self.method()` and
+    // `self.field.method()` calls in both directions without cross-crate collisions.
+    use rgctl_graph::{QueryFilters, SnapshotNodeStore, StructuredQuery};
+    use rgctl_pipeline::{PipelineConfig, ProcessingPipeline};
+    use std::fs;
+    use tempfile::TempDir;
+
+    let ws = TempDir::new().unwrap();
+    let root = ws.path();
+    fs::create_dir_all(root.join("crates/crate_a/src")).unwrap();
+    fs::create_dir_all(root.join("crates/crate_b/src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[workspace]\nmembers = [\"crates/crate_a\", \"crates/crate_b\"]\n",
+    )
+    .unwrap();
+    for cr in ["crate_a", "crate_b"] {
+        fs::write(
+            root.join(format!("crates/{cr}/Cargo.toml")),
+            format!("[package]\nname = \"{cr}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"),
+        )
+        .unwrap();
+    }
+
+    // crate_a: Engine struct in engine.rs, split `impl Engine` in engine_dispatch.rs,
+    // plus a field `helper: Helper` called via `self.helper.run()` from the split impl.
+    fs::write(
+        root.join("crates/crate_a/src/lib.rs"),
+        "mod engine;\nmod engine_dispatch;\nmod helper;\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/crate_a/src/helper.rs"),
+        "pub struct Helper;\nimpl Helper { pub fn run(&self) -> usize { 1 } }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/crate_a/src/engine.rs"),
+        r#"
+use crate::helper::Helper;
+
+pub struct Engine {
+    pub(crate) helper: Helper,
+}
+
+impl Engine {
+    pub fn intern_id(&self) -> usize { 7 }
+
+    pub fn add_symbol(&self) -> usize {
+        self.index_dispatch_symbol()
+    }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("crates/crate_a/src/engine_dispatch.rs"),
+        r#"
+use crate::engine::Engine;
+
+impl Engine {
+    pub(crate) fn index_dispatch_symbol(&self) -> usize {
+        self.intern_id() + self.helper.run()
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    // crate_b: colliding `struct Engine` with same method names to prove crate isolation.
+    fs::write(root.join("crates/crate_b/src/lib.rs"), "mod engine;\n").unwrap();
+    fs::write(
+        root.join("crates/crate_b/src/engine.rs"),
+        r#"
+pub struct Engine;
+impl Engine {
+    pub fn intern_id(&self) -> usize { 99 }
+    pub fn index_dispatch_symbol(&self) -> usize { 100 }
+}
+"#,
+    )
+    .unwrap();
+
+    let out_dir = TempDir::new().unwrap();
+    let snap = out_dir.path().join("graph.snapshot.bin");
+    let mut cfg = PipelineConfig::default();
+    cfg.show_progress = false;
+    cfg.thread_count = Some(2);
+    let pipeline = ProcessingPipeline::with_config(
+        std::sync::Arc::new(rgctl_languages::default_registry()),
+        cfg,
+    );
+    pipeline
+        .process_repository_to_snapshot(root, &snap, Some(out_dir.path()))
+        .unwrap();
+
+    let store = SnapshotNodeStore::open(&snap).unwrap();
+    let sq = StructuredQuery::new(&store);
+
+    // 1. Primary file -> split impl file (`engine.rs::add_symbol` -> `engine_dispatch.rs::index_dispatch_symbol`)
+    let dispatch_callers = sq
+        .call_neighbors(
+            "index_dispatch_symbol",
+            true,
+            1,
+            &QueryFilters {
+                file_glob: Some("crates/crate_a/src/engine_dispatch.rs".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let dispatch_names: Vec<&str> = dispatch_callers
+        .neighbors
+        .iter()
+        .map(|n| n.name.as_str())
+        .collect();
+    assert!(
+        dispatch_names.contains(&"add_symbol"),
+        "expected engine.rs::add_symbol in callers of split-impl index_dispatch_symbol, got: {dispatch_names:?}"
+    );
+
+    // 2. Split impl file -> primary file (`engine_dispatch.rs::index_dispatch_symbol` -> `engine.rs::intern_id`)
+    let intern_callers = sq
+        .call_neighbors(
+            "intern_id",
+            true,
+            1,
+            &QueryFilters {
+                file_glob: Some("crates/crate_a/src/engine.rs".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let intern_names: Vec<&str> = intern_callers
+        .neighbors
+        .iter()
+        .map(|n| n.name.as_str())
+        .collect();
+    assert!(
+        intern_names.contains(&"index_dispatch_symbol"),
+        "expected split-impl index_dispatch_symbol in callers of crate_a::Engine::intern_id, got: {intern_names:?}"
+    );
+
+    // 3. `self.field.method()` inside the split impl file (`self.helper.run()`)
+    let helper_callers = sq
+        .call_neighbors(
+            "run",
+            true,
+            1,
+            &QueryFilters {
+                file_glob: Some("crates/crate_a/src/helper.rs".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let helper_names: Vec<&str> = helper_callers
+        .neighbors
+        .iter()
+        .map(|n| n.name.as_str())
+        .collect();
+    assert!(
+        helper_names.contains(&"index_dispatch_symbol"),
+        "expected split-impl self.helper.run() to resolve Helper::run, got: {helper_names:?}"
+    );
+
+    // 4. Crate isolation: crate_b::Engine::intern_id must have ZERO callers from crate_a.
+    let crate_b_callers = sq
+        .call_neighbors(
+            "intern_id",
+            true,
+            1,
+            &QueryFilters {
+                file_glob: Some("crates/crate_b/src/engine.rs".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(
+        crate_b_callers.neighbors.is_empty(),
+        "crate_b::Engine::intern_id must not receive callers from crate_a: {:?}",
+        crate_b_callers.neighbors
+    );
+}

@@ -1740,3 +1740,120 @@ fn inventory_by_crate_ignores_nested_services_and_leaf_filenames() {
     assert_eq!(single_crates.counts[0].key, "alpha");
     assert_eq!(single_crates.counts[0].loc, Some(60));
 }
+
+#[test]
+fn file_glob_matches_repo_relative_paths_without_leading_star() {
+    // Issue #329: repo-relative `--file` globs containing `/` must match stored
+    // absolute paths on a `/` segment boundary without requiring a leading `*`.
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("snap.bin");
+    let mut backend = MemoryBackend::new();
+
+    for (name, fp, line) in [
+        (
+            "go_receiver",
+            "/repo/crates/rgctl-lang-go/src/dispatch.rs",
+            10,
+        ),
+        (
+            "java_receiver",
+            "/repo/crates/rgctl-lang-java/src/plugin.rs",
+            20,
+        ),
+        ("core_receiver", "/repo/crates/rgctl-core/src/lib.rs", 30),
+        ("root_receiver", "/repo/src/main.rs", 40),
+    ] {
+        backend
+            .insert_node(
+                Node::new(NodeType::Function, name)
+                    .with_file_path(fp)
+                    .with_location(line, line + 5),
+            )
+            .unwrap();
+    }
+
+    write_columnar_from_backend(&backend, &path).unwrap();
+    let store = SnapshotNodeStore::open(&path).unwrap();
+    let q = StructuredQuery::new(&store);
+
+    // Repo-relative directory glob without leading `*`.
+    let lang = q
+        .find(
+            Some("*receiver*"),
+            &QueryFilters {
+                file_glob: Some("crates/rgctl-lang-*".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let lang_names: Vec<&str> = lang.entities.iter().map(|e| e.name.as_str()).collect();
+    assert_eq!(lang_names, vec!["go_receiver", "java_receiver"]);
+
+    // Repo-relative `src/*.rs` glob without leading `*`.
+    let src_rs = q
+        .find(
+            Some("*receiver*"),
+            &QueryFilters {
+                file_glob: Some("src/*.rs".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(src_rs.total, 4);
+
+    // Absolute pattern must stay anchored at `/`.
+    let abs_miss = q
+        .find(
+            Some("*receiver*"),
+            &QueryFilters {
+                file_glob: Some("/crates/rgctl-lang-*".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(abs_miss.total, 0);
+}
+
+#[test]
+fn glob_find_ordering_is_deterministic_before_limit() {
+    // Issue #330: glob `find` must sort deterministically before applying `--limit`,
+    // never exposing HashMap iteration order.
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("snap.bin");
+    let mut backend = MemoryBackend::new();
+
+    for i in (0..25usize).rev() {
+        backend
+            .insert_node(
+                Node::new(NodeType::Function, format!("fn_receiver_{i:02}"))
+                    .with_file_path(format!("/repo/src/mod_{:02}.rs", i % 5))
+                    .with_location(10 + i, 15 + i),
+            )
+            .unwrap();
+    }
+
+    write_columnar_from_backend(&backend, &path).unwrap();
+    let store = SnapshotNodeStore::open(&path).unwrap();
+    let q = StructuredQuery::new(&store);
+
+    let filters = QueryFilters {
+        limit: Some(10),
+        ..Default::default()
+    };
+    let first = q.find(Some("*receiver*"), &filters).unwrap();
+    assert_eq!(first.total, 25);
+    assert_eq!(first.returned, 10);
+    let expected: Vec<String> = first.entities.iter().map(|e| e.name.clone()).collect();
+    // Sorted by (file_path, start_line, name): mod_00.rs entries come first in line order.
+    assert_eq!(
+        expected[0], "fn_receiver_00",
+        "expected deterministic file+line order, got: {expected:?}"
+    );
+    for _ in 0..8 {
+        let store2 = SnapshotNodeStore::open(&path).unwrap();
+        let q2 = StructuredQuery::new(&store2);
+        let run = q2.find(Some("*receiver*"), &filters).unwrap();
+        let names: Vec<String> = run.entities.iter().map(|e| e.name.clone()).collect();
+        assert_eq!(names, expected);
+    }
+}

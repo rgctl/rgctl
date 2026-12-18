@@ -638,7 +638,32 @@ impl<'source> DispatchIndex<'source> {
 
             for _ in 0..MAX_DEPTH {
                 if cur.kind() == "self" {
-                    root_concrete = from.dispatch_owner.clone();
+                    if let Some(owner) = from.dispatch_owner.clone() {
+                        root_concrete = Some(owner);
+                    } else if let Some((owner_qn, _)) = from
+                        .qualified_name
+                        .as_deref()
+                        .and_then(|qn| qn.rsplit_once("::"))
+                    {
+                        // Split `impl Type` in a sibling file (struct declared in another file):
+                        // emit an external ReceiverTypeLookup so Pass 2 resolves the enclosing-crate
+                        // canonical `Type` (and any `self.field.method()` chain).
+                        let leaf = owner_qn.rsplit("::").next().unwrap_or(owner_qn);
+                        if !leaf.is_empty() && leaf.starts_with(|c: char| c.is_ascii_uppercase()) {
+                            let mut scopes = Vec::new();
+                            if let Some(imported) = self.import_targets.get(leaf) {
+                                scopes.push(vec![imported.clone()]);
+                            }
+                            scopes.push(vec![owner_qn.into()]);
+                            if leaf != owner_qn {
+                                scopes.push(vec![leaf.into()]);
+                            }
+                            external_lookup = Some(ReceiverTypeLookup {
+                                scopes,
+                                field_chain: Vec::new(),
+                            });
+                        }
+                    }
                     break;
                 }
                 if cur.kind() == "identifier" {
@@ -706,6 +731,8 @@ impl<'source> DispatchIndex<'source> {
 
             let mut resolved = if let Some(owner) = root_concrete {
                 Receiver::Concrete(owner)
+            } else if external_lookup.is_some() {
+                Receiver::Unknown
             } else {
                 let (ty_spelling, ty_at) = root_spelling?;
                 let r = self.receiver_type(ty_spelling, from, ty_at);
