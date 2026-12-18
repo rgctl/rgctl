@@ -1,4 +1,8 @@
-# rgctl - Code knowledge graph for LLM agents.
+<div align="center">
+
+# rgctl
+
+**A fast, deterministic code knowledge graph & hybrid CPG for LLM agents, refactoring, and static analysis.**
 
 [![Release](https://img.shields.io/github/v/release/rgctl/rgctl?style=for-the-badge&logo=github&color=0ea5e9)](https://github.com/rgctl/rgctl/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/rgctl/rgctl/total?style=for-the-badge&logo=github&color=22c55e)](https://github.com/rgctl/rgctl/releases)
@@ -8,80 +12,21 @@
 
 [![CI](https://img.shields.io/github/actions/workflow/status/rgctl/rgctl/ci-lint.yml?branch=main&style=flat-square&label=CI)](https://github.com/rgctl/rgctl/actions)
 [![Docs](https://img.shields.io/badge/docs-rgctl.io-2563eb?style=flat-square&logo=readthedocs&logoColor=white)](https://rgctl.io/)
-[![Website](https://img.shields.io/github/actions/workflow/status/rgctl/rgctl-website/website.yml?branch=main&style=flat-square&label=website)](https://rgctl.io/)
-[![Rust](https://img.shields.io/badge/rust-1.85%2B-orange?style=flat-square&logo=rust)](https://www.rust-lang.org/)
+[![Conformance](https://img.shields.io/badge/conformance-ckg--correctness-0f766e?style=flat-square&logo=github)](https://github.com/rgctl/ckg-correctness)
+[![Rust](https://img.shields.io/badge/rust-1.99%2B-orange?style=flat-square&logo=rust)](https://www.rust-lang.org/)
 [![Platforms](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-555?style=flat-square)](https://github.com/rgctl/rgctl/releases/latest)
-[![tree-sitter](https://img.shields.io/badge/parser-tree--sitter-brightgreen?style=flat-square)](https://tree-sitter.github.io/tree-sitter/)
+[![Languages](https://img.shields.io/badge/languages-69%20compiled%20plugins-8b5cf6?style=flat-square)](https://rgctl.io/docs/languages/)
 [![Agents](https://img.shields.io/badge/agents-Cursor%20%7C%20Claude%20%7C%20Codex%20%7C%20Antigravity-111827?style=flat-square)](https://rgctl.io/docs/guides/agent-skill/)
-[![Languages](https://img.shields.io/badge/languages-60%2B%20%28Tier%201%20%2B%20Tier%202%29-8b5cf6?style=flat-square)](https://rgctl.io/docs/languages/)
 
-[![Bash](https://img.shields.io/badge/Bash-4EAA25?style=flat-square&logo=gnubash&logoColor=white)](https://rgctl.io/docs/languages/)
-[![C](https://img.shields.io/badge/C-A8B9CC?style=flat-square&logo=c&logoColor=black)](https://rgctl.io/docs/languages/)
-[![C++](https://img.shields.io/badge/C%2B%2B-00599C?style=flat-square&logo=cplusplus&logoColor=white)](https://rgctl.io/docs/languages/)
-[![C#](https://img.shields.io/badge/C%23-512BD4?style=flat-square&logo=csharp&logoColor=white)](https://rgctl.io/docs/languages/)
-[![COBOL](https://img.shields.io/badge/COBOL-004B87?style=flat-square)](https://rgctl.io/docs/languages/)
-[![Dart](https://img.shields.io/badge/Dart-0175C2?style=flat-square&logo=dart&logoColor=white)](https://rgctl.io/docs/languages/)
-[![Elixir](https://img.shields.io/badge/Elixir-4B275F?style=flat-square&logo=elixir&logoColor=white)](https://rgctl.io/docs/languages/)
-[![Go](https://img.shields.io/badge/Go-00ADD8?style=flat-square&logo=go&logoColor=white)](https://rgctl.io/docs/languages/)
-[![Groovy](https://img.shields.io/badge/Groovy-4298B8?style=flat-square&logo=apachegroovy&logoColor=white)](https://rgctl.io/docs/languages/)
-[![HCL](https://img.shields.io/badge/HCL%20%2F%20Terraform-844FBA?style=flat-square&logo=terraform&logoColor=white)](https://rgctl.io/docs/languages/)
-[![Java](https://img.shields.io/badge/Java-ED8B00?style=flat-square&logo=openjdk&logoColor=white)](https://rgctl.io/docs/languages/)
-[![JavaScript](https://img.shields.io/badge/JavaScript-F7DF1E?style=flat-square&logo=javascript&logoColor=black)](https://rgctl.io/docs/languages/)
-[![Kotlin](https://img.shields.io/badge/Kotlin-7F52FF?style=flat-square&logo=kotlin&logoColor=white)](https://rgctl.io/docs/languages/)
-[![Lua](https://img.shields.io/badge/Lua-2C2D72?style=flat-square&logo=lua&logoColor=white)](https://rgctl.io/docs/languages/)
-[![PHP](https://img.shields.io/badge/PHP-777BB4?style=flat-square&logo=php&logoColor=white)](https://rgctl.io/docs/languages/)
-[![Puppet](https://img.shields.io/badge/Puppet-FFAE1A?style=flat-square&logo=puppet&logoColor=black)](https://rgctl.io/docs/languages/)
-[![Python](https://img.shields.io/badge/Python-3776AB?style=flat-square&logo=python&logoColor=white)](https://rgctl.io/docs/languages/)
-[![Ruby](https://img.shields.io/badge/Ruby-CC342D?style=flat-square&logo=ruby&logoColor=white)](https://rgctl.io/docs/languages/)
-[![Rust](https://img.shields.io/badge/Rust-000000?style=flat-square&logo=rust&logoColor=white)](https://rgctl.io/docs/languages/)
-[![Scala](https://img.shields.io/badge/Scala-DC322F?style=flat-square&logo=scala&logoColor=white)](https://rgctl.io/docs/languages/)
-[![SQL](https://img.shields.io/badge/SQL-336791?style=flat-square&logo=postgresql&logoColor=white)](https://rgctl.io/docs/languages/)
-[![Swift](https://img.shields.io/badge/Swift-F05138?style=flat-square&logo=swift&logoColor=white)](https://rgctl.io/docs/languages/)
-[![TypeScript](https://img.shields.io/badge/TypeScript-3178C6?style=flat-square&logo=typescript&logoColor=white)](https://rgctl.io/docs/languages/)
-[![Markdown](https://img.shields.io/badge/Markdown-000000?style=flat-square&logo=markdown&logoColor=white)](https://rgctl.io/docs/guides/markdown-context-graph/)
+[Quick Start](#quick-start) · [Why `rgctl`?](#why-rgctl) · [Architecture](#architecture) · [Capabilities](#capabilities) · [Correctness](#correctness--conformance) · [Benchmarks](#battle-tested-at-scale) · [Agent Skills](#use-with-coding-agents) · [Docs](#documentation)
 
-> Index once (`discover`), then ask callers, blast radius, control/data-flow slices, clones, communities, and PR call-path deltas — compact deterministic JSON for agents, not grepping the tree.
+</div>
 
-**What the R stands for:** **R**ust · **R**eachability · **R**ich graph (30+ typed relations, Hybrid CPG, mmap snapshots).
+---
 
-Questions, ideas, and “does this look right?” are welcome on [Discord](https://discord.gg/FVMcqbe4U). You do not need a pull request to join.
+`rgctl` indexes a repository once into a memory-mapped columnar knowledge graph (`.rgctl/graph.snapshot.bin`) and answers structural, control/data-flow, security, and PR-impact questions in milliseconds — returning compact, versioned JSON (`-f json`) designed for coding agents and CI gates instead of grepping raw files.
 
-### Without `rgctl` vs with `rgctl`
-
-| Dimension | Without (grep / dump files) | With `rgctl` |
-|-----------|-----------------------------|--------------|
-| **Tool calls for “who calls X transitively?”** | Many greps + ad-hoc file reads | 1–2 (`discover` once, then `callers` / `blast-radius`) |
-| **Context tokens** | Whole files / search dumps into the prompt | Compact `-f json` payloads (`schema_version`) |
-| **Transitive reachability & PR review** | Easy to miss or hallucinate | Precomputed SCC reachability, `blast-radius`, `review paths` |
-| **Control & data flow** | Manual line-by-line tracing | Statement-level `slice`, `cpg flows`, `inspect` (lazy on-demand CFG / PDG / dominance) |
-| **Error recovery for agents** | Raw exit codes or unstructured stderr | Structured JSON error envelope (`error_code`, `candidates`, `recovery_command`) |
-
-### Battle-tested at scale
-
-Cold discover (single-pass `KindDispatchTable` + `ScopeStack` AST engine) and zero-cold-touch mmap queries on real-world repositories (Apple M3 Pro, 36 GB RAM; see [AGENTS.md](AGENTS.md) Gate A/B and [profile notes](docs/internal/profile.md)):
-
-- **Linux kernel** (72.4k files, 1.76M nodes, 6.35M edges): cold discover in **~48.1 s**
-- **metasfresh** (11.1k Java files, 313k nodes, 1.03M edges): **~9.3 s** default (**~26.0 s** `--full` with CFG/CPG + Universe + harmonic)
-- **rustc** (37.6k Rust files, 472k nodes, 1.73M edges): **~23.5 s**
-- **Roslyn** (`src/` — 18.1k C# files, 358k nodes, 1.19M edges): **~15.3 s**
-- **VS Code** (`src/` — 9.0k TS files, 522k nodes, 1.44M edges): **~12.7 s**
-- **Home Assistant** (18.6k Python files, 582k nodes, 1.40M edges): **~11.8 s**
-- **LLVM `clang/`** (11.2k C++ files, 190k nodes, 585k edges): **~10.4 s** · **Apache Kafka** (6.9k files, 236k nodes, 971k edges): **~10.0 s**
-- **JetBrains/kotlin** (19.5k Kotlin files, 179k nodes): **~9.6 s** · **Magento 2** (19.7k PHP files, 215k nodes): **~9.2 s** · **k8s-website** (19.7k Markdown files, 137k nodes): **~7.5 s**
-- **Gradle** (7.7k Groovy files): **~6.0 s** · **Discourse** (12.2k Ruby files): **~5.3 s** · **Kubernetes** (5.6k Go files, 133k nodes): **~4.5 s** · **Node.js `test/`** (9.0k JS files): **~3.1 s** (**~4.8 s** `--with-cfg`)
-- **60+ languages across two tiers** — **23 Tier-1 deep-analysis languages** (100% grammar-verified `*-ast-coverage.json` + CFG/PDG) + enterprise mainframe extractors (**COBOL, PL/I, JCL**) + **35+ Tier-2 `tags.scm` query plugins** in [`languages.toml`](languages.toml), backed by memory-mapped columnar snapshots (`graph.snapshot.bin` / RGCL v2), content-addressed `FileFacts` caches, and sub-100 ms incremental updates (`rgctl update` / `rgctl watch`).
-
-```bash
-rgctl discover .
-rgctl -f json status
-rgctl -f json find --type function --limit 20
-rgctl -f json callers clearCart --class CartService --depth 1
-rgctl -f json blast-radius 'CartService::clearCart'
-rgctl -f json review paths --base-ref origin/main --head-ref HEAD
-
-# Install skills + /rgctl:review slash command into your coding agent
-rgctl install --skill --tools cursor,claude,codex,antigravity,agents
-```
+**What the R stands for:** **R**ust · **R**eachability · **R**ich graph (37 node kinds, 34 typed relations, two-tier Hybrid CPG, zero-copy mmap snapshots).
 
 <p align="center">
   <a href="docs/videos/user-guide-cli.mp4">
@@ -91,150 +36,241 @@ rgctl install --skill --tools cursor,claude,codex,antigravity,agents
 
 ---
 
-## Try it (5 minutes)
+## Quick Start
 
 ### 1. Install
 
-**One-line release binary** (macOS / Linux):
+**Prebuilt binary** (macOS / Linux — 8 platform archives including Linux musl & Windows on [GitHub Releases](https://github.com/rgctl/rgctl/releases/latest)):
 
 ```bash
 curl -fsSL https://rgctl.io/install.sh | sh
 rgctl --version
 ```
 
-Installs to `${RGCTL_INSTALL_DIR:-$HOME/.local/bin}`. Or download a prebuilt archive from [GitHub Releases](https://github.com/rgctl/rgctl/releases/latest) and place `rgctl` on your `PATH`.
-
-**Or build from source** (Rust **1.85+**):
+**Or build from source** (Rust **1.99+**, no Git LFS required):
 
 ```bash
 git clone https://github.com/rgctl/rgctl.git
 cd rgctl
 cargo build --release --locked --bin rgctl
-# If ort/ONNX link fails on your platform: add --no-default-features
+# If ort/ONNX link fails on your platform, add: --no-default-features
 export PATH="$PWD/target/release:$PATH"
 ```
 
-Details, PATH setup, and troubleshooting: **[Installation](docs/installation.md)**.
+Full install options & troubleshooting: **[docs/installation.md](docs/installation.md)**.
 
-### 2. Index the in-tree demo
-
-```bash
-cd rgctl-tests/ecommerce-java   # or pass -r <PATH> from anywhere
-rgctl discover . --with-cfg
-rgctl -f json status            # shows graph, CFG/CPG, semantic & skill readiness
-```
-
-Artifacts land in `{repo}/.rgctl/`. Run `rgctl update` or `rgctl watch` for fast incremental updates after code edits (or add `--with-universe` and run `rgctl serve --open` for the interactive Universe architecture UI).
-
-### 3. Ask the graph
+### 2. Index once, then query
 
 ```bash
-# Inventory & symbol lookup
-rgctl -f json inventory --by type
-rgctl -f json find --type function --package com.example.ecommerce.service --limit 10
+# Index the repository (or use `rgctl update` / `rgctl watch` after edits)
+rgctl discover .
 
-# Callers, callees & typed relations
-rgctl -f json callers clearCart --class CartService --depth 1
-rgctl -f json relations --edge calls --limit 20
+# Symbol lookup, references & cross-file callers
+rgctl -f json find "*Service*" --file "src/*.rs" --type struct --limit 20
+rgctl -f json refs QueryArgs
+rgctl -f json callers clearCart --class CartService --depth 2
 
-# Impact before you edit a symbol (FQN or disambiguate with --file / --class / --line)
+# Upstream impact before editing a symbol
 rgctl -f json blast-radius 'CartService::clearCart'
 
-# Control-flow, PDG & program slicing (lazy single-function CFG/PDG on demand)
+# On-demand statement-level CFG / PDG / program slicing (no upfront --with-cfg needed)
 rgctl -f json inspect checkout --class OrderService cfg
-rgctl -f json slice src/main/java/com/example/ecommerce/service/OrderService.java --line 52 --variable cart --with-alias
+rgctl -f json slice src/service/OrderService.java --line 52 --variable cart --with-alias
 
-# Duplicate & structural clone detection (exact / bloom / fragment)
-rgctl -f json clones --mode exact --min-loc 5 --exclude test
-rgctl -f json clones --mode fragment --seed OrderService::checkout
+# Workspace architecture: prod vs. test LOC, runtime deps & module dependency cycles
+rgctl -f json inventory --by crate
+rgctl -f json relations --edge depends-on --dep-scope runtime --from-type module --to-type module
+rgctl -f json relations --edge calls --group-by module --cycles
 
-# PR call-path impact & composed review artifact vs base branch
+# Local PR call-path impact & security/threat-model analysis
 rgctl -f json review paths --base-ref origin/main --head-ref HEAD
-rgctl -f json review export --base-ref origin/main --head-ref HEAD
+rgctl -f json vuln scan
 ```
 
-- **For agents & scripts:** Always pass **`-f json`** (or `RGCTL_FORMAT=json`). Both data and structured errors (`ok: false`, `error_code`, `candidates`, `recovery_command`) are emitted on `stdout` ([JSON API](docs/json-api.md)). Never scrape `stderr`.
-- **For humans in a terminal:** Default text output formats symbols as `kind  name  file:line` when `stdout` is a TTY and stays pipe-friendly (`1` column) when piped.
-
----
-
-## Use with coding agents
-
-Install the bundled agent pack (`rgctl` + `rgctl-review` skills and the `/rgctl:review` slash command) into your IDE or CLI agent:
+### 3. Plug into your coding agent
 
 ```bash
 rgctl install --skill --tools cursor,claude,codex,antigravity,agents
 ```
 
-- **`rgctl` skill:** Routes natural-language architecture, impact, slicing, clone, community, and migration questions to deterministic `rgctl -f json` commands.
-- **`rgctl-review` skill (`/rgctl:review`):** Runs a local PR/branch structural review (`review paths`, `review check`, blast radius) and writes `REVIEW_REPORT.md` + a four-section verdict without posting to GitHub/GitLab.
+---
 
-See the [Agent pack guide](https://rgctl.io/docs/guides/agent-skill/). For *your* application repo, you can also copy [USER_AGENTS_TEMPLATE.md](docs/agents/USER_AGENTS_TEMPLATE.md) into `AGENTS.md`.
+## Why `rgctl`?
+
+| Dimension | Grep & file dumps | `rgctl` |
+|---|---|---|
+| **“Who calls X transitively?”** | Dozens of greps + manual file reads | 1–2 queries (`callers`, `blast-radius` over precomputed SCC reachability) |
+| **Type, field & constant usages** | Text matches full of comments & name collisions | Typed `refs` + fail-closed receiver & override resolution (`Overrides`, chained `obj.field.m()`) |
+| **Control & data flow** | Manual line-by-line reading | Lazy per-function `slice`, `cpg flows`, `inspect` (CFG / PDG / post-dominators / operands) |
+| **Context tokens** | Whole files dumped into prompt | Deterministic, compact `-f json` payloads (`schema_version`) |
+| **PR & refactoring safety** | Blind diffs, missed call-path regressions | `review paths` (worktree-safe), `relations --group-by module --cycles`, `check` CI gates |
+| **Agent error recovery** | Raw exit codes or unstructured stderr | Structured JSON envelopes (`ok: false`, `error_code`, `candidates`, `recovery_command`) |
 
 ---
 
-## What it does
+## Architecture
 
-Commands are organized into six groups (`rgctl --help`). Full flag tables: **[CLI command reference](https://rgctl.io/docs/guides/cli-command-reference/)**.
+`rgctl` uses a **two-tier Hybrid CPG** that keeps repo-wide discovery fast and memory-bounded while computing deep intraprocedural flow lazily on demand:
 
-| Group | You need… | Command |
-|-------|-----------|---------|
-| **Lifecycle** | Index, incremental refresh, multi-repo merge, Universe UI | `discover` (`--full`, `--with-cfg`, `--with-universe`, `--with-git`, `--scip`), `status`, `update`, `watch`, `merge`, `serve`, `diff` |
-| **Query** | Find symbols, callers, callees, typed edges | `find`, `inventory`, `callers`, `callees`, `relations` (`-e overrides` / `cochangeswith` / `exposesroute` / `injects` / …), `gql` (deprecated) |
-| **Analysis** | Upstream impact (“what breaks if I edit X?”) | `blast-radius` |
-| **Analysis** | CFG / PDG / dominance / slices (lazy single-function v3 archive) | `slice` (`--with-alias`, `--taint`), `inspect`, `cpg` (`flows` / `calls` / `status` lazy; `mutations` needs `--with-cfg`) |
-| **Analysis** | Exact / bloom / SESE+1-WL fragment clones | `clones` (`--mode exact \| bloom \| fragment`) |
-| **Analysis** | FastPageRank hotspots, Fast-Leiden communities, git churn | `metrics` (`--pagerank`, `--communities`, `--churn`), `communities` (`list`, `label`) |
-| **Analysis** | Natural-language search over functions or docs | `semantic` (`index`, `query`) |
-| **Security** | OSV advisories, lockfile deps, sink-first & on-demand taint | `vuln`, `deps`, `security`, `taint` |
-| **Policy** | PR call-path deltas, composed review & CI blast-radius gates | `review paths`, `review check` (`pr-check` alias), `review export`, `check` |
-| **Meta** | Snapshot export, agent pack install, shell completions, help | `export`, `install`, `completions`, `help` |
+```mermaid
+flowchart LR
+    Src["Sources (69 langs)<br/>Manifests · Git · SCIP"] --> Extract["Parallel Single-Pass<br/>Tree-Sitter Extract<br/>(KindDispatchTable + ScopeStack)"]
+    Extract --> Spill["Streaming Segmented Spill<br/>+ Content-Addressed FileFacts"]
+    Spill --> LRepo["L_repo: graph.snapshot.bin<br/>(mmap Columnar RGCL v2 + CSR<br/>37 NodeTypes · 34 EdgeTypes)"]
+    Src -. "On demand (slice / inspect / cpg)" .-> LProc["L_proc: Lazy Sidecars<br/>CFG · PDG · FunctionOperands<br/>AST Skeleton · Lossless CST"]
+    LRepo --> Queries["JSON CLI & Agent Skills<br/>find · refs · callers · blast-radius<br/>review · vuln · clones · metrics"]
+    LProc --> Queries
+    LRepo --> UI["Universe 3D Dashboard<br/>(rgctl serve --open)"]
+```
 
-Highlights: single-pass `KindDispatchTable` + `ScopeStack` AST engine, content-addressed `FileFacts` cache + `rgctl watch`, cross-language C3 MRO (`relations -e overrides`), framework route & DI extraction (`ExposesRoute`, `Injects`), migration roadmaps (`--export-migration-hints`), SCIP overlay (`discover --scip`), git co-change (`discover --with-git` → `metrics --churn` / `relations -e cochangeswith`), park-and-resolve multi-repo merge (`rgctl merge`), Fast-Leiden + $\mu+4\sigma$ hub stripping, pull-based CSR FastPageRank with `NodeRole` filtering, lazy v3 `cfg_pdg.bin` slicing, Type-3/4 fragment clones, and the Universe spatial architecture dashboard (`discover --with-universe` → `rgctl serve --open`).
+- **Zero-copy queries:** `graph.snapshot.bin` is memory-mapped with hot columnar arrays (`NodeRow` / CSR adjacency) and cold extensions only touched when needed.
+- **Bounded memory & streaming commits:** Parallel per-file extraction spills into sorted segments and flushes snapshots atomically via a streaming 256 KiB `BufWriter`. In containers/cgroups, pass `--with-limits max-mem-mb=4096,threads=1` (or `RGCTL_WITH_LIMITS`).
+- **Sub-100 ms incremental refresh:** `rgctl update` and `rgctl watch` re-extract only changed files via content-addressed `FileFacts` caching.
 
-- **CLI command reference:** **[cli command reference](https://rgctl.io/docs/guides/cli-command-reference/)**
-- **Step-by-step feature guides:** **[Guides](https://rgctl.io/docs/guides/)** ([rgctl-website](https://github.com/rgctl/rgctl-website))
-- **Concepts & architecture overview:** **[Introduction](docs/Introduction.md)**
-- **Full CLI walkthrough (ecommerce-java):** **[User Guide](docs/user-guide.md)**
+Deep dives: **[Analysis Architecture](docs/analysis-architecture.md)** · **[Graph Storage Architecture](docs/graph-storage-architecture.md)** · **[Lossless Writeback](docs/design/lossless-writeback-architecture.md)**.
+
+---
+
+## Capabilities
+
+### Code Intelligence & Refactoring
+- **Exact symbol & reference queries:** `find` (deterministic ordering, repo-relative `--file` and `--scope` globs, namespace-prefix import matching), `refs` (type annotations, struct literals, enum variants, fields, constants, imports), `callers`, `callees`, and seedless `relations`.
+- **Deep receiver & dispatch resolution:** Unified `Calls` policy across serial and parallel extraction, C3 MRO override resolution (`relations -e overrides`), chained field-access dispatch (`this`/`self.a.b.m()`, `param.field.m()` across Rust, Go, Java, C#, TypeScript, Kotlin, Python, and C++), fluent builder chains, and Rust split-`impl` `self.method()` resolution across sibling files.
+- **Workspace & module architecture:** Manifest dependency extraction (`Cargo.toml`, `pyproject.toml`, `composer.json`, `Gemfile`, `*.csproj`, Gradle `project(':...')`, npm/Maven) with `--dep-scope runtime|dev|build|peer`, `--group-by module|dir|file --cycles` cut-set matrices, and per-crate / per-directory production vs. test LOC in `inventory`.
+
+### Hybrid CPG, Slicing & Clones
+- **Lazy CFG/PDG & program slicing:** `slice` (`--with-alias`, `--taint`), `inspect` (`cfg`, `pdg`, `dominance`), and `cpg flows` build and cache single-function CFG/PDG + source-native `FunctionOperands` on demand without requiring upfront whole-repo CFG generation.
+- **Shared runtime reachability:** Combines source graph, CFG, and PDG to resolve runtime invocation candidates (interfaces, callbacks, method values, build-tagged alternatives) while keeping inferred runtime candidates separate from direct `Calls` edges.
+- **Clones & dead code:** Type-1 exact (`code_hash`), Type-2 Bloom LSH, and Type-3/4 SESE + 1-WL fragment clones (`clones`), plus reachability-based `dead-code`.
+
+### PR Review, Multi-Repo Merge & CI Policy Gates
+- **Temporal PR analysis:** `review paths`, `review check` (`pr-check`), and `review export` compute added/removed call paths and blast-radius deltas between refs — including automatic checkout-root normalization across detached `git worktree` snapshots.
+- **Multi-repo & overlays:** Park-and-resolve cross-repo linking (`rgctl merge`), SCIP precision overlays (`discover --scip`), git churn & co-change coupling (`discover --with-git` → `metrics --churn`, `relations -e cochangeswith`), and policy checks (`check`).
+
+### Security, OSV Vulnerability Triage & Threat Modeling
+- **Reachable CVE/OSV triage:** `vuln fetch/scan/triage/analyze` and `deps` match lockfiles against OSV advisories, trace transitive call-site reachability, and export **SARIF 2.1.0** and **OpenVEX** PURLs.
+- **Threat modeling & taint:** `vuln threat-model` generates attack-surface inventories, Mermaid DFDs, and evidence-backed STRIDE candidates; `taint` runs sink-first taint tracing with declarative YAML rule packs.
+
+### Universe 3D Dashboard, Semantic Search & Lossless Writeback
+- **Universe architecture UI:** Run `rgctl discover . --with-universe && rgctl serve --open` for an interactive 3D spatial architecture explorer with Fast-Leiden communities, FastPageRank hotspots, per-kind 3D tinting, kind captions, and zero-cache-bleed HTTP headers.
+- **Offline-first semantic search:** Default compiled `vocab` embedder works completely offline. Opt in to `--embedder code-daemon` for neural embeddings via streaming SHA-256-verified on-demand ONNX weight downloads (no Git LFS; supports local mirrors and air-gapped `--model <path>`).
+- **Lossless writeback:** `rgctl writeback` reconstructs, verifies, and patches Tier-1 sources from RGCS/RGCT concrete syntax tree sidecars (`discover --lossless`).
+
+---
+
+## Correctness & Conformance
+
+Most code-graph tools rely on fragile name-matching heuristics that silently hallucinate cross-file edges on overloaded or dynamic code. `rgctl` treats graph correctness as a formal, testable contract:
+
+- **24-language Tier-1 correctness suite:** Every Tier-1 language ships a bi-directionally verified `*-ast-coverage.json` manifest (`RGCTL_AST_COVERAGE_STRICT=1`) and receiver-binding / override / lexical-shadowing conformance contracts (strictly fail-closed on unknown or ambiguous receivers).
+- **Independent, tool-agnostic conformance suite ([`rgctl/ckg-correctness`](https://github.com/rgctl/ckg-correctness)):** `rgctl` is evaluated against an open, tool-agnostic three-track conformance harness (`cpg`, `reachability`, `dynamic_witness`) with:
+  - A minimal TOML-loaded **External Adapter SPI** (with `rgctl`'s adapter externalized in [`rgctl/correctness-adapter-rgctl`](https://github.com/rgctl/correctness-adapter-rgctl)) and mathematical anti-gaming baselines (`empty-graph` / `complete-graph`).
+  - Compiler-backed conformance suites for **Go** (117 reachability configurations + 30 CPG fixtures) and **Java JDK 8–25 LTS** across all three tracks.
+  - Closed-loop CI coverage gates verifying **Proofs ↔ Correctness Tests ↔ Live Dynamic Witnesses** and single-edge mutation non-vacuity.
+
+---
+
+## Battle-Tested at Scale
+
+Cold `--release` discover benchmarks on real-world repositories (see [AGENTS.md](AGENTS.md) Gate A/B and [docs/internal/profile.md](docs/internal/profile.md) for hardware notes and exact commands):
+
+| Corpus | Language | Scope | Scale | Cold Discover (wall) |
+|---|---|---|---|---:|
+| **Linux kernel** | C | full tree | ~72.4k files · 1.85M nodes | **~47.0 s** (baseline 48 s) |
+| **metasfresh** | Java | `--full` (CFG + Universe) | ~11.1k files · 990k nodes | **~34.5 s** discover (48 s gate) |
+| **rustc** | Rust | `-l rust` | ~37.6k files · 487k nodes | **~16.6 s** (baseline 25 s) |
+| **Roslyn** | C# | `src/` (`-l csharp`) | ~18.1k files · 448k nodes | **~18.3 s** (baseline 22 s) |
+| **VS Code** | TypeScript | `src/` (`-l typescript`) | ~9.0k files · 845k nodes | **~15–20 s** |
+| **Home Assistant** | Python | `-l python` | ~18.6k files · 586k nodes | **~10.8 s** (baseline 15 s) |
+| **LLVM (`clang/`)** | C++ | `clang/` (`-l cpp`) | ~11.2k files · 257k nodes | **~9.4 s** (baseline 12 s) |
+| **Apache Kafka** | Java | default | ~6.9k files · 275k nodes | **~9.0 s** (baseline 10 s) |
+| **JetBrains/kotlin** | Kotlin | sparse (`-l kotlin`) | ~19.5k files · 257k nodes | **~8.2 s** (baseline 15 s) |
+| **Gradle** | Groovy | `-l groovy` | ~7.7k files · 140k nodes | **~4.7 s** (baseline 8 s) |
+| **Discourse** | Ruby | `-l ruby` / `--with-cfg` | ~12.2k files · 87k–97k nodes | **~3.1 s** / **~5.3 s** CFG |
+| **Kubernetes** | Go | `pkg/` `cmd/` (`-l go`) | ~5.6k files · 133k nodes | **~4.5 s** |
+| **k8s-website** | Markdown | `-l markdown` | ~19.7k files · 96k nodes | **~3.0 s** (baseline 9 s) |
+| **Node.js (`test/`)** | JavaScript | `test/` (`-l javascript`) | ~9.0k files · 134k nodes | **~1.9 s** / **~3.1 s** CFG |
+
+---
+
+## Use with Coding Agents
+
+Install the bundled **4-skill agent pack** (`rgctl`, `rgctl-review`, `rgctl-migrate`, `rgctl-vuln`) and slash commands across **39 coding agent adapters** (`rgctl install --list-agents`), including Cursor, Claude Code, Codex, Antigravity, Gemini CLI, GitHub Copilot, and `.agents/`:
+
+```bash
+rgctl install --skill --tools cursor,claude,codex,antigravity,agents
+```
+
+| Skill | Purpose |
+|---|---|
+| **`rgctl`** | Primary code-intelligence router: acquires `.rgctl/` and routes architecture, callers, refs, blast-radius, slicing, clone, community, and semantic questions to `-f json` commands. |
+| **`rgctl-review`** (`/rgctl:review`) | Local PR/branch review (`review paths`, `review check`, blast radius) generating `REVIEW_REPORT.md` + a four-section verdict without posting externally. |
+| **`rgctl-migrate`** | Structural migration roadmaps (e.g., `javax` → `jakarta`, Quarkus/Spring upgrades, Strangler-Fig service cuts) using manifest scopes, module cut-sets, and LOC inventories. |
+| **`rgctl-vuln`** | OSV/CVE reachability triage, lockfile matching, OpenVEX/SARIF 2.1.0 output, and Mermaid DFD + STRIDE threat modeling. |
+
+- **JSON contract for agents & scripts:** Always pass **`-f json`** (or `RGCTL_FORMAT=json`). Both results (`schema_version`) and structured errors (`ok: false`, `error_code`, `candidates`, `recovery_command`) are emitted on `stdout` ([docs/json-api.md](docs/json-api.md)). Never scrape `stderr`.
+- **Application repo template:** Copy [docs/agents/USER_AGENTS_TEMPLATE.md](docs/agents/USER_AGENTS_TEMPLATE.md) into your application repo's `AGENTS.md`. See also the [Agent Skill Guide](https://rgctl.io/docs/guides/agent-skill/).
+
+---
+
+## Command Reference
+
+Commands are grouped across six core categories (`rgctl --help`). Full flag reference: **[CLI Command Reference](https://rgctl.io/docs/guides/cli-command-reference/)**.
+
+| Group | Purpose | Commands |
+|---|---|---|
+| **Lifecycle** | Index, refresh, watch, merge repos, serve UI, diff snapshots | `discover`, `status`, `update`, `watch`, `merge`, `serve`, `diff` |
+| **Query** | Symbols, callers/callees, typed refs, edges, LOC & census | `find`, `refs`, `callers`, `callees`, `relations`, `inventory` |
+| **Analysis** | Impact, CFG/PDG slicing, clones, dead code, metrics, semantic | `blast-radius`, `slice`, `inspect`, `cpg`, `clones`, `dead-code`, `metrics`, `communities`, `semantic` |
+| **Security** | OSV CVE triage, lockfiles, threat modeling, sink-first taint | `vuln`, `deps`, `taint`, `security` |
+| **Policy** | PR call-path deltas, composed review & CI gates | `review` (`paths` / `check` / `export`), `check` |
+| **Meta & Writeback** | Exports, agent pack install, completions, lossless CST patch | `export`, `install`, `completions`, `writeback` |
 
 ---
 
 ## Languages
 
-`rgctl` ships **60+ compiled tree-sitter & custom language plugins** in [`languages.toml`](languages.toml) across two tiers (no per-language build flags required):
+`rgctl` ships **69 compiled language plugins** registered in [`languages.toml`](languages.toml) (no per-language build flags required):
 
-- **Tier-1 deep-extraction & CFG/PDG languages (23 + Markdown + Mainframe):** Single-pass `ScopeStack` + `KindDispatchTable`, 100% bi-directionally verified `*-ast-coverage.json` (`RGCTL_AST_COVERAGE_STRICT=1`), complexity, CFG/PDG, and C3 MRO: **Bash, C, C++, C#, Dart, Elixir, ERB, Go, Groovy, HCL / Terraform, Java, JavaScript, Kotlin, Lua, PHP, Puppet, Python, Ruby, Rust, Scala, SQL, Swift, TypeScript**, plus **Markdown** (document context graph) and enterprise mainframe extractors (**COBOL, PL/I, JCL**).
-- **Tier-2 declarative `tags.scm` languages (35+):** Compiled `QueryLanguagePlugin` packs for **Ada, Apex, Clojure, CMake, CSS, CUDA, D, Elisp, Elm, Erlang, Fortran, F#, GDScript, Gleam, GLSL, GraphQL, Haskell, HTML, JSON, Julia, Make, MATLAB, Nix, Objective-C, OCaml, Odin, Pascal / Delphi, Perl, PowerShell, Prisma, Protobuf, R, Racket, Scheme, Solidity, Starlark / Bazel, Svelte, TOML, Verilog / SystemVerilog, VHDL, YAML, Zig**.
+- **Tier-1 deep-analysis & CFG/PDG languages (24 grammar-verified + Mainframe):** Single-pass `ScopeStack` + `KindDispatchTable`, 100% bi-directionally verified `*-ast-coverage.json` (`RGCTL_AST_COVERAGE_STRICT=1`), complexity, CFG/PDG, C3 MRO, and framework catalogs:
+  **Bash, C, C++, C#, Dart, Elixir, ERB, Go, Groovy, HCL / Terraform, Java, JavaScript, Kotlin, Lua, Markdown, PHP, Puppet, Python, Ruby, Rust, Scala, SQL, Swift, TypeScript**, plus enterprise mainframe extractors (**COBOL, PL/I, JCL**).
 
-Each plugin’s AST or query coverage is rendered at [rgctl.io/docs/languages/](https://rgctl.io/docs/languages/) — see [Languages](docs/languages/README.md), [Tier 1 Language Support](docs/tier-1-language-support.md), and [Tier 2 Language Support](docs/tier-2-language-support.md).
+<details>
+<summary><strong>Tier-2 declarative <code>tags.scm</code> query languages (42 compiled plugins)</strong></summary>
+
+**Ada, Apex, Clojure, CMake, CSS, CUDA, D, Elisp, Elm, Erlang, Fortran, F#, GDScript, Gleam, GLSL, GraphQL, Haskell, HTML, JSON, Julia, Make, MATLAB, Nix, Objective-C, OCaml, Odin, Pascal / Delphi, Perl, PowerShell, Prisma, Protobuf, R, Racket, Scheme, Solidity, Starlark / Bazel, Svelte, TOML, Verilog / SystemVerilog, VHDL, YAML, Zig**.
+
+</details>
+
+Per-language AST coverage tables are generated directly from `*-ast-coverage.json` at **[rgctl.io/docs/languages/](https://rgctl.io/docs/languages/)** — see also [Tier 1 Language Support](docs/tier-1-language-support.md) and [Tier 2 Language Support](docs/tier-2-language-support.md).
+
+---
+
+## Documentation
+
+| Document | Purpose |
+|---|---|
+| [Installation](docs/installation.md) | One-line install, source builds, PATH & offline model cache setup |
+| [Introduction](docs/Introduction.md) | Concepts, architecture overview & capability map |
+| [Guides](https://rgctl.io/docs/guides/) · [CLI Reference](https://rgctl.io/docs/guides/cli-command-reference/) | Step-by-step feature guides & full CLI taxonomy |
+| [User Guide](docs/user-guide.md) | End-to-end CLI walkthrough on `rgctl-tests/ecommerce-java` |
+| [JSON API](docs/json-api.md) | `-f json` schemas, `schema_version`, structured error envelopes |
+| [Analysis Architecture](docs/analysis-architecture.md) · [Graph Storage](docs/graph-storage-architecture.md) | Two-tier Hybrid CPG, CSR projections, spill & columnar snapshots |
+| [Tier 1](docs/tier-1-language-support.md) · [Tier 2](docs/tier-2-language-support.md) | Language extraction architecture & coverage contracts |
+| [Docs Index](docs/README.md) | Complete documentation map |
+| [AGENTS.md](AGENTS.md) · [PRACTICES.md](PRACTICES.md) · [REVIEW.md](REVIEW.md) | Maintainer performance policy, P1–P15 hot-path rules & PR review standard |
+| [Latest release (v0.4.33)](docs/releases/v0.4.33.md) · [Unreleased](docs/releases/unreleased.md) | Release notes & upcoming changelog |
 
 ---
 
 ## Contributing
 
-We welcome contributors across four tracks — see **[CONTRIBUTING.md](CONTRIBUTING.md)** to get started, or [join Discord](https://discord.gg/FVMcqbe4U) if you want to talk it through first:
+We welcome contributors across four tracks — see **[CONTRIBUTING.md](CONTRIBUTING.md)** to get started, or join **[Discord](https://discord.gg/FVMcqbe4U)** (no PR required!):
 
 1. **Language Plugins & AST Coverage:** Add or deepen tree-sitter extractors ([contributor-checklist.md](docs/contributor-checklist.md), [language-testing-guide.md](docs/language-testing-guide.md)).
-2. **Declarative Taint Rules:** Expand security source/sink/sanitizer rules ([Vulnerability and Osv Analysis](https://rgctl.io/docs/guides/vulnerability-and-osv-analysis/)).
-3. **Agent Host Adapters & Skills:** Improve agent workflows, slash commands, and IDE host adapters ([Agent Skill](https://rgctl.io/docs/guides/agent-skill/)).
-4. **Graph & CPG Algorithms:** Work on CSR projections, reachability, dominance, SESE clone detection, and columnar storage ([analysis-architecture.md](docs/analysis-architecture.md), [graph-storage-architecture.md](docs/graph-storage-architecture.md)).
-
----
-
-## Docs
-
-| Doc | For |
-|-----|-----|
-| [Installation](docs/installation.md) | One-line install, build from source, PATH setup |
-| [Introduction](docs/Introduction.md) | What / why / capability map |
-| [Guides](https://rgctl.io/docs/guides/) · [CLI reference](https://rgctl.io/docs/guides/cli-command-reference/) | Feature guides + canonical CLI taxonomy |
-| [User Guide](docs/user-guide.md) | `ecommerce-java` + full CLI reference |
-| [JSON API](docs/json-api.md) | `-f json` schemas, `schema_version`, error envelopes |
-| [Tier 1](docs/tier-1-language-support.md) · [Tier 2](docs/tier-2-language-support.md) | Language architecture & coverage contracts |
-| [Docs index](docs/README.md) | Complete documentation map |
-| [AGENTS.md](AGENTS.md) | Performance rules & cold gates for contributing to *this* repo |
-| [CONTRIBUTING.md](CONTRIBUTING.md) | Contributor tracks, dev setup, test matrix |
-| [Latest release](docs/releases/v0.4.32.md) · [Unreleased](docs/releases/unreleased.md) | Release notes & upcoming changelog |
+2. **Correctness & Conformance:** Expand multi-language contracts and external conformance suites in [`rgctl/ckg-correctness`](https://github.com/rgctl/ckg-correctness).
+3. **Security & Taint Rules:** Add declarative source/sink/sanitizer packs and threat-model rules ([Vulnerability & OSV Guide](https://rgctl.io/docs/guides/vulnerability-and-osv-analysis/)).
+4. **Graph, CPG & Agent Tooling:** Optimize CSR projections, slicing, SESE clones, columnar storage, or IDE/agent skills ([analysis-architecture.md](docs/analysis-architecture.md)).
 
 ---
 
