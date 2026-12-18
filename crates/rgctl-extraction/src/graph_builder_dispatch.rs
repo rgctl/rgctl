@@ -72,15 +72,24 @@ impl GraphBuilder {
                     .unwrap_or(&symbol.name)
                     .into(),
             );
-            if node.node_type == NodeType::Struct
-                && symbol.language_str() == Some("rust")
+            if matches!(
+                node.node_type,
+                NodeType::Struct | NodeType::Class | NodeType::Interface
+            ) && let Some(lang) = symbol
+                .language_str()
+                .or_else(|| self.import_file_languages.get(&file).map(AsRef::as_ref))
+                .or_else(|| self.file_str(file).and_then(infer_dispatch_lang_from_path))
+                && matches!(
+                    lang,
+                    "rust" | "java" | "csharp" | "typescript" | "kotlin" | "python" | "cpp"
+                )
                 && !symbol.fields.is_empty()
             {
                 for field in &symbol.fields {
                     if let Some(raw_ty) = field.field_type.as_deref()
-                        && let Some(cleaned) = clean_rust_field_type(raw_ty)
+                        && let Some(cleaned) = clean_field_type_for_lang(lang, raw_ty)
                     {
-                        self.rust_struct_field_types.insert(
+                        self.type_field_types.insert(
                             (node.id, field.name.as_str().into()),
                             (cleaned.into(), file),
                         );
@@ -637,9 +646,21 @@ impl GraphBuilder {
                         selected = Some(*id);
                     }
                 }
-                if is_rust
+                if selected.is_none()
+                    && !name.contains("::")
+                    && !name.contains('.')
+                    && let Some(id) =
+                        self.resolve_imported_type(&relation.location.file, name.as_ref(), relation)
+                {
+                    if selected.is_some_and(|previous| previous != id) {
+                        return None;
+                    }
+                    selected = Some(id);
+                }
+                if (is_rust || !lookup.field_chain.is_empty())
                     && selected.is_none()
                     && !name.contains("::")
+                    && !name.contains('.')
                     && let Some(ids) = self.symbols_by_suffix.get(name.as_ref())
                     && ids.len() <= 16
                 {
@@ -661,36 +682,38 @@ impl GraphBuilder {
             }
         }
         let mut current = base_type?;
-        if lookup.field_chain.is_empty() || !is_rust {
+        if lookup.field_chain.is_empty() {
             return Some(current);
         }
         for field_name in lookup.field_chain.iter().take(16) {
-            let (field_ty, def_file_id) = self
-                .rust_struct_field_types
-                .get(&(current, field_name.clone()))?;
+            let (field_ty, def_file_id) =
+                self.type_field_types.get(&(current, field_name.clone()))?;
             let def_file = self.file_str(*def_file_id)?;
-            current = self.resolve_rust_field_target_type(current, field_ty, def_file, relation)?;
+            current = self.resolve_field_target_type(current, field_ty, def_file, relation)?;
         }
         Some(current)
     }
 
-    fn resolve_rust_field_target_type(
+    fn resolve_field_target_type(
         &self,
         owner_id: Uuid,
         field_ty: &str,
         def_file: &str,
         relation: &Relation,
     ) -> Option<Uuid> {
+        let is_rust = relation.language_str() == Some("rust");
         let is_valid = |id: &Uuid| {
             self.dispatch_type_kinds.contains_key(id)
                 && !self.external_stub_ids.contains(id)
                 && self.call_language_compatible(id, relation)
         };
-        // 1. Explicit module-qualified path (`crate::...`, `mod::Type`).
-        if field_ty.contains("::") {
-            if let Some(id) = self
-                .resolve_rust_crate_path(field_ty, def_file, false, Some(relation))
-                .filter(|id| is_valid(id))
+        // 1. Explicit qualified path (`crate::...`, `mod::Type`, `pkg.Type`).
+        if field_ty.contains("::") || field_ty.contains('.') {
+            if is_rust
+                && field_ty.contains("::")
+                && let Some(id) = self
+                    .resolve_rust_crate_path(field_ty, def_file, false, Some(relation))
+                    .filter(|id| is_valid(id))
             {
                 return Some(id);
             }
@@ -708,27 +731,72 @@ impl GraphBuilder {
                 }
             }
         }
-        // 2. Sibling type in the defining struct's module.
-        if let Some(owner_qn) = self.dispatch_type_names.get(&owner_id)
-            && let Some((module_prefix, _)) = owner_qn.rsplit_once("::")
+        let simple = field_ty
+            .rsplit("::")
+            .next()
+            .unwrap_or(field_ty)
+            .rsplit('.')
+            .next()
+            .unwrap_or(field_ty);
+        // 1b. Same-file type in the defining struct/class's file (beats unrelated files).
+        if !field_ty.contains("::")
+            && !field_ty.contains('.')
+            && let Some(ids) = self.symbols_by_suffix.get(simple)
         {
-            let candidate = format!("{module_prefix}::{field_ty}");
-            if let Some(ids) = self.symbols_by_qualified.get(candidate.as_str()) {
-                let mut selected = None;
-                for id in ids.iter().filter(|id| is_valid(id)) {
-                    if selected.is_some_and(|prev| prev != *id) {
-                        return None;
-                    }
-                    selected = Some(*id);
+            let mut selected = None;
+            for id in ids.iter().filter(|id| {
+                is_valid(id)
+                    && self
+                        .symbol_files
+                        .get(id)
+                        .and_then(|index| self.file_str(*index))
+                        == Some(def_file)
+            }) {
+                if selected.is_some_and(|prev| prev != *id) {
+                    return None;
                 }
-                if selected.is_some() {
-                    return selected;
+                selected = Some(*id);
+            }
+            if selected.is_some() {
+                return selected;
+            }
+        }
+        // 1c. Type explicitly imported into `def_file` (e.g. `import { Repo } from './repo'`).
+        if !field_ty.contains("::")
+            && !field_ty.contains('.')
+            && let Some(id) = self.resolve_imported_type(def_file, simple, relation)
+        {
+            return Some(id);
+        }
+        // 2. Sibling type in the defining struct/class's module/package/namespace.
+        if let Some(owner_qn) = self.dispatch_type_names.get(&owner_id) {
+            let sibling_sep = if owner_qn.contains("::") {
+                Some("::")
+            } else if owner_qn.contains('.') {
+                Some(".")
+            } else {
+                None
+            };
+            if let Some(sep) = sibling_sep
+                && let Some((prefix, _)) = owner_qn.rsplit_once(sep)
+            {
+                let candidate = format!("{prefix}{sep}{field_ty}");
+                if let Some(ids) = self.symbols_by_qualified.get(candidate.as_str()) {
+                    let mut selected = None;
+                    for id in ids.iter().filter(|id| is_valid(id)) {
+                        if selected.is_some_and(|prev| prev != *id) {
+                            return None;
+                        }
+                        selected = Some(*id);
+                    }
+                    if selected.is_some() {
+                        return selected;
+                    }
                 }
             }
         }
-        // 3. Unambiguous Rust type by exact simple suffix (bounded `<= 16` candidates).
-        if !field_ty.contains("::")
-            && let Some(ids) = self.symbols_by_suffix.get(field_ty)
+        // 3. Unambiguous language-compatible type by exact simple suffix (bounded `<= 16`).
+        if let Some(ids) = self.symbols_by_suffix.get(simple)
             && ids.len() <= 16
         {
             let mut selected = None;
@@ -743,6 +811,92 @@ impl GraphBuilder {
             }
         }
         None
+    }
+
+    /// Resolve a simple type name via `file_path`'s explicit import table (e.g.
+    /// `import { Repo } from './repo'` in TS, `from repo import Repo` in Python,
+    /// `import com.acme.Repo` in Java/Kotlin). Fail-closed on ambiguity.
+    fn resolve_imported_type(
+        &self,
+        file_path: &str,
+        simple_name: &str,
+        relation: &Relation,
+    ) -> Option<Uuid> {
+        let by_file = self.file_imports_index.get(file_path)?;
+        let module = by_file.get(simple_name)?;
+        let is_valid = |id: &Uuid| {
+            self.dispatch_type_kinds.contains_key(id)
+                && !self.external_stub_ids.contains(id)
+                && self.call_language_compatible(id, relation)
+        };
+        // Direct exact qualified match (e.g. `com.acme.Repo` or `acme::Repo`).
+        if let Some(ids) = self.symbols_by_qualified.get(module.as_str()) {
+            let mut selected = None;
+            for id in ids.iter().filter(|id| is_valid(id)) {
+                if selected.is_some_and(|prev| prev != *id) {
+                    return None;
+                }
+                selected = Some(*id);
+            }
+            if selected.is_some() {
+                return selected;
+            }
+        }
+        // Module-qualified match (`module.Simple` or file path stem matching `module`).
+        let cleaned = strip_import_extension(module)
+            .trim_start_matches("./")
+            .trim_start_matches("../")
+            .trim_matches(['.', '/', ':']);
+        if cleaned.is_empty() {
+            return None;
+        }
+        let dot_mod = cleaned.replace(['/', '\\'], ".").replace("::", ".");
+        let slash_mod = cleaned.replace(['.', '\\'], "/").replace("::", "/");
+        let ids = self.symbols_by_suffix.get(simple_name)?;
+        if ids.len() > 32 {
+            return None;
+        }
+        let exact_qn = format!("{dot_mod}.{simple_name}");
+        let suffix_qn = format!(".{dot_mod}.{simple_name}");
+        let suffix_path = format!("/{slash_mod}");
+        let suffix_index = format!("/{slash_mod}/index");
+        let suffix_init = format!("/{slash_mod}/__init__");
+        let mut selected = None;
+        for id in ids.iter().filter(|id| is_valid(id)) {
+            let qn_matches = self.dispatch_type_names.get(id).is_some_and(|qn| {
+                let qn_dot: std::borrow::Cow<'_, str> = if qn.contains("::") {
+                    std::borrow::Cow::Owned(qn.replace("::", "."))
+                } else {
+                    std::borrow::Cow::Borrowed(qn.as_ref())
+                };
+                qn_dot.as_ref() == dot_mod
+                    || qn_dot.as_ref() == exact_qn
+                    || qn_dot.ends_with(&suffix_qn)
+            });
+            let file_matches = self
+                .symbol_files
+                .get(id)
+                .and_then(|f| self.file_str(*f))
+                .is_some_and(|path| {
+                    let norm: std::borrow::Cow<'_, str> = if path.contains('\\') {
+                        std::borrow::Cow::Owned(path.replace('\\', "/"))
+                    } else {
+                        std::borrow::Cow::Borrowed(path)
+                    };
+                    let stem = strip_import_extension(norm.as_ref());
+                    stem == slash_mod
+                        || stem.ends_with(&suffix_path)
+                        || stem.ends_with(&suffix_index)
+                        || stem.ends_with(&suffix_init)
+                });
+            if qn_matches || file_matches {
+                if selected.is_some_and(|prev| prev != *id) {
+                    return None;
+                }
+                selected = Some(*id);
+            }
+        }
+        selected
     }
 
     /// Resolve only the declared bound family. Missing or ambiguous bounds
@@ -982,6 +1136,118 @@ impl GraphBuilder {
         }
         Some(unique_matching(&candidates, |_| true))
     }
+}
+
+/// Strip language-specific reference, pointer, nullable, smart-pointer, and generic
+/// wrappers from a declared field type to recover its nominal target type.
+fn infer_dispatch_lang_from_path(path: &str) -> Option<&'static str> {
+    let ext = Path::new(path).extension()?.to_str()?;
+    match ext.to_ascii_lowercase().as_str() {
+        "rs" => Some("rust"),
+        "java" => Some("java"),
+        "cs" => Some("csharp"),
+        "ts" | "tsx" | "mts" | "cts" => Some("typescript"),
+        "kt" | "kts" => Some("kotlin"),
+        "py" | "pyi" => Some("python"),
+        "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "h" => Some("cpp"),
+        _ => None,
+    }
+}
+
+fn clean_field_type_for_lang<'a>(lang: &str, raw: &'a str) -> Option<&'a str> {
+    if lang == "rust" {
+        return clean_rust_field_type(raw);
+    }
+    let mut s = raw.trim();
+    for _ in 0..8 {
+        s = s.trim();
+        for prefix in [
+            "const ",
+            "volatile ",
+            "readonly ",
+            "final ",
+            "struct ",
+            "class ",
+        ] {
+            if let Some(rest) = s.strip_prefix(prefix) {
+                s = rest.trim_start();
+            }
+        }
+        s = s.trim_end_matches(['?', '*', '&', ' ']);
+        if lang == "cpp"
+            && let Some(lt) = s.find('<')
+            && s.ends_with('>')
+        {
+            let outer = s[..lt].trim();
+            let tail = outer.rsplit("::").next().unwrap_or(outer);
+            if matches!(tail, "unique_ptr" | "shared_ptr" | "weak_ptr") {
+                let inner = s[lt + 1..s.len() - 1].trim();
+                s = inner.split(',').next()?.trim();
+                continue;
+            }
+            s = outer;
+            break;
+        }
+        if lang == "python" {
+            // Unwrap `Optional[T]`, `T | None`, `None | T`, `Annotated[T, ...]`.
+            if let Some(rest) = s
+                .strip_prefix("Optional[")
+                .and_then(|r| r.strip_suffix(']'))
+            {
+                s = rest.trim();
+                continue;
+            }
+            if let Some(rest) = s
+                .strip_prefix("Annotated[")
+                .and_then(|r| r.strip_suffix(']'))
+            {
+                s = rest.split(',').next()?.trim();
+                continue;
+            }
+            if s.contains('|') {
+                let non_none: Vec<&str> = s
+                    .split('|')
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty() && *p != "None")
+                    .collect();
+                if non_none.len() == 1 {
+                    s = non_none[0];
+                    continue;
+                }
+            }
+            if let Some(lb) = s.find('[') {
+                s = s[..lb].trim();
+            }
+            break;
+        }
+        if lang == "typescript" && s.contains('|') {
+            let non_null: Vec<&str> = s
+                .split('|')
+                .map(str::trim)
+                .filter(|p| !p.is_empty() && !matches!(*p, "null" | "undefined"))
+                .collect();
+            if non_null.len() == 1 {
+                s = non_null[0];
+                continue;
+            }
+        }
+        if let Some(lt) = s.find('<') {
+            s = s[..lt].trim();
+        }
+        break;
+    }
+    let s = s.trim().trim_start_matches("::");
+    let tail = s
+        .rsplit("::")
+        .next()
+        .unwrap_or(s)
+        .rsplit('.')
+        .next()
+        .unwrap_or(s);
+    if !rgctl_plugin_helpers::is_user_type_name(tail) {
+        return None;
+    }
+    Some(s)
 }
 
 /// Strip Rust reference, lifetime, smart-pointer (`Box`/`Arc`/`Rc`/`Pin`), and generic

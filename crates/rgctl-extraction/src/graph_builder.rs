@@ -280,9 +280,9 @@ pub struct GraphBuilder {
     dispatch_policies: FxHashMap<u32, rgctl_plugin_api::DispatchPolicy>,
     dispatch_type_names: FxHashMap<Uuid, Box<str>>,
     dispatch_type_kinds: FxHashMap<Uuid, rgctl_plugin_api::DispatchTypeKind>,
-    /// Rust struct field declared types for cross-file `obj.field.method()` dispatch:
-    /// `(struct_uuid, field_name) -> (clean_field_type, defining_file_id)`.
-    rust_struct_field_types: FxHashMap<(Uuid, Box<str>), (Box<str>, u32)>,
+    /// Declared struct/class field types for cross-file `obj.field.method()` dispatch across
+    /// Tier-1 languages: `(owner_type_uuid, field_name) -> (clean_field_type, defining_file_id)`.
+    type_field_types: FxHashMap<(Uuid, Box<str>), (Box<str>, u32)>,
     /// Source C# types whose declared base could not resolve to source facts.
     /// Keep this evidence even when the relation materializes an external stub.
     csharp_incomplete_bases: FxHashSet<Uuid>,

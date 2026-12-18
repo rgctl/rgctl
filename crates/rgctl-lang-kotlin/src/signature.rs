@@ -340,12 +340,35 @@ type ExtensionIndex = HashMap<(String, String), Vec<ScopedExtension>>;
 pub(crate) struct Index {
     parameters: HashMap<(usize, usize), TypeEvidence>,
     types: HashMap<String, Option<String>>,
+    fields: HashMap<String, HashMap<Box<str>, Box<str>>>,
     extensions: ExtensionIndex,
     imports: HashMap<String, String>,
     package: Option<String>,
     members: HashSet<(String, String)>,
     bases: HashMap<String, Vec<String>>,
     member_cache: RefCell<HashMap<(String, String), bool>>,
+}
+
+enum KotlinChainResult {
+    Owner(String),
+    External(rgctl_plugin_api::ReceiverTypeLookup),
+    /// Root was a known receiver/value (e.g. `this` or typed param) but the field
+    /// did not resolve — must stay fail-closed `CallBinding::Receiver`, never fall
+    /// back to static package-path qualification.
+    UnresolvedValue,
+}
+
+fn clean_kotlin_field_type(raw: &str) -> Option<&str> {
+    let mut s = raw.trim();
+    if let Some(lt) = s.find('<') {
+        s = s[..lt].trim();
+    }
+    let s = s.trim_end_matches('?').trim();
+    let tail = s.rsplit('.').next().unwrap_or(s);
+    if !rgctl_plugin_helpers::is_user_type_name(tail) {
+        return None;
+    }
+    Some(s)
 }
 impl Index {
     pub(crate) fn new(root: Node<'_>, source: &[u8], symbols: &[Symbol]) -> Self {
@@ -354,6 +377,7 @@ impl Index {
             .filter_map(|s| Some(((s.start_byte? as usize, s.end_byte? as usize), s)))
             .collect();
         let mut types = HashMap::new();
+        let mut fields = HashMap::<String, HashMap<Box<str>, Box<str>>>::new();
         let mut imports = HashMap::new();
         for symbol in symbols {
             if matches!(
@@ -372,6 +396,16 @@ impl Index {
                                 }
                             })
                             .or_insert_with(|| Some(qualified.clone()));
+                    }
+                    if !symbol.fields.is_empty() {
+                        let entry = fields.entry(qualified.clone()).or_default();
+                        for field in &symbol.fields {
+                            if let Some(raw_ty) = field.field_type.as_deref()
+                                && let Some(clean) = clean_kotlin_field_type(raw_ty)
+                            {
+                                entry.insert(field.name.as_str().into(), clean.into());
+                            }
+                        }
                     }
                 }
             }
@@ -525,6 +559,7 @@ impl Index {
         Self {
             parameters: parameters_index,
             types,
+            fields,
             extensions,
             imports,
             package,
@@ -752,17 +787,51 @@ impl Index {
             .and_then(|name| name.rsplit_once('.'))
             .map(|(parent, _)| parent)
             .filter(|parent| self.types.get(*parent).and_then(Option::as_deref).is_some());
+        let mut chain_owner: Option<String> = None;
+        let mut chain_lookup: Option<rgctl_plugin_api::ReceiverTypeLookup> = None;
+        let mut chain_unresolved_value = false;
+        if ty.is_none() {
+            if receiver.kind() == "navigation_expression" {
+                match self.resolve_field_chain(receiver, source, lexical_type, visibility, &vars) {
+                    Some(KotlinChainResult::Owner(o)) => chain_owner = Some(o),
+                    Some(KotlinChainResult::External(lookup)) => chain_lookup = Some(lookup),
+                    Some(KotlinChainResult::UnresolvedValue) => chain_unresolved_value = true,
+                    None => {}
+                }
+            } else if matches!(receiver.kind(), "simple_identifier" | "identifier")
+                && !visibility.contains(receiver_text, receiver.start_byte())
+                && !matches!(receiver_text, "this" | "super")
+                && let Some(lex) = lexical_type
+                && let Some(raw_ty) = self
+                    .fields
+                    .get(lex)
+                    .and_then(|m| m.get(receiver_text))
+                    .map(AsRef::as_ref)
+            {
+                if let Some(q) = self.qualify_owner(raw_ty) {
+                    chain_owner = Some(q);
+                } else {
+                    chain_lookup = Some(rgctl_plugin_api::ReceiverTypeLookup {
+                        scopes: self.lookup_scopes(raw_ty),
+                        field_chain: Vec::new(),
+                    });
+                }
+            }
+        }
         let canonical_receiver = nominal
             .map(|name| canonical_type(name, &self.types, &self.imports, self.package.as_deref()));
         // These Any contracts are members of every Kotlin value type;
         // an imported extension cannot replace them.
         let builtin_member = matches!(selector_text, "toString" | "hashCode" | "equals");
-        let declared_owner = nominal
-            .and_then(|name| {
-                self.types
-                    .get(name)
-                    .and_then(Option::as_deref)
-                    .or_else(|| self.imports.get(name).map(String::as_str))
+        let declared_owner = chain_owner
+            .as_deref()
+            .or_else(|| {
+                nominal.and_then(|name| {
+                    self.types
+                        .get(name)
+                        .and_then(Option::as_deref)
+                        .or_else(|| self.imports.get(name).map(String::as_str))
+                })
             })
             .or_else(|| {
                 builtin_member
@@ -808,6 +877,14 @@ impl Index {
             });
             let has_member = builtin_member
                 || declared_owner.is_some_and(|owner| self.has_member(owner, selector_text));
+            if let Some(lookup) = chain_lookup.as_ref() {
+                relation.receiver_type_lookup = Some(Box::new(lookup.clone()));
+                relation.dispatch = None;
+                relation.to = selector_text.to_owned();
+                relation.to_qualified_hint = None;
+                relation.to_type_hint = None;
+                continue;
+            }
             if let Some(owner) = declared_owner.filter(|_| has_member || extension_target.is_none())
             {
                 relation.dispatch = Some(Box::new(CallDispatch {
@@ -843,6 +920,7 @@ impl Index {
                 relation.to_qualified_hint_origin = QualifiedNameOrigin::Native;
                 relation.to_type_hint = None;
             } else if ty.is_none()
+                && !chain_unresolved_value
                 && !visibility.contains(receiver_text, receiver.start_byte())
                 && !matches!(receiver_text, "this" | "super")
             {
@@ -865,6 +943,169 @@ impl Index {
                 relation.to_qualified_hint = Some(target);
                 relation.to_qualified_hint_origin = QualifiedNameOrigin::Native;
             }
+        }
+    }
+
+    fn qualify_owner(&self, raw: &str) -> Option<String> {
+        let base = raw.split(['<', '?']).next().unwrap_or(raw).trim();
+        if let Some(q) = self.types.get(base).and_then(Option::as_deref) {
+            return Some(q.to_owned());
+        }
+        if let Some(q) = self.imports.get(base) {
+            return Some(q.clone());
+        }
+        None
+    }
+
+    fn lookup_scopes(&self, raw: &str) -> Vec<Vec<Box<str>>> {
+        let base = raw.split(['<', '?']).next().unwrap_or(raw).trim();
+        let mut scopes = Vec::new();
+        if let Some(q) = self.types.get(base).and_then(Option::as_deref) {
+            scopes.push(vec![q.into()]);
+        } else if let Some(q) = self.imports.get(base) {
+            scopes.push(vec![q.as_str().into()]);
+        } else if let Some(pkg) = self.package.as_deref().filter(|p| !p.is_empty()) {
+            if base.contains('.') {
+                scopes.push(vec![base.into()]);
+            } else {
+                scopes.push(vec![format!("{pkg}.{base}").into()]);
+                scopes.push(vec![base.into()]);
+            }
+        } else {
+            scopes.push(vec![base.into()]);
+        }
+        scopes
+    }
+
+    fn resolve_field_chain(
+        &self,
+        receiver: Node<'_>,
+        source: &[u8],
+        lexical_type: Option<&str>,
+        visibility: &BindingVisibility<'_>,
+        vars: &[SignatureTypeParameter],
+    ) -> Option<KotlinChainResult> {
+        let mut fields = [""; 16];
+        let mut field_len = 0usize;
+        let mut base = receiver;
+        for _ in 0..16 {
+            while matches!(
+                base.kind(),
+                "parenthesized_expression" | "postfix_expression"
+            ) {
+                base = base.named_child(0)?;
+            }
+            if base.kind() != "navigation_expression" {
+                break;
+            }
+            let inner = base.named_child(0)?;
+            let suffix = base.named_child(base.named_child_count().saturating_sub(1))?;
+            let raw_field = suffix.utf8_text(source).ok()?.trim();
+            let field_name = raw_field.trim_start_matches(['.', '?', ':']).trim();
+            if field_name.is_empty() {
+                return None;
+            }
+            fields[field_len] = field_name;
+            field_len += 1;
+            base = inner;
+        }
+        if field_len == 0 || base.kind() == "navigation_expression" {
+            return None;
+        }
+        let fields = &mut fields[..field_len];
+        fields.reverse();
+
+        let base_text = base.utf8_text(source).ok()?.trim();
+        // Resolve the root of the field chain.
+        let (mut current_owner, is_known_value): (Option<String>, bool) = if base_text == "this" {
+            (lexical_type.map(str::to_owned), true)
+        } else if let Some(ty) = self.expression(base, source, visibility, vars) {
+            let bound = ty
+                .type_parameters
+                .iter()
+                .find(|p| p.name == ty.spelling)
+                .and_then(|p| (p.bounds.len() == 1).then(|| p.bounds[0].as_ref()));
+            let raw = bound.unwrap_or(ty.spelling.as_ref());
+            let clean = clean_kotlin_field_type(raw)?;
+            let resolved = self.qualify_owner(clean).unwrap_or_else(|| {
+                canonical_type(clean, &self.types, &self.imports, self.package.as_deref())
+                    .split(['<', '?'])
+                    .next()
+                    .unwrap_or(clean)
+                    .to_owned()
+            });
+            (Some(resolved), true)
+        } else if matches!(base.kind(), "simple_identifier" | "identifier")
+            && !visibility.contains(base_text, base.start_byte())
+            && let Some(lex) = lexical_type
+            && let Some(raw_ty) = self
+                .fields
+                .get(lex)
+                .and_then(|m| m.get(base_text))
+                .map(AsRef::as_ref)
+        {
+            let resolved = self.qualify_owner(raw_ty).unwrap_or_else(|| {
+                canonical_type(raw_ty, &self.types, &self.imports, self.package.as_deref())
+                    .split(['<', '?'])
+                    .next()
+                    .unwrap_or(raw_ty)
+                    .to_owned()
+            });
+            (Some(resolved), true)
+        } else if visibility.contains(base_text, base.start_byte()) {
+            return Some(KotlinChainResult::UnresolvedValue);
+        } else {
+            return None;
+        };
+
+        let mut owner = match current_owner.take() {
+            Some(o) => o,
+            None => {
+                return is_known_value.then_some(KotlinChainResult::UnresolvedValue);
+            }
+        };
+
+        for (idx, &field_name) in fields.iter().enumerate() {
+            if let Some(next_raw) = self
+                .fields
+                .get(&owner)
+                .and_then(|m| m.get(field_name))
+                .map(AsRef::as_ref)
+            {
+                owner = self.qualify_owner(next_raw).unwrap_or_else(|| {
+                    canonical_type(
+                        next_raw,
+                        &self.types,
+                        &self.imports,
+                        self.package.as_deref(),
+                    )
+                    .split(['<', '?'])
+                    .next()
+                    .unwrap_or(next_raw)
+                    .to_owned()
+                });
+            } else if self.types.contains_key(&owner) && !self.bases.contains_key(&owner) {
+                // Same-file class without base classes and no such property: fail closed.
+                return Some(KotlinChainResult::UnresolvedValue);
+            } else {
+                let remaining = fields[idx..].iter().map(|f| (*f).into()).collect();
+                return Some(KotlinChainResult::External(
+                    rgctl_plugin_api::ReceiverTypeLookup {
+                        scopes: self.lookup_scopes(&owner),
+                        field_chain: remaining,
+                    },
+                ));
+            }
+        }
+        if self.types.contains_key(&owner) {
+            Some(KotlinChainResult::Owner(owner))
+        } else {
+            Some(KotlinChainResult::External(
+                rgctl_plugin_api::ReceiverTypeLookup {
+                    scopes: self.lookup_scopes(&owner),
+                    field_chain: Vec::new(),
+                },
+            ))
         }
     }
 

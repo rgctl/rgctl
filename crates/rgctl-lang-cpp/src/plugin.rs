@@ -717,6 +717,7 @@ fn walk_cpp_calls(
 ) {
     const MAX_DEPTH: usize = 2048;
     let call_index = CallFileIndex::new(file_path, symbols);
+    let field_chains = crate::semantics::CppFieldChains::new(symbols);
     let mut lexical_targets =
         rgctl_plugin_api::LexicalCallTargets::with_semantics(&crate::semantics::SEMANTICS);
     let mut stack = vec![(
@@ -785,6 +786,15 @@ fn walk_cpp_calls(
                         }
                     }
                 }
+            }
+            if relations.len() > relation_start {
+                field_chains.annotate(
+                    node,
+                    source,
+                    from_fn,
+                    child_scope.as_deref(),
+                    &mut relations[relation_start..],
+                );
             }
             pending_imports.push((node, relation_start, relations.len()));
         }

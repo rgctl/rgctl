@@ -728,6 +728,23 @@ impl<'source> LocalCallables<'source> {
                         } else {
                             relation.receiver_type_lookup = Some(lookup);
                         }
+                    } else if let Some(lookup) = member.and_then(|(expr_node, _)| {
+                        self.resolve_member_field_chain_lookup(
+                            expr_node,
+                            source,
+                            owner.receiver,
+                            visibility,
+                            signatures,
+                            imports,
+                            node.start_byte(),
+                        )
+                    }) {
+                        relation.to = method.clone();
+                        relation.to_identity_discriminator = None;
+                        relation.dispatch = None;
+                        relation.receiver_type_lookup = Some(lookup);
+                        relation.indirect_call = false;
+                        relation.exact_callable_resolution = true;
                     } else if matches!(*expression, "parent" | "super") {
                         // These are ordinary C# identifiers, not parent-call syntax.
                         relation.to_type_hint = None;
@@ -736,6 +753,107 @@ impl<'source> LocalCallables<'source> {
                 }
             }
         }
+    }
+    fn field_type_for_owner(&self, owner: &str, field: &str) -> Option<Option<&str>> {
+        let simple = owner
+            .split('<')
+            .next()
+            .unwrap_or(owner)
+            .trim()
+            .trim_end_matches('?');
+        if let Some(fields) = self.fields.get(simple) {
+            return fields.get(field).map(Option::as_deref);
+        }
+        let leaf = simple.rsplit('.').next().unwrap_or(simple);
+        let mut found: Option<Option<&str>> = None;
+        for (owner_qn, fields) in &self.fields {
+            if owner_qn.rsplit('.').next() == Some(leaf)
+                && let Some(ty) = fields.get(field)
+            {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(ty.as_deref());
+            }
+        }
+        found
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_member_field_chain_lookup(
+        &self,
+        expr: Node<'_>,
+        source: &[u8],
+        enclosing: Option<&Symbol>,
+        visibility: &rgctl_plugin_api::BindingVisibility<'_>,
+        signatures: &crate::signature::Index,
+        imports: &rgctl_plugin_api::ImportCallIndex<'_>,
+        at: usize,
+    ) -> Option<Box<rgctl_plugin_api::ReceiverTypeLookup>> {
+        if expr.kind() != "member_access_expression" {
+            return None;
+        }
+        let mut field_chain = [""; 16];
+        let mut field_len = 0usize;
+        let mut cur = expr;
+        for _ in 0..16 {
+            if cur.kind() != "member_access_expression" {
+                break;
+            }
+            let fname = cur
+                .child_by_field_name("name")?
+                .utf8_text(source)
+                .ok()?
+                .trim();
+            if fname.is_empty() {
+                return None;
+            }
+            let inner = cur.child_by_field_name("expression")?;
+            field_chain[field_len] = fname;
+            field_len += 1;
+            cur = inner;
+        }
+        if field_len == 0 || cur.kind() == "member_access_expression" {
+            return None;
+        }
+        let field_chain = &field_chain[..field_len];
+        let mut cur_type: String = if cur.kind() == "this_expression"
+            || cur.utf8_text(source).ok().map(str::trim) == Some("this")
+        {
+            let recv = enclosing?;
+            recv.qualified_name
+                .as_deref()
+                .unwrap_or(&recv.name)
+                .to_owned()
+        } else if cur.kind() == "identifier" {
+            let ident = cur.utf8_text(source).ok()?.trim();
+            signatures
+                .binding_type(ident, at, visibility)?
+                .spelling
+                .to_string()
+        } else {
+            infer_csharp_fluent_receiver_type(cur, source, signatures, visibility)?.to_owned()
+        };
+
+        let mut idx = field_chain.len();
+        while idx > 0 {
+            idx -= 1;
+            let fname = field_chain[idx];
+            match self.field_type_for_owner(&cur_type, fname) {
+                Some(Some(next_ty)) => {
+                    cur_type = next_ty.trim().trim_end_matches('?').to_owned();
+                }
+                Some(None) => return None,
+                None => {
+                    let mut lookup = self.source_type_lookup(&cur_type, enclosing, imports, at)?;
+                    for rem in (0..=idx).rev() {
+                        lookup.field_chain.push(field_chain[rem].into());
+                    }
+                    return Some(lookup);
+                }
+            }
+        }
+        self.source_type_lookup(&cur_type, enclosing, imports, at)
     }
 }
 

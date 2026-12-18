@@ -272,7 +272,26 @@ impl KotlinPlugin {
                     let field_type = node
                         .child_by_field_name("type")
                         .and_then(|n| n.utf8_text(source).ok())
-                        .map(|s| s.trim().to_string());
+                        .map(|s| s.trim().to_string())
+                        .or_else(|| {
+                            let mut c = node.walk();
+                            node.children(&mut c).find_map(|child| {
+                                if child.kind() == "variable_declaration" {
+                                    let mut c2 = child.walk();
+                                    return child.named_children(&mut c2).find_map(|x| {
+                                        if matches!(
+                                            x.kind(),
+                                            "user_type" | "nullable_type" | "function_type"
+                                        ) {
+                                            x.utf8_text(source).ok().map(|s| s.trim().to_string())
+                                        } else {
+                                            None
+                                        }
+                                    });
+                                }
+                                None
+                            })
+                        });
                     fields.push(Field {
                         source_span: rgctl_plugin_helpers::field_source_span(node, source, &name),
                         name,

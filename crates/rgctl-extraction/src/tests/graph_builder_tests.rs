@@ -3784,3 +3784,304 @@ pub fn resolve_in_crate_a(extract_ctx: &ExtractCtx) -> usize {
             .collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn tier1_field_chain_receiver_dispatch_parity() {
+    use rgctl_graph::{QueryFilters, SnapshotNodeStore, StructuredQuery};
+    use rgctl_pipeline::{PipelineConfig, ProcessingPipeline};
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn run_parity_case(
+        label: &str,
+        files: &[(&str, &str)],
+        target_method: &str,
+        target_file_glob: &str,
+        expected_callers: &[&str],
+        forbidden_callers: &[&str],
+    ) {
+        let dir = TempDir::new().unwrap();
+        let root = dir.path();
+        for (rel, content) in files {
+            let full = root.join(rel);
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&full, content).unwrap();
+        }
+        let out_dir = TempDir::new().unwrap();
+        let snap = out_dir.path().join("graph.snapshot.bin");
+        let mut cfg = PipelineConfig::default();
+        cfg.show_progress = false;
+        cfg.thread_count = Some(2);
+        let pipeline = ProcessingPipeline::with_config(
+            std::sync::Arc::new(rgctl_languages::default_registry()),
+            cfg,
+        );
+        pipeline
+            .process_repository_to_snapshot(root, &snap, Some(out_dir.path()))
+            .unwrap();
+
+        let store = SnapshotNodeStore::open(&snap).unwrap();
+        let sq = StructuredQuery::new(&store);
+        let callers = sq
+            .call_neighbors(
+                target_method,
+                true,
+                1,
+                &QueryFilters {
+                    file_glob: Some(target_file_glob.into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let names: Vec<&str> = callers.neighbors.iter().map(|n| n.name.as_str()).collect();
+        for exp in expected_callers {
+            assert!(
+                names.contains(exp),
+                "[{label}] expected `{exp}` in callers of `{target_method}`, got: {names:?}"
+            );
+        }
+        for bad in forbidden_callers {
+            assert!(
+                !names.contains(bad),
+                "[{label}] forbidden `{bad}` (fail-closed) appeared in callers of `{target_method}`, got: {names:?}"
+            );
+        }
+    }
+
+    // 1. Java: this.a.b.m(), param.field.m(), cross-file outer.inner.m(), fail-closed unknown
+    run_parity_case(
+        "java",
+        &[
+            (
+                "com/acme/Repo.java",
+                r#"package com.acme;
+public class Repo {
+    public void persist() {}
+}
+"#,
+            ),
+            (
+                "com/acme/Service.java",
+                r#"package com.acme;
+public class Service {
+    public Repo repo;
+}
+"#,
+            ),
+            (
+                "com/acme/App.java",
+                r#"package com.acme;
+public class App {
+    private Service svc;
+    public void fromThisChain() { this.svc.repo.persist(); }
+    public void fromParamField(Service s) { s.repo.persist(); }
+    public void negativeUnknown(Service s) { s.missing.persist(); }
+}
+"#,
+            ),
+        ],
+        "persist",
+        "*Repo.java",
+        &["fromThisChain", "fromParamField"],
+        &["negativeUnknown"],
+    );
+
+    // 2. C#: this.a.b.M(), param.field.M(), cross-file outer.inner.M(), fail-closed unknown
+    run_parity_case(
+        "csharp",
+        &[
+            (
+                "Repo.cs",
+                r#"namespace Acme;
+public class Repo {
+    public void Persist() {}
+}
+"#,
+            ),
+            (
+                "Service.cs",
+                r#"namespace Acme;
+public class Service {
+    public Repo Repo { get; set; }
+}
+"#,
+            ),
+            (
+                "App.cs",
+                r#"namespace Acme;
+public class App {
+    private readonly Service _svc;
+    public void FromThisChain() { this._svc.Repo.Persist(); }
+    public void FromParamField(Service s) { s.Repo.Persist(); }
+    public void NegativeUnknown(Service s) { s.Missing.Persist(); }
+}
+"#,
+            ),
+        ],
+        "Persist",
+        "*Repo.cs",
+        &["FromThisChain", "FromParamField"],
+        &["NegativeUnknown"],
+    );
+
+    // 3. TypeScript: this.a.b.m(), param.field.m(), constructor param property, cross-file, fail-closed
+    run_parity_case(
+        "typescript",
+        &[
+            (
+                "src/repo.ts",
+                r#"export class Repo {
+    persist(): void {}
+}
+"#,
+            ),
+            (
+                "src/service.ts",
+                r#"import { Repo } from './repo';
+export class Service {
+    constructor(public readonly repo: Repo) {}
+}
+"#,
+            ),
+            (
+                "src/app.ts",
+                r#"import { Service } from './service';
+export class App {
+    private svc: Service;
+    fromThisChain(): void { this.svc.repo.persist(); }
+    fromParamField(s: Service): void { s.repo.persist(); }
+    negativeUnknown(s: Service): void { s.missing.persist(); }
+}
+"#,
+            ),
+        ],
+        "persist",
+        "*repo.ts",
+        &["fromThisChain", "fromParamField"],
+        &["negativeUnknown"],
+    );
+
+    // 4. Kotlin: this.a.b.m(), param.field.m(), primary ctor & body property, cross-file, fail-closed
+    run_parity_case(
+        "kotlin",
+        &[
+            (
+                "com/acme/Repo.kt",
+                r#"package com.acme
+class Repo {
+    fun persist() {}
+}
+"#,
+            ),
+            (
+                "com/acme/Service.kt",
+                r#"package com.acme
+class Service(val repo: Repo)
+"#,
+            ),
+            (
+                "com/acme/App.kt",
+                r#"package com.acme
+class App {
+    val svc: Service = Service(Repo())
+    fun fromThisChain() { this.svc.repo.persist() }
+    fun fromParamField(s: Service) { s.repo.persist() }
+    fun negativeUnknown(s: Service) { s.missing.persist() }
+}
+"#,
+            ),
+        ],
+        "persist",
+        "*Repo.kt",
+        &["fromThisChain", "fromParamField"],
+        &["negativeUnknown"],
+    );
+
+    // 5. Python: self.a.b.m(), param.field.m(), PEP 484 annotated class/param, cross-file, fail-closed
+    run_parity_case(
+        "python",
+        &[
+            (
+                "repo.py",
+                r#"class Repo:
+    def persist(self):
+        return 1
+"#,
+            ),
+            (
+                "service.py",
+                r#"from repo import Repo
+
+class Service:
+    repo: Repo
+"#,
+            ),
+            (
+                "app.py",
+                r#"from service import Service
+
+class App:
+    svc: Service
+
+    def from_self_chain(self):
+        return self.svc.repo.persist()
+
+    def from_param_field(self, s: Service):
+        return s.repo.persist()
+
+    def negative_unknown(self, s: Service):
+        return s.missing.persist()
+"#,
+            ),
+        ],
+        "persist",
+        "*repo.py",
+        &["from_self_chain", "from_param_field"],
+        &["negative_unknown"],
+    );
+
+    // 6. C++: this->a->b->m(), param->field->m(), unique_ptr/pointer, cross-file, fail-closed
+    run_parity_case(
+        "cpp",
+        &[
+            (
+                "include/repo.hpp",
+                r#"namespace acme {
+struct Repo {
+    void persist() {}
+};
+}
+"#,
+            ),
+            (
+                "include/service.hpp",
+                r#"#include "repo.hpp"
+namespace acme {
+struct Service {
+    Repo* repo;
+};
+}
+"#,
+            ),
+            (
+                "src/app.cpp",
+                r#"#include "service.hpp"
+namespace acme {
+struct App {
+    Service* svc;
+    void from_this_chain() { this->svc->repo->persist(); }
+    void from_param_field(Service* s) { s->repo->persist(); }
+    void negative_unknown(Service* s) { s->missing->persist(); }
+};
+}
+"#,
+            ),
+        ],
+        "persist",
+        "*repo.hpp",
+        &["from_this_chain", "from_param_field"],
+        &["negative_unknown"],
+    );
+}
