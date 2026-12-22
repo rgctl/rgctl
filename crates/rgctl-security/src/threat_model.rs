@@ -216,6 +216,37 @@ pub enum TrustBoundaryKind {
     ExternalEgress,
 }
 
+/// Kind of high-value target selected for deterministic attack-tree paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttackGoalKind {
+    /// A security-sensitive sink (`SNK-*`).
+    Sink,
+    /// A sensitive asset (`AST-*`).
+    Asset,
+    /// A reachable OSV/CVE advisory (`OSV-*`).
+    Cve,
+}
+
+/// Deterministic entry-point-to-goal path evidence for an attack-tree cone.
+///
+/// Each record is one OR branch from an entry point to the selected goal.
+/// Attacker cost, likelihood, and countermeasure weighting are intentionally
+/// not represented here; those belong to Layer 2.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AttackPath {
+    pub id: String,
+    pub entry_point_id: String,
+    pub goal_id: String,
+    pub goal_kind: AttackGoalKind,
+    pub goal: String,
+    pub call_path: Vec<String>,
+    pub hops: usize,
+    pub evidence_refs: Vec<String>,
+    pub assumptions: Vec<String>,
+    pub provenance: EvidenceProvenance,
+}
+
 /// Candidate trust boundary inferred from ingress, Fast-Leiden communities, or external egress.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TrustBoundaryCandidate {
@@ -323,6 +354,9 @@ pub struct ThreatModelReport {
     pub data_flows: Vec<ThreatDataFlow>,
     pub reachable_vulnerabilities: Vec<ReachableVulnEvidence>,
     pub threat_candidates: Vec<ThreatCandidate>,
+    /// Optional attack-tree paths, emitted only when `--goal` is supplied.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attack_paths: Vec<AttackPath>,
     pub evidence_index: BTreeMap<String, EvidenceRecord>,
     pub limitations_and_gaps: Vec<LimitationNote>,
 }
@@ -336,6 +370,8 @@ pub struct ThreatModelBuildOpts<'a> {
     pub unresolved_calls_count: usize,
     pub vuln_results: &'a [VulnAnalyzeResult],
     pub osv_evaluated: bool,
+    /// Optional sink, asset, or CVE goal for attack-tree path extraction.
+    pub goal: Option<&'a str>,
     pub max_depth: usize,
     /// Budget of entry-reachable functions inspected with lazy CFG/PDG (closest-first).
     /// Functions beyond the budget are reported in `limitations_and_gaps`, never dropped silently.
@@ -2612,6 +2648,7 @@ where
         data_flows,
         reachable_vulnerabilities,
         threat_candidates,
+        attack_paths: Vec::new(),
         evidence_index,
         limitations_and_gaps,
     })
@@ -3164,6 +3201,7 @@ mod tests {
                 assumptions: vec!["Input reaches subprocess command string.".into()],
                 suggested_mitigations: vec!["Pass fixed argument list.".into()],
             }],
+            attack_paths: vec![],
             evidence_index,
             limitations_and_gaps: vec![],
         };

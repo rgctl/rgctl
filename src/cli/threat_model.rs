@@ -181,6 +181,7 @@ pub fn run_vuln_threat_model(ctx: &CliContext, args: ThreatModelCliArgs) -> Resu
             unresolved_calls_count,
             vuln_results: &vuln_results,
             osv_evaluated,
+            goal: None,
             max_depth: args.max_depth,
             // `--no-lazy-cfg` means a zero PDG budget, so every skipped function is reported.
             max_pdg_functions: if args.no_lazy_cfg {
