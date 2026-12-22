@@ -66,7 +66,7 @@ pub use threat_model::{
     THREAT_MODEL_SCHEMA_VERSION, ThreatCandidate, ThreatDataFlow, ThreatModelBuildOpts,
     ThreatModelReport, ThreatModelSummary, TrustBoundaryCandidate, TrustBoundaryKind,
     build_threat_model, classify_callee_sanitizer, classify_callee_sink,
-    render_threat_model_markdown, render_threat_model_mermaid,
+    render_attack_tree_mermaid, render_threat_model_markdown, render_threat_model_mermaid,
 };
 pub use version::{VersionEngine, engine_for_ecosystem};
 pub use vuln_analyze::{

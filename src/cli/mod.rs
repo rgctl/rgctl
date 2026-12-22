@@ -1281,6 +1281,9 @@ pub enum VulnCommands {
         /// Build/use `.rgctl/dep_stubs.bin` to stitch transitive calls across JARs and vendor caches
         #[arg(long = "with-dep-stubs", default_value_t = false)]
         with_dep_stubs: bool,
+        /// Select one sink, asset, or CVE/OSV id for an attack-tree path cone
+        #[arg(long = "goal", value_name = "SINK|ASSET|CVE")]
+        goal: Option<String>,
         /// Maximum call-graph traversal hops from each entry point to sinks
         #[arg(long = "max-depth", default_value_t = 8)]
         max_depth: usize,

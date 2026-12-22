@@ -190,6 +190,81 @@ def list_orders(token: str, q: str):
         "expected DATABASE_URL endpoint asset in: {assets:?}"
     );
 
+    // Attack-tree goal cones resolve both sink and asset IDs without changing
+    // the ordinary threat-model output path.
+    let sink_goal = shell_sink["id"].as_str().unwrap();
+    let attack_out = rgctl()
+        .current_dir(repo.path())
+        .args([
+            "-f",
+            "json",
+            "vuln",
+            "threat-model",
+            "--offline",
+            "--goal",
+            sink_goal,
+        ])
+        .output()
+        .unwrap();
+    let attack_report = stdout_json(attack_out);
+    let attack_paths = attack_report["attack_paths"]
+        .as_array()
+        .expect("attack_paths array for sink goal");
+    assert!(!attack_paths.is_empty(), "expected sink attack path cone");
+    assert!(
+        attack_paths.iter().all(|path| {
+            path["goal_kind"] == "sink"
+                && path["goal_id"] == sink_goal
+                && !path["evidence_refs"].as_array().unwrap().is_empty()
+                && !path["assumptions"].as_array().unwrap().is_empty()
+        }),
+        "sink attack paths must retain goal and epistemic evidence: {attack_paths:?}"
+    );
+
+    let asset_goal = assets
+        .iter()
+        .find(|asset| asset["name"] == "STRIPE_SECRET_KEY")
+        .and_then(|asset| asset["id"].as_str())
+        .unwrap();
+    let asset_attack = rgctl()
+        .current_dir(repo.path())
+        .args([
+            "-f",
+            "json",
+            "vuln",
+            "threat-model",
+            "--offline",
+            "--goal",
+            asset_goal,
+        ])
+        .output()
+        .unwrap();
+    let asset_report = stdout_json(asset_attack);
+    assert!(
+        asset_report["attack_paths"]
+            .as_array()
+            .is_some_and(|paths| paths.iter().any(|path| path["goal_kind"] == "asset")),
+        "expected asset attack path cone: {asset_report:?}"
+    );
+
+    let attack_mmd = rgctl()
+        .current_dir(repo.path())
+        .args([
+            "-f",
+            "mermaid",
+            "vuln",
+            "threat-model",
+            "--offline",
+            "--goal",
+            sink_goal,
+        ])
+        .output()
+        .unwrap();
+    assert!(attack_mmd.status.success());
+    let attack_mmd_text = String::from_utf8(attack_mmd.stdout).unwrap();
+    assert!(attack_mmd_text.starts_with("flowchart TD\n"));
+    assert!(attack_mmd_text.contains("GOAL_"));
+
     // STRIDE candidates: Spoofing on /exec (NOT on /orders), High-confidence Tampering & EoP on /exec, InfoDisclosure on STRIPE_SECRET_KEY.
     let candidates = report["threat_candidates"].as_array().unwrap();
     assert!(
@@ -368,6 +443,35 @@ public class PayloadDecoder {
                 .any(|r| r == "OSV-001")
         }),
         "expected STRIDE candidate linked to OSV-001"
+    );
+
+    let cve_attack = rgctl()
+        .current_dir(repo.path())
+        .args([
+            "-f",
+            "json",
+            "vuln",
+            "threat-model",
+            "--offline",
+            "--osv",
+            osv_fixture,
+            "--osv-api-url",
+            "http://127.0.0.1:9",
+            "--goal",
+            "CVE-2022-42004",
+        ])
+        .output()
+        .unwrap();
+    let cve_report = stdout_json(cve_attack);
+    assert!(
+        cve_report["attack_paths"]
+            .as_array()
+            .is_some_and(|paths| paths.iter().any(|path| {
+                path["goal_kind"] == "cve"
+                    && path["goal"] == "CVE-2022-42004"
+                    && path["provenance"] == "osv_reachability"
+            })),
+        "expected CVE attack path cone: {cve_report:?}"
     );
 }
 

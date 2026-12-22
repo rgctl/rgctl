@@ -58,6 +58,9 @@ pub struct VulnAnalyzeResult {
     pub schema_version: String,
     /// OSV id.
     pub osv_id: String,
+    /// Advisory aliases (for example a CVE alias on a GHSA/OSV primary ID).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub advisory_aliases: Vec<String>,
     /// Deps verdict.
     pub deps_verdict: String,
     /// Exploitability.
@@ -123,6 +126,7 @@ pub fn vuln_analyze(
         return Ok(VulnAnalyzeResult {
             schema_version: VULN_ANALYZE_SCHEMA_VERSION.into(),
             osv_id: triage.id.clone(),
+            advisory_aliases: triage.aliases.clone(),
             deps_verdict: "not_affected".into(),
             exploitability: ExploitabilityVerdict::NotAffected,
             phases,
@@ -204,6 +208,7 @@ pub fn vuln_analyze(
     Ok(VulnAnalyzeResult {
         schema_version: VULN_ANALYZE_SCHEMA_VERSION.into(),
         osv_id: triage.id,
+        advisory_aliases: triage.aliases,
         deps_verdict: "affected_candidate".into(),
         exploitability,
         phases,
