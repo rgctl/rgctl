@@ -216,6 +216,37 @@ pub enum TrustBoundaryKind {
     ExternalEgress,
 }
 
+/// Kind of high-value target selected for deterministic attack-tree paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttackGoalKind {
+    /// A security-sensitive sink (`SNK-*`).
+    Sink,
+    /// A sensitive asset (`AST-*`).
+    Asset,
+    /// A reachable OSV/CVE advisory (`OSV-*`).
+    Cve,
+}
+
+/// Deterministic entry-point-to-goal path evidence for an attack-tree cone.
+///
+/// Each record is one OR branch from an entry point to the selected goal.
+/// Attacker cost, likelihood, and countermeasure weighting are intentionally
+/// not represented here; those belong to Layer 2.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AttackPath {
+    pub id: String,
+    pub entry_point_id: String,
+    pub goal_id: String,
+    pub goal_kind: AttackGoalKind,
+    pub goal: String,
+    pub call_path: Vec<String>,
+    pub hops: usize,
+    pub evidence_refs: Vec<String>,
+    pub assumptions: Vec<String>,
+    pub provenance: EvidenceProvenance,
+}
+
 /// Candidate trust boundary inferred from ingress, Fast-Leiden communities, or external egress.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TrustBoundaryCandidate {
@@ -250,6 +281,8 @@ pub struct ThreatDataFlow {
 pub struct ReachableVulnEvidence {
     pub id: String,
     pub osv_id: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub advisory_aliases: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub purl: Option<String>,
     pub exploitability: ExploitabilityVerdict,
@@ -323,6 +356,9 @@ pub struct ThreatModelReport {
     pub data_flows: Vec<ThreatDataFlow>,
     pub reachable_vulnerabilities: Vec<ReachableVulnEvidence>,
     pub threat_candidates: Vec<ThreatCandidate>,
+    /// Optional attack-tree paths, emitted only when `--goal` is supplied.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attack_paths: Vec<AttackPath>,
     pub evidence_index: BTreeMap<String, EvidenceRecord>,
     pub limitations_and_gaps: Vec<LimitationNote>,
 }
@@ -336,6 +372,8 @@ pub struct ThreatModelBuildOpts<'a> {
     pub unresolved_calls_count: usize,
     pub vuln_results: &'a [VulnAnalyzeResult],
     pub osv_evaluated: bool,
+    /// Optional sink, asset, or CVE goal for attack-tree path extraction.
+    pub goal: Option<&'a str>,
     pub max_depth: usize,
     /// Budget of entry-reachable functions inspected with lazy CFG/PDG (closest-first).
     /// Functions beyond the budget are reported in `limitations_and_gaps`, never dropped silently.
@@ -344,6 +382,68 @@ pub struct ThreatModelBuildOpts<'a> {
 
 /// Default for [`ThreatModelBuildOpts::max_pdg_functions`].
 pub const DEFAULT_MAX_LAZY_PDG_FUNCTIONS: usize = 64;
+
+enum ResolvedAttackGoal {
+    Sink(String),
+    Asset(String),
+    Cve {
+        evidence_id: String,
+        requested: String,
+    },
+}
+
+fn resolve_attack_goal(
+    raw: &str,
+    sinks: &[SinkEvidence],
+    assets: &[AssetEvidence],
+    vulnerabilities: &[ReachableVulnEvidence],
+) -> rgctl_error::Result<ResolvedAttackGoal> {
+    let goal = raw.trim();
+    if goal.is_empty() {
+        return Err(rgctl_error::Error::InvalidQuery(
+            "`--goal` must not be empty".into(),
+        ));
+    }
+
+    let mut matches = Vec::new();
+    for sink in sinks {
+        if sink.id == goal || sink.callee == goal || sink.sink_category == goal {
+            matches.push(ResolvedAttackGoal::Sink(sink.id.clone()));
+        }
+    }
+    for asset in assets {
+        if asset.id == goal || asset.name == goal {
+            matches.push(ResolvedAttackGoal::Asset(asset.id.clone()));
+        }
+    }
+    for vuln in vulnerabilities {
+        if vuln.id.eq_ignore_ascii_case(goal)
+            || vuln.osv_id.eq_ignore_ascii_case(goal)
+            || vuln
+                .advisory_aliases
+                .iter()
+                .any(|alias| alias.eq_ignore_ascii_case(goal))
+        {
+            matches.push(ResolvedAttackGoal::Cve {
+                evidence_id: vuln.id.clone(),
+                requested: goal.to_string(),
+            });
+        }
+    }
+
+    if matches.len() == 1 {
+        return Ok(matches.remove(0));
+    }
+    if matches.len() > 1 {
+        return Err(rgctl_error::Error::InvalidQuery(format!(
+            "attack-tree goal `{goal}` is ambiguous; use an explicit SNK-*, AST-*, or OSV-* id"
+        )));
+    }
+
+    Err(rgctl_error::Error::NotFound(format!(
+        "attack-tree goal `{goal}` was not found; use a sink id/callee, asset id/name, or CVE/OSV id"
+    )))
+}
 
 /// Request passed to the optional lazy per-function CFG/PDG evaluator callback.
 pub struct FunctionPdgRequest<'a> {
@@ -2205,6 +2305,7 @@ where
             reachable_vulnerabilities.push(ReachableVulnEvidence {
                 id: osv_ref_id,
                 osv_id: vr.osv_id.clone(),
+                advisory_aliases: vr.advisory_aliases.clone(),
                 purl,
                 exploitability: vr.exploitability,
                 call_sites: sites,
@@ -2215,6 +2316,192 @@ where
     }
 
     profile_lap(&mut stage_clock, "osv_join");
+    // 7. Optional deterministic attack-tree path cone for one selected goal.
+    let attack_paths = if let Some(raw_goal) = opts.goal {
+        let goal = resolve_attack_goal(raw_goal, &sinks, &assets, &reachable_vulnerabilities)?;
+        let mut symbol_indices: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
+        for (idx, node) in nodes.iter().enumerate() {
+            symbol_indices
+                .entry(node.display_fqn(&file_table))
+                .or_default()
+                .push(idx);
+            if node.name != node.display_fqn(&file_table) {
+                symbol_indices.entry(node.name).or_default().push(idx);
+            }
+        }
+
+        let call_path_for = |tree: &ReachableTree, target_idx: usize| {
+            let depth = *tree.depths.get(&target_idx)?;
+            let mut chain_indices = Vec::with_capacity(depth + 1);
+            let mut cursor = Some(target_idx);
+            while let Some(idx) = cursor {
+                chain_indices.push(idx);
+                cursor = tree.parents.get(&idx).copied().flatten();
+            }
+            chain_indices.reverse();
+            let call_path = chain_indices
+                .iter()
+                .map(|&idx| nodes[idx].display_fqn(&file_table).to_string())
+                .collect();
+            Some((call_path, depth))
+        };
+
+        let mut paths = Vec::new();
+        match goal {
+            ResolvedAttackGoal::Sink(goal_id) => {
+                let sink = sinks
+                    .iter()
+                    .find(|sink| sink.id == goal_id)
+                    .expect("resolved sink goal must exist");
+                let sink_caller_idx = nodes
+                    .iter()
+                    .position(|node| node.display_fqn(&file_table) == sink.caller)
+                    .or_else(|| nodes.iter().position(|node| node.name == sink.caller));
+                if let Some(caller_idx) = sink_caller_idx {
+                    for tree in &reachable_trees {
+                        if let Some((call_path, hops)) = call_path_for(tree, caller_idx) {
+                            paths.push(AttackPath {
+                                id: String::new(),
+                                entry_point_id: entry_points[tree.ep_pos].id.clone(),
+                                goal_id: sink.id.clone(),
+                                goal_kind: AttackGoalKind::Sink,
+                                goal: sink.callee.clone(),
+                                call_path,
+                                hops,
+                                evidence_refs: vec![
+                                    entry_points[tree.ep_pos].id.clone(),
+                                    sink.id.clone(),
+                                ],
+                                assumptions: vec![
+                                    "The recorded shortest bounded call path is a structural attack branch; attacker cost and exploitability require Layer-2 review.".into(),
+                                ],
+                                provenance: EvidenceProvenance::GraphFact,
+                            });
+                        }
+                    }
+                }
+            }
+            ResolvedAttackGoal::Asset(goal_id) => {
+                let asset = assets
+                    .iter()
+                    .find(|asset| asset.id == goal_id)
+                    .expect("resolved asset goal must exist");
+                let mut target_indices = BTreeSet::new();
+                for consumer in &asset.consumers {
+                    if let Some(indices) = symbol_indices.get(consumer.as_str()) {
+                        target_indices.extend(indices.iter().copied());
+                    }
+                }
+                for tree in &reachable_trees {
+                    for target_idx in &target_indices {
+                        if let Some((call_path, hops)) = call_path_for(tree, *target_idx) {
+                            paths.push(AttackPath {
+                                id: String::new(),
+                                entry_point_id: entry_points[tree.ep_pos].id.clone(),
+                                goal_id: asset.id.clone(),
+                                goal_kind: AttackGoalKind::Asset,
+                                goal: asset.name.clone(),
+                                call_path,
+                                hops,
+                                evidence_refs: vec![
+                                    entry_points[tree.ep_pos].id.clone(),
+                                    asset.id.clone(),
+                                ],
+                                assumptions: vec![
+                                    "The asset consumer and call path are observed in the indexed graph; data sensitivity and attacker impact require Layer-2 review.".into(),
+                                ],
+                                provenance: EvidenceProvenance::GraphFact,
+                            });
+                        }
+                    }
+                }
+                // Environment/config usage can be attached to a module-level
+                // symbol rather than a callable node. Preserve a deterministic
+                // same-file branch as a rule-derived fallback instead of
+                // silently dropping a resolved asset goal.
+                if paths.is_empty() {
+                    for ep in &entry_points {
+                        for consumer in &asset.consumers {
+                            let same_file = symbol_indices
+                                .get(consumer.as_str())
+                                .into_iter()
+                                .flatten()
+                                .any(|idx| {
+                                    nodes[*idx]
+                                        .file(&file_table)
+                                        .is_some_and(|file| file == ep.file)
+                                });
+                            if same_file {
+                                paths.push(AttackPath {
+                                    id: String::new(),
+                                    entry_point_id: ep.id.clone(),
+                                    goal_id: asset.id.clone(),
+                                    goal_kind: AttackGoalKind::Asset,
+                                    goal: asset.name.clone(),
+                                    call_path: vec![ep.handler_symbol.clone(), consumer.clone()],
+                                    hops: 1,
+                                    evidence_refs: vec![ep.id.clone(), asset.id.clone()],
+                                    assumptions: vec![
+                                        "The asset consumer is indexed in the entry point's source file, but the snapshot does not retain a direct callable path from that handler to the module-level consumer; verify the association in Layer 2.".into(),
+                                    ],
+                                    provenance: EvidenceProvenance::GraphRule,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            ResolvedAttackGoal::Cve {
+                evidence_id: goal_id,
+                requested,
+            } => {
+                let vuln = reachable_vulnerabilities
+                    .iter()
+                    .find(|vuln| vuln.id == goal_id)
+                    .expect("resolved CVE goal must exist");
+                for entry_point_id in &vuln.reaching_entry_points {
+                    let Some(ep) = entry_points.iter().find(|ep| &ep.id == entry_point_id) else {
+                        continue;
+                    };
+                    let call_site = vuln
+                        .call_sites
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| vuln.osv_id.clone());
+                    paths.push(AttackPath {
+                        id: String::new(),
+                        entry_point_id: ep.id.clone(),
+                        goal_id: vuln.id.clone(),
+                        goal_kind: AttackGoalKind::Cve,
+                        goal: requested.clone(),
+                        call_path: vec![ep.handler_symbol.clone(), call_site],
+                        hops: 1,
+                        evidence_refs: vec![ep.id.clone(), vuln.id.clone()],
+                        assumptions: vec![
+                            "The OSV reachability join identifies an entry-point-to-advisory branch; exact runtime activation and exploitability require review.".into(),
+                        ],
+                        provenance: EvidenceProvenance::OsvReachability,
+                    });
+                }
+            }
+        }
+
+        paths.sort_by(|a, b| {
+            (&a.entry_point_id, &a.goal_id, a.hops, &a.call_path).cmp(&(
+                &b.entry_point_id,
+                &b.goal_id,
+                b.hops,
+                &b.call_path,
+            ))
+        });
+        for (idx, path) in paths.iter_mut().enumerate() {
+            path.id = format!("ATK-{:03}", idx + 1);
+        }
+        paths
+    } else {
+        Vec::new()
+    };
+
     // 7. Deterministic STRIDE Threat Candidates (`provenance: GraphRule`, `review_status: NeedsReview`).
     let mut threat_candidates: Vec<ThreatCandidate> = Vec::new();
     let ep_by_id: FxHashMap<&str, &EntryPointEvidence> =
@@ -2557,6 +2844,23 @@ where
                 depth_truncated_nodes.len()
             ),
         });
+        if opts.goal.is_some() {
+            limitations_and_gaps.push(LimitationNote {
+                code: "ATTACK_TREE_FRONTIER_LIMITED".into(),
+                category: "attack_tree_completeness".into(),
+                detail: format!(
+                    "{} bounded attack-tree frontier node(s) had unexplored callees at {max_depth} hops; selected-goal branches beyond that frontier may be omitted. Re-run with a larger `--max-depth`.",
+                    depth_truncated_nodes.len()
+                ),
+            });
+        }
+    }
+    if opts.goal.is_some() && attack_paths.is_empty() {
+        limitations_and_gaps.push(LimitationNote {
+            code: "ATTACK_GOAL_UNREACHABLE".into(),
+            category: "attack_tree_completeness".into(),
+            detail: "The selected goal was resolved in the evidence pack, but no bounded entry-point path reached it under the current graph and depth limits.".into(),
+        });
     }
     if pdg_budget_skipped > 0 {
         limitations_and_gaps.push(LimitationNote {
@@ -2612,6 +2916,7 @@ where
         data_flows,
         reachable_vulnerabilities,
         threat_candidates,
+        attack_paths,
         evidence_index,
         limitations_and_gaps,
     })
@@ -2626,6 +2931,10 @@ fn sanitize_mermaid_label(raw: &str) -> String {
 
 /// Render a standalone Mermaid `flowchart LR` Data-Flow Diagram (DFD) from [`ThreatModelReport`].
 pub fn render_threat_model_mermaid(report: &ThreatModelReport) -> String {
+    if !report.attack_paths.is_empty() {
+        return render_attack_tree_mermaid(report);
+    }
+
     // Diagram size caps keep the DFD legible; anything beyond them is counted in an explicit
     // "omitted" node (the JSON output is always complete).
     const MAX_EPS: usize = 20;
@@ -2725,6 +3034,64 @@ pub fn render_threat_model_mermaid(report: &ThreatModelReport) -> String {
         let _ = writeln!(out, "    OMITTED[\"{label}\"]");
     }
 
+    out
+}
+
+/// Render a bounded Mermaid `flowchart TD` attack-tree cone.
+///
+/// JSON retains every path. Mermaid is intentionally capped for readability;
+/// omitted branches are represented by a count node rather than silently
+/// disappearing.
+pub fn render_attack_tree_mermaid(report: &ThreatModelReport) -> String {
+    const MAX_PATHS: usize = 64;
+    const MAX_NODES: usize = 256;
+
+    let Some(first) = report.attack_paths.first() else {
+        return "flowchart TD\n".into();
+    };
+    let mut out = String::from("flowchart TD\n");
+    let goal_id = first.goal_id.replace('-', "_");
+    let goal_label = sanitize_mermaid_label(&format!("{}: {}", first.goal_id, first.goal));
+    let _ = writeln!(out, "    GOAL_{goal_id}[\"{goal_label}\"]");
+
+    let mut emitted_paths = 0usize;
+    let mut emitted_nodes = 1usize;
+    for path in report.attack_paths.iter().take(MAX_PATHS) {
+        if emitted_nodes >= MAX_NODES {
+            break;
+        }
+        let ep_id = format!("{}_EP", path.id.replace('-', "_"));
+        let ep_label = sanitize_mermaid_label(&format!(
+            "{}: {}",
+            path.entry_point_id,
+            path.call_path.first().cloned().unwrap_or_default()
+        ));
+        let _ = writeln!(out, "    {ep_id}[\"{ep_label}\"]");
+        emitted_nodes += 1;
+
+        let mut previous = ep_id;
+        for (step_idx, step) in path.call_path.iter().enumerate().skip(1) {
+            if emitted_nodes >= MAX_NODES {
+                break;
+            }
+            let node_id = format!("{}_{}", path.id.replace('-', "_"), step_idx);
+            let label = sanitize_mermaid_label(step);
+            let _ = writeln!(out, "    {node_id}[\"{label}\"]");
+            let _ = writeln!(out, "    {previous} --> {node_id}");
+            previous = node_id;
+            emitted_nodes += 1;
+        }
+        let _ = writeln!(out, "    {previous} --> GOAL_{goal_id}");
+        emitted_paths += 1;
+    }
+
+    let omitted_paths = report.attack_paths.len().saturating_sub(emitted_paths);
+    if omitted_paths > 0 {
+        let label = sanitize_mermaid_label(&format!(
+            "Omitted attack branch(es): {omitted_paths} (full list in JSON output)"
+        ));
+        let _ = writeln!(out, "    OMITTED[\"{label}\"]");
+    }
     out
 }
 
@@ -2839,7 +3206,41 @@ pub fn render_threat_model_markdown(report: &ThreatModelReport) -> String {
     md.push_str(&render_threat_model_mermaid(report));
     let _ = writeln!(md, "```\n");
 
-    let _ = writeln!(md, "## 5. STRIDE Threat Candidates (`needs_review`)\n");
+    if !report.attack_paths.is_empty() {
+        let _ = writeln!(md, "## 5. Attack-Tree Goal Cone\n");
+        let _ = writeln!(
+            md,
+            "| ID | Entry Point | Goal | Goal ID | Kind | Call Path | Hops | Evidence Refs | Assumptions | Provenance |"
+        );
+        let _ = writeln!(
+            md,
+            "|----|-------------|------|---------|------|------------|-----:|---------------|-------------|------------|"
+        );
+        for path in &report.attack_paths {
+            let cell = |value: &str| value.replace('|', "\\|").replace(['\n', '\r'], " ");
+            let _ = writeln!(
+                md,
+                "| `{}` | `{}` | `{}` | `{}` | `{:?}` | `{}` | {} | {} | {} | `{:?}` |",
+                path.id,
+                path.entry_point_id,
+                cell(&path.goal),
+                path.goal_id,
+                path.goal_kind,
+                cell(&path.call_path.join(" → ")),
+                path.hops,
+                path.evidence_refs
+                    .iter()
+                    .map(|reference| format!("`{reference}`"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                cell(&path.assumptions.join(" ")),
+                path.provenance,
+            );
+        }
+        let _ = writeln!(md);
+    }
+
+    let _ = writeln!(md, "## 6. STRIDE Threat Candidates (`needs_review`)\n");
     if report.threat_candidates.is_empty() {
         let _ = writeln!(md, "_No STRIDE threat candidates triggered._\n");
     } else {
@@ -2873,7 +3274,7 @@ pub fn render_threat_model_markdown(report: &ThreatModelReport) -> String {
         }
     }
 
-    let _ = writeln!(md, "## 6. Limitations & Coverage Gaps\n");
+    let _ = writeln!(md, "## 7. Limitations & Coverage Gaps\n");
     for lim in &report.limitations_and_gaps {
         let _ = writeln!(
             md,
@@ -2886,296 +3287,5 @@ pub fn render_threat_model_markdown(report: &ThreatModelReport) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn auth_and_validation_controls_match_whole_tokens_only() {
-        for yes in [
-            "PreAuthorize",
-            "org.springframework.security.access.prepost.PreAuthorize",
-            "RolesAllowed",
-            "Secured",
-            "get_current_user",
-            "login_required",
-            "jwt.verify",
-            "require_auth",
-            "AuthGuard",
-            "HTTPBearer",
-            "hasRole",
-            "OAuth2Client",
-        ] {
-            assert!(is_auth_control_name(yes), "{yes} should be an auth control");
-        }
-        for no in [
-            "get_author",
-            "safeguard_value",
-            "authority_level",
-            "AuthorService.find",
-        ] {
-            assert!(
-                !is_auth_control_name(no),
-                "{no} must not be an auth control"
-            );
-        }
-        for yes in [
-            "validate_input",
-            "Valid",
-            "RateLimiter",
-            "rate_limit",
-            "throttle",
-            "sanitize",
-        ] {
-            assert!(
-                is_validation_or_ratelimit_name(yes),
-                "{yes} should be validation"
-            );
-        }
-        for no in [
-            "invalidate_cache",
-            "get_schema_version",
-            "InvalidRequestError",
-        ] {
-            assert!(
-                !is_validation_or_ratelimit_name(no),
-                "{no} must not be a validation control"
-            );
-        }
-    }
-
-    #[test]
-    fn identifier_tokens_split_camel_acronyms_and_separators() {
-        assert_eq!(identifier_tokens("HTTPBearer"), ["http", "bearer"]);
-        assert_eq!(
-            identifier_tokens("get_current_user"),
-            ["get", "current", "user"]
-        );
-        assert_eq!(
-            identifier_tokens("a::B::preAuthorize"),
-            ["a", "b", "pre", "authorize"]
-        );
-        assert_eq!(identifier_tokens("OAuth2Client"), ["o", "auth2", "client"]);
-    }
-
-    #[test]
-    fn fallback_sink_heuristics_require_qualified_receivers() {
-        let rules = TaintRuleSet::default();
-        // Unqualified generic method names are not sinks.
-        assert_eq!(classify_callee_sink(&rules, "", "std::thread::spawn"), None);
-        assert_eq!(classify_callee_sink(&rules, "", "Executor::execute"), None);
-        assert_eq!(classify_callee_sink(&rules, "", "pattern.exec"), None);
-        assert_eq!(classify_callee_sink(&rules, "", "catalog.info"), None);
-        // Qualified ones still are.
-        assert_eq!(
-            classify_callee_sink(&rules, "", "cursor.execute"),
-            Some(TaintSink::SqlQuery)
-        );
-        assert_eq!(
-            classify_callee_sink(&rules, "", "std::process::Command::new"),
-            Some(TaintSink::ShellCommand)
-        );
-        assert_eq!(
-            classify_callee_sink(&rules, "", "exec"),
-            Some(TaintSink::CodeEval)
-        );
-        assert_eq!(
-            classify_callee_sink(&rules, "", "logger.info"),
-            Some(TaintSink::LogOutput)
-        );
-    }
-
-    #[test]
-    fn qualified_owner_handles_rust_paths_and_dotted_names() {
-        assert_eq!(qualified_owner("a::B::f"), Some("a::B"));
-        assert_eq!(
-            qualified_owner("com.acme.OrderController.create"),
-            Some("com.acme.OrderController")
-        );
-        assert_eq!(qualified_owner("main"), None);
-        assert_eq!(qualified_owner_short_name("a::B"), "B");
-        assert_eq!(
-            qualified_owner_short_name("com.acme.OrderController"),
-            "OrderController"
-        );
-    }
-
-    #[test]
-    fn config_asset_classification_distinguishes_secrets_endpoints_and_runtime_flags() {
-        assert_eq!(
-            classify_config_asset("STRIPE_SECRET_KEY"),
-            AssetKind::SecretOrCredentialConfig
-        );
-        assert_eq!(
-            classify_config_asset("JWT_SIGNING_TOKEN"),
-            AssetKind::SecretOrCredentialConfig
-        );
-        assert_eq!(
-            classify_config_asset("DATABASE_URL"),
-            AssetKind::ConnectionOrEndpointConfig
-        );
-        assert_eq!(
-            classify_config_asset("REDIS_HOST"),
-            AssetKind::ConnectionOrEndpointConfig
-        );
-        assert_eq!(
-            classify_config_asset("FEATURE_CHECKOUT_V2"),
-            AssetKind::RuntimeConfig
-        );
-        // Whole-token matching: substring collisions (`IM`+`PORT`, `SEC`+`URI`+`TY`, `G`+`HOST`)
-        // and non-credential token counts (`max_tokens`, `token_len`) stay RuntimeConfig.
-        for runtime_only in [
-            "languages.typescript.import_kinds",
-            "handlers.import_spec_list",
-            "CONFIG_SECURITY_SELINUX",
-            "GHOST_WORKER_COUNT",
-            "llm.max_tokens",
-            "ast.token_len",
-        ] {
-            assert_eq!(
-                classify_config_asset(runtime_only),
-                AssetKind::RuntimeConfig,
-                "{runtime_only} must not match substring secret/endpoint tokens"
-            );
-        }
-        assert_eq!(
-            classify_config_asset("spring.datasource.password"),
-            AssetKind::SecretOrCredentialConfig
-        );
-        assert_eq!(
-            classify_config_asset("spring.datasource.url"),
-            AssetKind::ConnectionOrEndpointConfig
-        );
-    }
-
-    #[test]
-    fn sanitizer_classifier_excludes_numeric_casts_and_domain_quote_methods() {
-        let rules = TaintRuleSet::bundled().expect("bundled taint rules");
-        assert!(!classify_callee_sanitizer(&rules, "python", "int"));
-        assert!(!classify_callee_sanitizer(&rules, "python", "float"));
-        assert!(!classify_callee_sanitizer(
-            &rules,
-            "java",
-            "PricingService.quote"
-        ));
-        assert!(!classify_callee_sanitizer(
-            &rules,
-            "python",
-            "invalidate_cache"
-        ));
-        assert!(classify_callee_sanitizer(&rules, "python", "shlex.quote"));
-        assert!(classify_callee_sanitizer(&rules, "python", "html.escape"));
-        assert!(classify_callee_sanitizer(
-            &rules,
-            "python",
-            "sanitize_input"
-        ));
-    }
-
-    #[test]
-    fn mermaid_and_markdown_renderers_escape_special_labels_cleanly() {
-        let mut evidence_index = BTreeMap::new();
-        evidence_index.insert(
-            "EP-001".to_string(),
-            EvidenceRecord {
-                id: "EP-001".into(),
-                provenance: EvidenceProvenance::GraphFact,
-                kind: "entry_point".into(),
-                symbol_or_target: "api.exec_cmd".into(),
-                file: Some("app.py".into()),
-                line: Some(12),
-                summary: "POST /exec".into(),
-            },
-        );
-        evidence_index.insert(
-            "SNK-001".to_string(),
-            EvidenceRecord {
-                id: "SNK-001".into(),
-                provenance: EvidenceProvenance::CpgTaint,
-                kind: "sink:shell_command".into(),
-                symbol_or_target: "subprocess.run".into(),
-                file: Some("app.py".into()),
-                line: Some(15),
-                summary: "subprocess.run".into(),
-            },
-        );
-        let report = ThreatModelReport {
-            schema_version: THREAT_MODEL_SCHEMA_VERSION,
-            command: "vuln threat-model".into(),
-            summary: ThreatModelSummary {
-                entry_points: 1,
-                sinks: 1,
-                data_flows: 1,
-                threat_candidates: 1,
-                ..Default::default()
-            },
-            entry_points: vec![EntryPointEvidence {
-                id: "EP-001".into(),
-                kind: EntryPointKind::HttpRoute,
-                name: "POST /exec/<id> \"raw\"".into(),
-                handler_symbol: "api.exec_cmd".into(),
-                http_method: Some("POST".into()),
-                route_path: Some("/exec/<id>".into()),
-                file: "app.py".into(),
-                line: 12,
-                community: None,
-                observed_auth_controls: vec![],
-                observed_validation_controls: vec![],
-                provenance: EvidenceProvenance::GraphFact,
-            }],
-            assets: vec![],
-            sinks: vec![SinkEvidence {
-                id: "SNK-001".into(),
-                sink_category: "shell_command".into(),
-                callee: "subprocess.run".into(),
-                caller: "api.exec_cmd".into(),
-                file: "app.py".into(),
-                line: 15,
-                is_external_call: true,
-                community: None,
-                pdg_taint: PdgSinkStatus::ProvenUnsanitizedFlow { source_line: 13 },
-                provenance: EvidenceProvenance::CpgTaint,
-            }],
-            trust_boundaries: vec![],
-            data_flows: vec![ThreatDataFlow {
-                id: "DF-001".into(),
-                entry_point_id: "EP-001".into(),
-                sink_id: "SNK-001".into(),
-                sink_category: "shell_command".into(),
-                call_path: vec!["api.exec_cmd".into()],
-                hops: 0,
-                crossed_communities: vec![],
-                has_observed_auth: false,
-                has_observed_sanitizer: false,
-                has_observed_audit_log: false,
-                pdg_taint: PdgSinkStatus::ProvenUnsanitizedFlow { source_line: 13 },
-                provenance: EvidenceProvenance::CpgTaint,
-            }],
-            reachable_vulnerabilities: vec![],
-            threat_candidates: vec![ThreatCandidate {
-                id: "THR-001".into(),
-                stride: StrideCategory::Tampering,
-                title: "Command injection candidate".into(),
-                description: "Unsanitized route to subprocess.run".into(),
-                affected_component: "api.exec_cmd".into(),
-                provenance: EvidenceProvenance::GraphRule,
-                review_status: ReviewStatus::NeedsReview,
-                confidence: ConfidenceLevel::High,
-                evidence_refs: vec!["EP-001".into(), "SNK-001".into()],
-                assumptions: vec!["Input reaches subprocess command string.".into()],
-                suggested_mitigations: vec!["Pass fixed argument list.".into()],
-            }],
-            evidence_index,
-            limitations_and_gaps: vec![],
-        };
-
-        let mermaid = render_threat_model_mermaid(&report);
-        assert!(mermaid.starts_with("flowchart LR\n"));
-        assert!(mermaid.contains("EP_001[\"EP-001: POST /exec/(id) 'raw'\"]"));
-        assert!(mermaid.contains("EP_001 -->|\"0 hop(s)\"| SNK_001"));
-
-        let md = render_threat_model_markdown(&report);
-        assert!(md.contains("Epistemic Boundary"));
-        assert!(md.contains("`THR-001` [T]"));
-        assert!(md.contains("`EP-001`, `SNK-001`"));
-    }
-}
+#[path = "tests/threat_model_tests.rs"]
+mod tests;

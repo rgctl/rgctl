@@ -34,6 +34,7 @@ pub struct ThreatModelCliArgs {
     pub include_jars: Vec<PathBuf>,
     pub include_node_modules: Vec<PathBuf>,
     pub with_dep_stubs: bool,
+    pub goal: Option<String>,
     pub max_depth: usize,
     pub max_pdg_functions: usize,
     pub no_lazy_cfg: bool,
@@ -181,6 +182,7 @@ pub fn run_vuln_threat_model(ctx: &CliContext, args: ThreatModelCliArgs) -> Resu
             unresolved_calls_count,
             vuln_results: &vuln_results,
             osv_evaluated,
+            goal: args.goal.as_deref(),
             max_depth: args.max_depth,
             // `--no-lazy-cfg` means a zero PDG budget, so every skipped function is reported.
             max_pdg_functions: if args.no_lazy_cfg {
