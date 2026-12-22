@@ -303,7 +303,9 @@ pub use slicing::{
 pub use storage::{AnalysisIndexEntry, AnalysisStorage, FunctionAnalysis, FunctionIdSyncEntry};
 pub use structural_topology::StructuralTopology;
 pub use taint::{Sanitizer, TaintAnalyzer, TaintFlow, TaintSink, TaintSource};
-pub use taint_rules::{CweCatalogEntry, TaintRuleSet, bundled_cwe_catalog};
+pub use taint_rules::{
+    CweCatalogEntry, TaintClassification, TaintRuleMetadata, TaintRuleSet, bundled_cwe_catalog,
+};
 pub use type_inference::{InferredType, TypeInferenceEngine, VariableType, confidence_for};
 pub use violation_ledger::{
     VIOLATION_LEDGER_FILE, ViolationLedger, ViolationLedgerEntry, ledger_entry_from_delta,

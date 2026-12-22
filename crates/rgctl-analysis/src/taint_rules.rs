@@ -30,6 +30,42 @@ pub enum RuleRole {
     Sanitizer,
 }
 
+/// Stable identity and provenance metadata for a compiled taint-rule match.
+///
+/// Existing taint consumers only need the normalized kind. Threat-model
+/// methodology packs additionally need to identify the declarative rule that
+/// produced a match without reimplementing matcher traversal.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaintRuleMetadata {
+    /// Pack document id.
+    pub pack_id: String,
+    /// Optional methodology or domain family for the pack.
+    pub family: Option<String>,
+    /// Stable rule id within the pack.
+    pub rule_id: String,
+    /// Role of the matched rule.
+    pub role: RuleRole,
+    /// Normalized taint kind from the rule document.
+    pub kind: String,
+    /// Optional CWE association from the rule document.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cwe: Option<String>,
+    /// Optional sanitizer detail from the rule document.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Classification results with the rule metadata that produced each match.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TaintClassification {
+    /// Matched source kind and its declarative rule metadata.
+    pub source: Option<(TaintSource, TaintRuleMetadata)>,
+    /// Matched sink kind and its declarative rule metadata.
+    pub sink: Option<(TaintSink, TaintRuleMetadata)>,
+    /// Matched sanitizer kind and its declarative rule metadata.
+    pub sanitizer: Option<(Sanitizer, TaintRuleMetadata)>,
+}
+
 /// Match descriptor (v1: substring / regex / compounds).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -91,6 +127,9 @@ pub struct TaintRuleDocument {
     pub schema_version: u32,
     /// Pack id.
     pub id: String,
+    /// Optional methodology or domain family for the pack.
+    #[serde(default)]
+    pub family: Option<String>,
     /// Languages this pack applies to.
     pub languages: Vec<String>,
     /// Ordered rules (first match wins per role).
@@ -222,6 +261,7 @@ struct CompiledRule {
     source: Option<TaintSource>,
     sink: Option<TaintSink>,
     sanitizer: Option<Sanitizer>,
+    metadata: TaintRuleMetadata,
 }
 
 /// Compiled rules for one language (first match wins per role).
@@ -271,8 +311,48 @@ impl CompiledLanguageRules {
         (source, sink, sanitizer)
     }
 
-    fn push_rule(&mut self, rule: &TaintRule) -> Result<(), TaintRuleError> {
+    /// Apply rules to statement text and retain the metadata of each match.
+    ///
+    /// Matching retains the existing first-match-per-role behavior.
+    pub fn classify_with_metadata(&self, text: &str) -> TaintClassification {
+        let source = self
+            .sources
+            .iter()
+            .find(|r| r.matcher.matches(text))
+            .and_then(|r| r.source.map(|kind| (kind, r.metadata.clone())));
+        let sink = self
+            .sinks
+            .iter()
+            .find(|r| r.matcher.matches(text))
+            .and_then(|r| r.sink.map(|kind| (kind, r.metadata.clone())));
+        let sanitizer = self
+            .sanitizers
+            .iter()
+            .find(|r| r.matcher.matches(text))
+            .and_then(|r| r.sanitizer.clone().map(|kind| (kind, r.metadata.clone())));
+        TaintClassification {
+            source,
+            sink,
+            sanitizer,
+        }
+    }
+
+    fn push_rule(
+        &mut self,
+        pack_id: &str,
+        family: Option<&str>,
+        rule: &TaintRule,
+    ) -> Result<(), TaintRuleError> {
         let matcher = CompiledMatcher::compile(&rule.match_spec, &rule.id)?;
+        let metadata = TaintRuleMetadata {
+            pack_id: pack_id.to_string(),
+            family: family.map(str::to_string),
+            rule_id: rule.id.clone(),
+            role: rule.role,
+            kind: rule.kind.clone(),
+            cwe: rule.cwe.clone(),
+            detail: rule.detail.clone(),
+        };
         match rule.role {
             RuleRole::Source => {
                 let source =
@@ -286,6 +366,7 @@ impl CompiledLanguageRules {
                     source: Some(source),
                     sink: None,
                     sanitizer: None,
+                    metadata,
                 });
             }
             RuleRole::Sink => {
@@ -300,6 +381,7 @@ impl CompiledLanguageRules {
                     source: None,
                     sink: Some(sink),
                     sanitizer: None,
+                    metadata,
                 });
             }
             RuleRole::Sanitizer => {
@@ -314,6 +396,7 @@ impl CompiledLanguageRules {
                     source: None,
                     sink: None,
                     sanitizer: Some(sanitizer),
+                    metadata,
                 });
             }
         }
@@ -348,6 +431,20 @@ impl TaintRuleSet {
     pub fn bundled_shared() -> &'static Result<Self, String> {
         static CELL: OnceLock<Result<TaintRuleSet, String>> = OnceLock::new();
         CELL.get_or_init(|| Self::bundled().map_err(|e| e.to_string()))
+    }
+
+    /// Merge one additional YAML pack into this set.
+    ///
+    /// This is the shared extension point for bundled methodology/domain packs
+    /// (for example LLM or privacy rules).  It uses the same schema validation,
+    /// matcher compilation, and deterministic rule ordering as project
+    /// overlays; callers can choose whether the pack is loaded for all
+    /// languages or scoped afterward.
+    pub fn merge_yaml(&mut self, yaml: &str) -> Result<(), TaintRuleError> {
+        let document = parse_document(yaml)?;
+        let mut overlay = Self::empty();
+        overlay.merge_document(&document)?;
+        self.merge_set(overlay)
     }
 
     /// Load YAML documents from a directory (`*.yaml` / `*.yml`).
@@ -450,6 +547,15 @@ impl TaintRuleSet {
                             source: None,
                             sink: Some(TaintSink::CodeEval),
                             sanitizer: None,
+                            metadata: TaintRuleMetadata {
+                                pack_id: "query-overlay".into(),
+                                family: None,
+                                rule_id: rule.id.clone(),
+                                role: RuleRole::Sink,
+                                kind: rule.kind.clone(),
+                                cwe: rule.cwe.clone(),
+                                detail: rule.detail.clone(),
+                            },
                         },
                     );
                 }
@@ -487,7 +593,7 @@ impl TaintRuleSet {
             let key = canonical_language_id(lang).unwrap_or(lang).to_string();
             let entry = self.by_language.entry(key).or_default();
             for rule in &doc.rules {
-                entry.push_rule(rule)?;
+                entry.push_rule(&doc.id, doc.family.as_deref(), rule)?;
             }
         }
         Ok(())
@@ -540,6 +646,7 @@ fn clone_compiled_rules(rules: &[CompiledRule]) -> Vec<CompiledRule> {
             source: r.source,
             sink: r.sink,
             sanitizer: r.sanitizer.clone(),
+            metadata: r.metadata.clone(),
         })
         .collect()
 }
@@ -633,124 +740,5 @@ const BUNDLED_PACKS: &[&str] = &[
 const CWE_CATALOG_YAML: &str = include_str!("../rules/taint/cwe-catalog.yaml");
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bundled_loads_all_tier1() {
-        let set = TaintRuleSet::bundled().expect("bundled");
-        for lang in [
-            "python",
-            "javascript",
-            "typescript",
-            "rust",
-            "go",
-            "java",
-            "csharp",
-            "c",
-            "cpp",
-            "php",
-            "ruby",
-            "puppet",
-            "kotlin",
-            "groovy",
-            "swift",
-            "scala",
-            "dart",
-            "elixir",
-            "lua",
-            "bash",
-        ] {
-            assert!(set.for_language(lang).is_some(), "missing rules for {lang}");
-        }
-    }
-
-    #[test]
-    fn python_http_to_sql_classify() {
-        let set = TaintRuleSet::bundled().unwrap();
-        let rules = set.for_language("python").unwrap();
-        let (src, _, _) = rules.classify("q = request.GET['id']");
-        assert_eq!(src, Some(TaintSource::HttpParameter));
-        let (_, sink2, _) = rules.classify("cursor.execute(q)");
-        assert_eq!(sink2, Some(TaintSink::SqlQuery));
-    }
-
-    #[test]
-    fn reject_bad_schema_version() {
-        let yaml = r#"
-schema_version: 99
-id: bad
-languages: [python]
-rules: []
-"#;
-        let err = parse_document(yaml)
-            .and_then(|d| {
-                let mut s = TaintRuleSet::empty();
-                s.merge_document(&d)
-            })
-            .unwrap_err();
-        assert!(matches!(
-            err,
-            TaintRuleError::UnsupportedVersion { found: 99, .. }
-        ));
-    }
-
-    #[test]
-    fn overlay_prepends_sink() {
-        let set = TaintRuleSet::bundled()
-            .unwrap()
-            .scoped(&["java".into()])
-            .with_overlays(&["ObjectMapper.readValue"]);
-        let rules = set.for_language("java").unwrap();
-        let (_, sink, _) = rules.classify("mapper.ObjectMapper.readValue(json)");
-        assert_eq!(sink, Some(TaintSink::CodeEval));
-    }
-
-    #[test]
-    fn cwe_catalog_has_owasp_core() {
-        let patterns = bundled_cwe_catalog().unwrap();
-        assert!(patterns.len() >= 10);
-        assert!(patterns.iter().any(|p| p.cwe_id == "CWE-89"));
-        assert!(patterns.iter().any(|p| p.cwe_id == "CWE-79"));
-    }
-
-    #[test]
-    fn c_printf_unless_sprintf() {
-        let set = TaintRuleSet::bundled().unwrap();
-        let rules = set.for_language("c").unwrap();
-        let (_, sink, _) = rules.classify("printf(user)");
-        assert_eq!(sink, Some(TaintSink::HtmlRender));
-        let (_, sink2, _) = rules.classify("snprintf(buf, n, user)");
-        assert_ne!(sink2, Some(TaintSink::HtmlRender));
-    }
-
-    #[test]
-    fn classify_microbench_python_under_budget() {
-        let set = TaintRuleSet::bundled().unwrap();
-        let rules = set.for_language("python").unwrap();
-        let samples = [
-            "q = request.GET['id']",
-            "cursor.execute(q)",
-            "os.system(cmd)",
-            "x = int(q)",
-            "safe = html.escape(q)",
-        ];
-        let start = std::time::Instant::now();
-        let mut hits = 0u64;
-        for _ in 0..50_000 {
-            for s in &samples {
-                let (a, b, c) = rules.classify(s);
-                if a.is_some() || b.is_some() || c.is_some() {
-                    hits += 1;
-                }
-            }
-        }
-        let elapsed = start.elapsed();
-        assert!(hits > 0);
-        // Loose budget: 250k classify calls should finish well under 2s on CI/dev.
-        assert!(
-            elapsed.as_secs_f64() < 2.0,
-            "classify microbench too slow: {elapsed:?}"
-        );
-    }
-}
+#[path = "tests/taint_rules_tests.rs"]
+mod tests;
