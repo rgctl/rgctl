@@ -60,6 +60,37 @@ fn classification_retains_pack_and_rule_metadata() {
 }
 
 #[test]
+fn legacy_classification_matches_metadata_classification() {
+    let set = TaintRuleSet::bundled().unwrap();
+    let rules = set.for_language("python").unwrap();
+    for text in [
+        "q = request.GET['id']",
+        "cursor.execute(q)",
+        "safe = html.escape(q)",
+        "value = int(q)",
+        "ordinary_function(value)",
+    ] {
+        let (source, sink, sanitizer) = rules.classify(text);
+        let rich = rules.classify_with_metadata(text);
+        assert_eq!(
+            rich.source.as_ref().map(|(kind, _)| *kind),
+            source,
+            "source classification changed for {text}"
+        );
+        assert_eq!(
+            rich.sink.as_ref().map(|(kind, _)| *kind),
+            sink,
+            "sink classification changed for {text}"
+        );
+        assert_eq!(
+            rich.sanitizer.as_ref().map(|(kind, _)| kind),
+            sanitizer.as_ref(),
+            "sanitizer classification changed for {text}"
+        );
+    }
+}
+
+#[test]
 fn merge_yaml_preserves_methodology_family_metadata() {
     let mut set = TaintRuleSet::empty();
     set.merge_yaml(
@@ -87,6 +118,111 @@ rules:
     assert_eq!(metadata.pack_id, "test-methodology");
     assert_eq!(metadata.family.as_deref(), Some("privacy"));
     assert_eq!(metadata.rule_id, "pii-email");
+}
+
+#[test]
+fn metadata_retains_cwe_and_sanitizer_detail_from_yaml() {
+    let mut set = TaintRuleSet::empty();
+    set.merge_yaml(
+        r#"
+schema_version: 1
+id: secure-coding
+family: appsec
+languages: [python]
+rules:
+  - id: py-sink-template
+    role: sink
+    kind: HtmlRender
+    cwe: CWE-79
+    match:
+      type: substring
+      value: render_template
+  - id: py-sanitize-email
+    role: sanitizer
+    kind: Validation
+    detail: email_allowlist
+    match:
+      type: substring
+      value: sanitize_email
+"#,
+    )
+    .expect("merge appsec pack");
+
+    let rules = set.for_language("python").expect("python rules");
+    let classified = rules.classify_with_metadata("render_template(sanitize_email(value))");
+    let (_, sink_metadata) = classified.sink.expect("template sink");
+    assert_eq!(sink_metadata.family.as_deref(), Some("appsec"));
+    assert_eq!(sink_metadata.rule_id, "py-sink-template");
+    assert_eq!(sink_metadata.role, RuleRole::Sink);
+    assert_eq!(sink_metadata.kind, "HtmlRender");
+    assert_eq!(sink_metadata.cwe.as_deref(), Some("CWE-79"));
+
+    let (sanitizer, sanitizer_metadata) = classified.sanitizer.expect("email sanitizer");
+    assert_eq!(sanitizer, Sanitizer::Validation("email_allowlist".into()));
+    assert_eq!(sanitizer_metadata.rule_id, "py-sanitize-email");
+    assert_eq!(
+        sanitizer_metadata.detail.as_deref(),
+        Some("email_allowlist")
+    );
+    assert_eq!(sanitizer_metadata.role, RuleRole::Sanitizer);
+}
+
+#[test]
+fn yaml_overlay_precedence_is_deterministic_and_project_overrides_builtins() {
+    let root = tempfile::tempdir().unwrap();
+    let overlays = root.path().join(".rgctl/taint-rules.d");
+    std::fs::create_dir_all(&overlays).unwrap();
+    let document = |pack: &str, rule: &str| {
+        format!(
+            r#"
+schema_version: 1
+id: {pack}
+languages: [python]
+rules:
+  - id: {rule}
+    role: sink
+    kind: CodeEval
+    match:
+      type: substring
+      value: custom_danger
+"#
+        )
+    };
+    std::fs::write(
+        overlays.join("a-first.yaml"),
+        document("first-pack", "first-rule"),
+    )
+    .unwrap();
+    std::fs::write(
+        overlays.join("z-last.yaml"),
+        document("last-pack", "last-rule"),
+    )
+    .unwrap();
+    std::fs::write(
+        overlays.join("project-wins.yaml"),
+        document("project-pack", "project-rule").replace("custom_danger", "cursor.execute"),
+    )
+    .unwrap();
+
+    let set = TaintRuleSet::load_with_overlays(Some(root.path()), None, Some(&["python".into()]))
+        .expect("load project overlays");
+    let custom = set
+        .for_language("python")
+        .expect("python rules")
+        .classify_with_metadata("custom_danger(value)");
+    let (_, custom_metadata) = custom.sink.expect("overlay sink");
+    // Files within one overlay directory are merged in sorted order; the first matching
+    // rule remains first-match-wins, making precedence reproducible across filesystems.
+    assert_eq!(custom_metadata.pack_id, "first-pack");
+    assert_eq!(custom_metadata.rule_id, "first-rule");
+
+    let built_in_override = set
+        .for_language("python")
+        .expect("python rules")
+        .classify_with_metadata("cursor.execute(value)");
+    let (_, project_metadata) = built_in_override.sink.expect("project sink");
+    assert_eq!(project_metadata.pack_id, "project-pack");
+    assert_eq!(project_metadata.rule_id, "project-rule");
 }
 
 #[test]

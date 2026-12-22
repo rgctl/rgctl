@@ -3206,7 +3206,41 @@ pub fn render_threat_model_markdown(report: &ThreatModelReport) -> String {
     md.push_str(&render_threat_model_mermaid(report));
     let _ = writeln!(md, "```\n");
 
-    let _ = writeln!(md, "## 5. STRIDE Threat Candidates (`needs_review`)\n");
+    if !report.attack_paths.is_empty() {
+        let _ = writeln!(md, "## 5. Attack-Tree Goal Cone\n");
+        let _ = writeln!(
+            md,
+            "| ID | Entry Point | Goal | Goal ID | Kind | Call Path | Hops | Evidence Refs | Assumptions | Provenance |"
+        );
+        let _ = writeln!(
+            md,
+            "|----|-------------|------|---------|------|------------|-----:|---------------|-------------|------------|"
+        );
+        for path in &report.attack_paths {
+            let cell = |value: &str| value.replace('|', "\\|").replace(['\n', '\r'], " ");
+            let _ = writeln!(
+                md,
+                "| `{}` | `{}` | `{}` | `{}` | `{:?}` | `{}` | {} | {} | {} | `{:?}` |",
+                path.id,
+                path.entry_point_id,
+                cell(&path.goal),
+                path.goal_id,
+                path.goal_kind,
+                cell(&path.call_path.join(" → ")),
+                path.hops,
+                path.evidence_refs
+                    .iter()
+                    .map(|reference| format!("`{reference}`"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                cell(&path.assumptions.join(" ")),
+                path.provenance,
+            );
+        }
+        let _ = writeln!(md);
+    }
+
+    let _ = writeln!(md, "## 6. STRIDE Threat Candidates (`needs_review`)\n");
     if report.threat_candidates.is_empty() {
         let _ = writeln!(md, "_No STRIDE threat candidates triggered._\n");
     } else {
@@ -3240,7 +3274,7 @@ pub fn render_threat_model_markdown(report: &ThreatModelReport) -> String {
         }
     }
 
-    let _ = writeln!(md, "## 6. Limitations & Coverage Gaps\n");
+    let _ = writeln!(md, "## 7. Limitations & Coverage Gaps\n");
     for lim in &report.limitations_and_gaps {
         let _ = writeln!(
             md,
